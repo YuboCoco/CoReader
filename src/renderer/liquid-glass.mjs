@@ -215,6 +215,7 @@ export function installLiquidGlass(readSettings, subscribe) {
   let scrollTimer;
   let viewportResizeTimer;
   let scrollWindowStart = 0;
+  let outlineScrollUntil = 0;
   let frame;
   let dirtyInk = false;
   let enabled = false;
@@ -224,6 +225,11 @@ export function installLiquidGlass(readSettings, subscribe) {
     clearTimeout(timer);
     clearTimeout(scrollTimer);
     timer = scrollTimer = null;
+    const remaining = outlineScrollUntil - Date.now();
+    if (remaining > 0) {
+      scrollTimer = setTimeout(updateSoon, remaining);
+      return;
+    }
     scrollWindowStart = 0;
     if (enabled && !frame) frame = requestAnimationFrame(update);
   }
@@ -232,10 +238,16 @@ export function installLiquidGlass(readSettings, subscribe) {
       || document.body.classList.contains('elr-gesturing')) return;
     timer = setTimeout(updateSoon, 80);
   }
-  function scheduleScroll() {
+  function scheduleScroll(event) {
     if (!enabled || document.body.classList.contains('elr-card-dragging')
       || document.body.classList.contains('elr-gesturing')) return;
     const now = Date.now();
+    if (event.target instanceof Element && event.target.matches('.elr-pdf-container') &&
+      event.target.closest('.elr-reading-space[data-reading-mode="pdf"]')?.querySelector('.elr-pdf-outline.is-open')) {
+      outlineScrollUntil = now + 150;
+      if (!scrollTimer) scrollTimer = setTimeout(updateSoon, 150);
+      return;
+    }
     if (!scrollWindowStart) scrollWindowStart = now;
     clearTimeout(scrollTimer);
     if (now - scrollWindowStart >= 360) {
@@ -261,6 +273,7 @@ export function installLiquidGlass(readSettings, subscribe) {
     cancelAnimationFrame(frame);
     timer = scrollTimer = frame = null;
     scrollWindowStart = 0;
+    outlineScrollUntil = 0;
     for (const { lens } of active.values()) lens?.clear();
     active.clear();
     resize.disconnect();
@@ -282,6 +295,7 @@ export function installLiquidGlass(readSettings, subscribe) {
     frame = null;
     if (viewportResizeTimer || document.body.classList.contains('elr-card-dragging')
       || document.body.classList.contains('elr-gesturing')) return;
+    if (outlineScrollUntil > Date.now()) { updateSoon(); return; }
     for (const [surface, state] of active) {
       if (!surface.isConnected || !surface.matches(surfaceSelector) || surface.closest('[data-elr-motion-copy]')) {
         state.lens?.clear();

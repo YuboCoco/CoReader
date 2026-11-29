@@ -1,7 +1,7 @@
 // The reader surface comes from the English Literature Reader plug-in.
 // Native Windows storage and model requests are provided by desktop-runtime.js.
 import React from 'react';
-import { createPortal, flushSync } from 'react-dom';
+import { createPortal } from 'react-dom';
 import { getBingWallpaperState, isBingFavorited, subscribeBingWallpaper, toggleBingFavorite } from './bing-wallpaper.mjs';
 import ChevronDown from 'kubai-icons-react/icons/chevron-down';
 import ChevronLeft from 'kubai-icons-react/icons/chevron-left';
@@ -45,8 +45,8 @@ import { TranslationModelMenu } from './translation-model-menu.jsx';
 import { PaperLibrary } from './paper-library.jsx';
 import { FigurePicker } from './figure-picker.jsx';
 import { LayoutIcon } from './layout-icons.jsx';
-import { animateComparePane, animateSelectionSurface, boxTransform, comparePaneCopy, coverVisual,
-  fittedImageRect, motionDuration, motionEasing, motionTiming, reduceMotion, scrollWithMotion } from './surface-motion.js';
+import { animateComparePane, animateSelectionSurface, comparePaneCopy,
+  motionDuration, motionEasing, motionTiming, reduceMotion, scrollWithMotion } from './surface-motion.js';
 import { OriginalPdfMediaAction, PdfOutline, PdfSplitHandle, PdfTranslations,
   useOriginalPdfMedia, usePdfReading } from './pdf-reading.jsx';
 import { blockForAnchor, equationNumber, paragraphBlocks, paragraphTermContext, readingLines, termContextWindow,
@@ -984,7 +984,7 @@ const CSS = [
   '.elr-sec[data-elr-lift-source], .elr-sec[data-elr-lift-source] * { visibility: hidden !important; }',
   '.elr-drag-ghost-label { max-width: 100%; max-height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 650; }',
   '.elr-drag-ghost.is-vertical .elr-drag-ghost-label { writing-mode: vertical-rl; }',
-  'body.elr-card-dragging, body.elr-card-dragging * { cursor: grabbing !important; }',
+  'body.elr-card-dragging, body.elr-card-dragging .elr-view { cursor: grabbing; }',
   'body.elr-card-dragging .elr-main, body.elr-card-dragging .elr-side, body.elr-card-dragging .elr-card-menu, body.elr-card-dragging .elr-sec[data-elr-floating-card] { pointer-events: none !important; }',
   // Faint 15% text-color drop hint line positioned directly inside the target gap.
   '.elr-drop-line { position: fixed; z-index: 195; pointer-events: none; border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-label-primary) 18%, transparent); animation: elr-drop-line-fade 120ms var(--ease-out) both; }',
@@ -2995,7 +2995,7 @@ const UI_TONE_SWATCHES = {
   forest: '#182821',
   plum: '#251d31',
   ember: '#2d1f1b',
-  'prism-dark': 'linear-gradient(135deg, #1d2f52, #3e1f49)',
+  'prism-dark': 'radial-gradient(ellipse at bottom right, #aa6c37, #345482 35%, #18181a 76%)',
   'duo-blue': 'linear-gradient(135deg, #f8fbff 50%, #1c3554 50%)',
   'duo-orange': 'linear-gradient(135deg, #f5f5f5 50%, #5c3322 50%)',
   'duo-green': 'linear-gradient(135deg, #faf8f2 50%, #234232 50%)',
@@ -4368,6 +4368,8 @@ function Reader(props) {
   const [pdfAnalysisReady, setPdfAnalysisReady] = React.useState(false);
   const [pdfTextBusy, setPdfTextBusy] = React.useState(false);
   const [pageCount, setPageCount] = React.useState(0);
+  const pageCountRef = React.useRef(pageCount);
+  pageCountRef.current = pageCount;
   const [dropSeq, setDropSeq] = React.useState(0);
   const [pdfError, setPdfError] = React.useState('');
   const [previewMode, setPreviewMode] = React.useState('pdfjs');
@@ -4429,6 +4431,7 @@ function Reader(props) {
   const [cardDrop, setCardDrop] = React.useState(null);
   const [ghost, setGhost] = React.useState(null);
   const cardGhostRef = React.useRef(null);
+  const cardLiftHandoff = React.useRef(null);
   const cardGestureCancelRef = React.useRef(null);
   const cardPositionsBeforeMove = React.useRef(null);
   const cardMoveAnimations = React.useRef(new Map());
@@ -4534,6 +4537,11 @@ function Reader(props) {
     }
   }, [ghost, cardDrop, sectionOrder, featureCardColumns]);
 
+  React.useLayoutEffect(() => {
+    if (!ghost || ghost.lifting) return;
+    cardLiftHandoff.current?.();
+  }, [ghost]);
+
   React.useEffect(() => {
     const running = cardMoveAnimations.current;
     return () => {
@@ -4625,8 +4633,6 @@ function Reader(props) {
   const inputRef = React.useRef(null);
   const selectionSourceRef = React.useRef(null);
   const containerRef = React.useRef(null);
-  const coverFlight = React.useRef(null);
-  const coverOrigin = React.useRef(null);
   const readingSpaceRef = React.useRef(null);
   const readingCapsuleRef = React.useRef(null);
   const viewerElRef = React.useRef(null);
@@ -4906,136 +4912,6 @@ function Reader(props) {
     });
   };
 
-  const cancelCoverFlight = React.useCallback(() => {
-    const flight = coverFlight.current;
-    if (!flight) return;
-    coverFlight.current = null;
-    window.clearTimeout(flight.timeout);
-    window.cancelAnimationFrame(flight.measureFrame);
-    flight.maskedViewer?.removeAttribute('data-cover-opening');
-    flight.animation?.cancel();
-    flight.reveal?.cancel();
-    flight.visual.remove();
-  }, []);
-  const startCoverFlight = (origin, box, returning) => {
-    cancelCoverFlight();
-    const visual = coverVisual(origin.image, box, floatingHost);
-    const maskedViewer = returning ? null : containerRef.current;
-    maskedViewer?.setAttribute('data-cover-opening', '');
-    const flight = { ...origin, box, returning, visual, maskedViewer,
-      // A slow or failed render falls back to the normal PDF viewer.
-      timeout: window.setTimeout(cancelCoverFlight, 1800) };
-    coverFlight.current = flight;
-    return flight;
-  };
-  const finishCoverFlight = React.useCallback((flight, node, box) => {
-    if (!box || Math.abs(box.width / box.height - flight.box.width / flight.box.height) > .05) {
-      cancelCoverFlight();
-      return false;
-    }
-    window.clearTimeout(flight.timeout);
-    const timing = motionTiming('lg', 'move', flight.keyboard);
-    if (!timing.fadeOnly) timing.duration = motionDuration('exit-lg');
-    flight.animation = flight.visual.animate(timing.fadeOnly
-      ? [{ opacity: 1 }, { opacity: 0 }]
-      : [{ transform: 'none', opacity: 1 }, { transform: boxTransform(box, flight.box), opacity: 1, offset: .86 },
-          { transform: boxTransform(box, flight.box), opacity: 0 }], { ...timing, fill: 'both' });
-    flight.reveal = node.animate([{ opacity: 0 }, { opacity: 0, offset: timing.fadeOnly ? 0 : .86 }, { opacity: 1 }],
-      { ...timing, easing: motionEasing('enter') });
-    flight.animation.finished.then(() => {
-      if (coverFlight.current === flight) cancelCoverFlight();
-    }, () => {});
-    return true;
-  }, [cancelCoverFlight]);
-  const openFromCover = (entry, image, keyboard) => {
-    const box = entry.page === 1 && fittedImageRect(image);
-    if (box) startCoverFlight({ id: entry.id, image: image.currentSrc || image.src, keyboard }, box, false);
-    else cancelCoverFlight();
-    openRecent(entry);
-  };
-  const coverReady = React.useCallback((id, image) => {
-    const flight = coverFlight.current;
-    if (!flight?.returning || flight.id !== id || flight.animation) return;
-    const box = fittedImageRect(image);
-    if (box) finishCoverFlight(flight, image, box);
-  }, [finishCoverFlight]);
-  const firstPdfCoverPage = (viewer) => {
-    if (!viewer || viewer.currentPageNumber !== 1 || pdfReadingRef.current?.mode !== 'pdf') return null;
-    if (viewer.getPageView(0)?.viewport?.rotation) return null;
-    const canvas = viewer.getPageView(0)?.div?.querySelector('.canvasWrapper canvas');
-    if (!canvas?.width || !canvas.height) return null;
-    const box = canvas.getBoundingClientRect();
-    const viewport = containerRef.current?.getBoundingClientRect();
-    if (!viewport || box.left < viewport.left - 2 || box.right > viewport.right + 2
-        || box.top < viewport.top - 2 || box.bottom > viewport.bottom + 2 || !box.width || !box.height) return null;
-    return { box, canvas };
-  };
-  const revealOpeningCover = (flight, viewer) => {
-    // PDF.js can fit the page again from its ResizeObserver after pagerendered.
-    const sameBox = (left, right) => ['left', 'top', 'width', 'height']
-      .every((edge) => Math.abs(left[edge] - right[edge]) < .5);
-    let sample;
-    const waitForLayout = () => {
-      if (coverFlight.current !== flight) return;
-      const page = firstPdfCoverPage(viewer);
-      if (!page || (sample && sample.canvas !== page.canvas)) {
-        sample = page;
-        flight.measureFrame = requestAnimationFrame(waitForLayout);
-        return;
-      }
-      if (!sample || !sameBox(sample.box, page.box)) {
-        sample = page;
-        flight.measureFrame = requestAnimationFrame(waitForLayout);
-        return;
-      }
-      if (Math.abs(page.box.width / page.box.height - flight.box.width / flight.box.height) > .05) {
-        cancelCoverFlight();
-        return;
-      }
-      clearTimeout(flight.timeout);
-      const timing = motionTiming('lg', 'move', flight.keyboard);
-      const moveTo = (box, duration) => {
-        const current = boxTransform(flight.visual.getBoundingClientRect(), flight.box);
-        flight.visual.style.transform = current;
-        flight.animation?.cancel();
-        flight.animation = flight.visual.animate([{ transform: current }, { transform: boxTransform(box, flight.box) }], {
-          duration, easing: timing.easing, fill: 'both',
-        });
-        flight.animation.finished.then(handoff, () => {});
-      };
-      const handoff = () => {
-        if (coverFlight.current !== flight) return;
-        const target = firstPdfCoverPage(viewer);
-        if (!target) { cancelCoverFlight(); return; }
-        if (!timing.fadeOnly) {
-          if (!sameBox(flight.visual.getBoundingClientRect(), target.box)) {
-            moveTo(target.box, Math.round(timing.duration * .23));
-            return;
-          }
-          // Reveal the page below the aligned cover, then dissolve just the cover.
-        }
-        flight.maskedViewer?.removeAttribute('data-cover-opening');
-        coverOrigin.current = { id: flight.id, image: flight.image, keyboard: flight.keyboard };
-        flight.reveal = flight.visual.animate([{ opacity: 1 }, { opacity: 0 }], {
-          duration: timing.fadeOnly ? timing.duration : Math.round(timing.duration * .18), easing: motionEasing('exit'), fill: 'both',
-        });
-        flight.reveal.finished.then(() => {
-          if (coverFlight.current === flight) cancelCoverFlight();
-        }, () => {});
-      };
-      if (timing.fadeOnly) {
-        handoff();
-        return;
-      }
-      moveTo(page.box, Math.round(timing.duration * .82));
-    };
-    flight.measureFrame = requestAnimationFrame(waitForLayout);
-  };
-  React.useEffect(() => {
-    window.addEventListener('resize', cancelCoverFlight);
-    return () => { window.removeEventListener('resize', cancelCoverFlight); cancelCoverFlight(); };
-  }, []);
-
   const openRecent = (entry) => {
     if (!entry) return;
     const cached = fileCache.get(entry.id);
@@ -5249,11 +5125,6 @@ function Reader(props) {
   // (analysis / marks / bibliography stay under their paperId in localStorage and
   // the bytes stay in IndexedDB, so reopening from 近期阅读 restores all of it).
   const closePaper = () => {
-    const origin = coverOrigin.current;
-    const page = origin?.id === readShared().paperId ? firstPdfCoverPage(pdfStateRef.current?.viewer) : null;
-    coverOrigin.current = null;
-    if (page) startCoverFlight(origin, page.box, true);
-    else cancelCoverFlight();
     // Drop any queued decoration pass first: it would run against a teardown DOM.
     if (decorateTimerRef.current) {
       clearTimeout(decorateTimerRef.current);
@@ -5435,6 +5306,8 @@ function Reader(props) {
     container: containerRef, readText: readPdfPageText, formatLines: (items) => referenceReadingOrder(readingLines(items)) });
   const pdfReadingRef = React.useRef(pdfReading);
   pdfReadingRef.current = pdfReading;
+  const jumpOutline = React.useCallback((entry) => pdfReadingRef.current.jump(entry), []);
+  const retryOutline = React.useCallback(() => pdfReadingRef.current.loadOutline(), []);
   const comparison = pdfReading.mode === 'compare';
   const effectiveSpreadMode = comparison ? 0 : (Number(spreadMode) || 0);
   spreadModeRef.current = effectiveSpreadMode;
@@ -6176,25 +6049,35 @@ function Reader(props) {
       });
       linkService.setViewer(viewer);
       const state = { eventBus, linkService, viewer, V, pdfjsLib, container, fitPage: false, updatingFit: false, pendingResize: false, pageOps: new WeakMap() };
+      let resizeFrame = 0;
+      let appliedWidth = 0;
+      let appliedHeight = 0;
       const applyContainerResize = () => {
-        if (!viewer.pdfDocument || !container.clientWidth || !container.clientHeight) return;
-        state.pendingResize = false;
-        if (state.fitPage) fitPdfPage(state);
-        viewer.update();
-      };
-      state.resize = new ResizeObserver(() => {
-        if (!viewer.pdfDocument || !container.clientWidth || !container.clientHeight) return;
-        // Defer expensive PDF re-scaling and canvas invalidation until pane/card
-        // resize gestures end so dragging the divider stays responsive.
+        resizeFrame = 0;
+        if (!viewer.pdfDocument) return;
         if (document.body.classList.contains(GESTURE_CLASS)) {
           state.pendingResize = true;
           return;
         }
-        applyContainerResize();
-      });
+        state.pendingResize = false;
+        const { clientWidth, clientHeight } = container;
+        if (!clientWidth || !clientHeight || (clientWidth === appliedWidth && clientHeight === appliedHeight)) return;
+        appliedWidth = clientWidth;
+        appliedHeight = clientHeight;
+        if (state.fitPage) fitPdfPage(state);
+        viewer.update();
+      };
+      const queueContainerResize = () => {
+        if (document.body.classList.contains(GESTURE_CLASS)) {
+          state.pendingResize = true;
+          return;
+        }
+        if (!resizeFrame) resizeFrame = requestAnimationFrame(applyContainerResize);
+      };
+      state.resize = new ResizeObserver(queueContainerResize);
       state.resize.observe(container);
       const onGestureEnd = () => {
-        if (state.pendingResize) applyContainerResize();
+        if (state.pendingResize) queueContainerResize();
       };
       document.addEventListener('reader-gesture-end', onGestureEnd);
       let compareSnapTimer = null;
@@ -6248,6 +6131,7 @@ function Reader(props) {
       container.addEventListener('scroll', onCompareScroll, { passive: true });
       state.dispose = () => {
         clearCompareSnap();
+        cancelAnimationFrame(resizeFrame);
         container.removeEventListener('scroll', onCompareScroll);
         document.removeEventListener('reader-gesture-end', onGestureEnd);
       };
@@ -6306,10 +6190,6 @@ function Reader(props) {
       eventBus.on('pagerendered', (event) => {
         scheduleDecorateRef.current();
         if (!event.error && !event.cssTransform) document.dispatchEvent(new CustomEvent('reader-glass-backdrop', { detail: event.source?.div }));
-        const flight = coverFlight.current;
-        if (!flight || flight.returning || flight.measureFrame || flight.id !== lastFileRef.current?.desktopId
-            || event.pageNumber !== 1 || event.cssTransform || event.error) return;
-        revealOpeningCover(flight, viewer);
       });
       pdfStateRef.current = state;
       return state;
@@ -8067,28 +7947,33 @@ function Reader(props) {
     const containsPoint = (rect, x, y) => Boolean(rect
       && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom);
     let dragCache = null;
-    const buildDragCache = () => {
+    let dockBounds = null;
+    const measureDock = () => {
       const panel = workspaceStowed ? null : sideTopElRef.current;
       const panelRect = panel ? panel.getBoundingClientRect() : null;
-      const draggedNode = panel ? panel.querySelector('[data-elr-docked-card="' + key + '"]') : null;
-      const settled = !draggedNode || draggedNode.classList.contains('dragging');
-      const columns = panel ? [...panel.querySelectorAll('.elr-feature-column')].map((colNode) => {
-        const colRect = colNode.getBoundingClientRect();
-        const candidates = [...colNode.querySelectorAll('[data-elr-docked-card]')]
+      const columns = panel ? [...panel.querySelectorAll('.elr-feature-column')].map((node) => ({
+        node, column: Number(node.dataset.featureColumn), rect: node.getBoundingClientRect(),
+      })) : [];
+      return { panel, panelRect, columns };
+    };
+    const buildDragCache = () => {
+      if (originColumnNode && card.isConnected && !card.classList.contains('dragging')) return null;
+      dockBounds = measureDock();
+      const columns = dockBounds.columns.map(({ node, column, rect }) => {
+        const candidates = [...node.querySelectorAll('[data-elr-docked-card]')]
           .filter((node) => node.dataset.elrDockedCard !== key)
           .map((node) => {
-            const start = bottomDock ? colRect.left + node.offsetLeft : colRect.top + node.offsetTop;
+            const start = bottomDock ? rect.left + node.offsetLeft : rect.top + node.offsetTop;
             const span = bottomDock ? node.offsetWidth : node.offsetHeight;
             return { key: node.dataset.elrDockedCard, start, end: start + span, mid: start + span / 2 };
           });
-        return { column: Number(colNode.dataset.featureColumn), rect: colRect, candidates };
-      }) : [];
-      const result = { panel, panelRect, columns, settled };
-      if (settled) dragCache = result;
-      return result;
+        return { column, rect, candidates };
+      });
+      dragCache = { columns };
+      return dragCache;
     };
     const dragLocation = (x, y) => {
-      const { panel, panelRect, columns } = dragCache || buildDragCache();
+      const { panel, panelRect, columns } = dockBounds ??= measureDock();
       const inDock = containsPoint(panelRect, x, y);
       const vertical = bottomDock && inDock;
       let capsule = horizontalCapsule;
@@ -8109,8 +7994,9 @@ function Reader(props) {
     };
     const dockAt = (x, y, { panel, inDock }) => {
       if (!panel || !inDock) return null;
-      const { columns, settled } = dragCache || buildDragCache();
-      if (!settled) return null;
+      const cache = dragCache || buildDragCache();
+      if (!cache) return null;
+      const { columns } = cache;
       const colInfo = columns.find((item) => x <= item.rect.right) || columns.at(-1);
       if (!colInfo) return null;
       const { column, rect: columnBounds, candidates } = colInfo;
@@ -8161,6 +8047,7 @@ function Reader(props) {
     let previewVertical;
     let previewW;
     let previewH;
+    let sizeTransitionUntil = 0;
     let lastBox = null;
     let lastScale = 1;
     let liftOrigin = null;
@@ -8169,6 +8056,7 @@ function Reader(props) {
     let shrinkAnim = null;
     let handoffFrame = 0;
     const stopShrink = () => {
+      cardLiftHandoff.current = null;
       cancelAnimationFrame(handoffFrame);
       shrinkAnim?.cancel();
       shrinkAnim = null;
@@ -8183,9 +8071,12 @@ function Reader(props) {
         return;
       }
       rememberCardPositions(key);
-      flushSync(() => setGhost((current) => current?.key === key ? { ...current, lifting: false } : current));
-      card.removeAttribute('data-elr-lift-source');
-      stopShrink();
+      cardLiftHandoff.current = () => {
+        card.removeAttribute('data-elr-lift-source');
+        dockBounds = null;
+        stopShrink();
+      };
+      setGhost((current) => current?.key === key ? { ...current, lifting: false } : current);
     };
     const shrinkFrames = (box, scale) => {
       const width = box.w * scale;
@@ -8219,6 +8110,8 @@ function Reader(props) {
       // A previous drop can still be settling while the next card is held.
       liftOrigin = card.getBoundingClientRect();
       const cardStyle = getComputedStyle(card);
+      const radius = cardStyle.borderRadius || '14px';
+      const border = cardStyle.borderColor || 'var(--dsw-alias-border-l2)';
       const liquid = card.dataset.elrLiquid || '';
       const liquidInk = card.dataset.elrLiquidInk || '';
       // Freeze the surface material across the lift and drag preview.
@@ -8227,13 +8120,19 @@ function Reader(props) {
         backdropFilter: cardStyle.backdropFilter,
         boxShadow: cardStyle.boxShadow,
       };
+      const location = dragLocation(x, y);
+      const animateLift = !reduceMotion() &&
+        (liftOrigin.height > CARD_HEADER_HEIGHT + 8 || liftOrigin.width > CARD_HEADER_HEIGHT + 8);
+      if (!animateLift) rememberCardPositions(key);
       document.body.classList.add('elr-card-dragging');
       gestureStart();
       setTermBubble(null);
-      const location = dragLocation(x, y);
       lastBox = location.box;
       lastScale = location.scale;
-      if (!reduceMotion() && (liftOrigin.height > CARD_HEADER_HEIGHT + 8 || liftOrigin.width > CARD_HEADER_HEIGHT + 8)) {
+      previewVertical = location.vertical;
+      previewW = location.box.w;
+      previewH = location.box.h;
+      if (animateLift) {
         card.setAttribute('data-elr-lift-source', '');
         const shell = document.createElement('div');
         Object.assign(shell.style, {
@@ -8246,8 +8145,8 @@ function Reader(props) {
           zIndex: '199',
           pointerEvents: 'none',
           boxSizing: 'border-box',
-          borderRadius: cardStyle.borderRadius || '14px',
-          border: '1px solid ' + (cardStyle.borderColor || 'var(--dsw-alias-border-l2)'),
+          borderRadius: radius,
+          border: '1px solid ' + border,
           ...dragMaterial,
           contain: 'strict',
           willChange: 'transform, clip-path',
@@ -8258,9 +8157,7 @@ function Reader(props) {
           { duration: 160, easing: 'cubic-bezier(.23, 1, .32, 1)', fill: 'both' });
         shrinkAnim.onfinish = handoffPreview;
       }
-      dragCache = null;
       hover = null;
-      if (!shrinkShell) rememberCardPositions(key);
       setGhost({
         key,
         lifting: Boolean(shrinkShell),
@@ -8300,6 +8197,7 @@ function Reader(props) {
         previewH = box.h;
         preview.style.width = box.w + 'px';
         preview.style.height = box.h + 'px';
+        if (!shrinkShell) sizeTransitionUntil = performance.now() + 160;
       }
       preview.style.translate = box.x + 'px ' + box.y + 'px 0';
       preview.style.transform = 'scale(' + scale + ')';
@@ -8317,19 +8215,28 @@ function Reader(props) {
       lastBox = box;
       lastScale = scale;
     });
-    const cleanup = (destinationFloating = isFloating) => {
+    const cleanup = (destinationFloating = isFloating, placeCard) => {
       if (cardGestureCancelRef.current !== cleanup) return;
       cardGestureCancelRef.current = null;
       clearTimeout(holdTimer);
       holdTimer = 0;
-      handle.classList.remove('is-pressed');
       painter.cancel();
-      const visibleBox = (shrinkShell || cardGhostRef.current)?.getBoundingClientRect();
-      const liftProgress = shrinkAnim?.effect.getComputedTiming().progress ?? 0;
-      const visibleSize = shrinkShell ? {
-        w: liftOrigin.width + (liftTarget.width - liftOrigin.width) * liftProgress,
-        h: liftOrigin.height + (liftTarget.height - liftOrigin.height) * liftProgress,
-      } : { w: visibleBox?.width, h: visibleBox?.height };
+      if (started && !reduceMotion()) {
+        const preview = shrinkShell || (performance.now() < sizeTransitionUntil ? cardGhostRef.current : null);
+        const visibleBox = preview?.getBoundingClientRect();
+        const liftProgress = shrinkAnim?.effect.getComputedTiming().progress ?? 0;
+        const visibleSize = shrinkShell ? {
+          w: liftOrigin.width + (liftTarget.width - liftOrigin.width) * liftProgress,
+          h: liftOrigin.height + (liftTarget.height - liftOrigin.height) * liftProgress,
+        } : { w: visibleBox?.width, h: visibleBox?.height };
+        const settleSource = visibleBox ? { x: visibleBox.left, y: visibleBox.top, ...visibleSize } : lastBox;
+        const settleScale = visibleBox ? 1 : lastScale;
+        if (destinationFloating && settleSource) {
+          floatingSettleRef.current = { key, from: { ...settleSource, scale: settleScale } };
+        }
+        rememberCardPositions(key, true, settleSource, settleScale);
+      }
+      handle.classList.remove('is-pressed');
       stopShrink();
       card.removeAttribute('data-elr-lift-source');
       document.body.classList.remove('elr-card-dragging');
@@ -8341,14 +8248,7 @@ function Reader(props) {
       capture.removeEventListener('lostpointercapture', cancel);
       try { if (capture.hasPointerCapture?.(pointer)) capture.releasePointerCapture(pointer); } catch (_) {}
       if (started) {
-        const settleSource = visibleBox
-          ? { x: visibleBox.left, y: visibleBox.top, ...visibleSize }
-          : lastBox;
-        const settleScale = visibleBox ? 1 : lastScale;
-        if (destinationFloating && settleSource) {
-          floatingSettleRef.current = { key, from: { ...settleSource, scale: settleScale } };
-        }
-        rememberCardPositions(key, true, settleSource, settleScale);
+        placeCard?.();
         gestureEnd();
         setGhost(null);
         setCardDrop(null);
@@ -8376,6 +8276,7 @@ function Reader(props) {
       const { clientX: x, clientY: y } = e;
       const inside = x >= 0 && y >= 0 && x <= window.innerWidth && y <= window.innerHeight;
       let destinationFloating = isFloating;
+      let placeCard;
       if (started && inside) {
         const location = dragLocation(x, y);
         const { box } = location;
@@ -8384,14 +8285,16 @@ function Reader(props) {
         const expand = !location.inDock && containsPoint(readingPane?.getBoundingClientRect(), x, y);
         if (target && !expand) {
           destinationFloating = false;
-          if (!target.origin) dockFunctionCard(key, target.target, target.after, columnCount === 2 ? target.column : null);
+          if (!target.origin) {
+            placeCard = () => dockFunctionCard(key, target.target, target.after, columnCount === 2 ? target.column : null);
+          }
         } else if (expand) {
           const placed = placeFunctionCard({ ...size, x: box.x, y: box.y }, (open || expand) && !compactCards[key], bounds);
           destinationFloating = true;
-          floatFunctionCard(key, { ...size, x: placed.x, y: placed.y }, bounds, open, expand);
+          placeCard = () => floatFunctionCard(key, { ...size, x: placed.x, y: placed.y }, bounds, open, expand);
         }
       }
-      cleanup(destinationFloating);
+      cleanup(destinationFloating, placeCard);
       if (!started && !dragArmed && !holdCancelled && onTap && handle.isConnected) {
         const target = handle.getBoundingClientRect();
         if (x >= target.left && x <= target.right && y >= target.top && y <= target.bottom) onTap();
@@ -9869,7 +9772,7 @@ function Reader(props) {
         stage: readingSpaceRef, ratio: pdfReading.ratio, onChange: pdfReading.setRatio, onInteraction: cancelCompareMotion,
       }) : null,
       showPdfStart ? h(PaperLibrary, {
-        onOpen: openRecent, onOpenCover: openFromCover, onCoverReady: coverReady,
+        onOpen: openRecent,
         onOpenFile: openPdfPicker, onSettings: openModelSettings,
         version: props.version, availableUpdate: props.availableUpdate, updateState: props.updateState, onOpenUpdate: props.onOpenUpdate, readerError: pdfError, tone: toneCls,
       }) : null,
@@ -9988,7 +9891,7 @@ function Reader(props) {
       pdfAnalysisReady ? h(PdfOutline, {
         key: paperId, id: outlineId, open: pdfReading.outlineOpen,
         nodes: pdfReading.outline.nodes, current: pdfReading.current, status: pdfReading.outline.status,
-        onJump: pdfReading.jump, onRetry: pdfReading.loadOutline,
+        onJump: jumpOutline, onRetry: retryOutline,
       }) : null,
     ) : mainContent
   );
@@ -11656,7 +11559,8 @@ function Reader(props) {
 
   return h('div', {
     ref: readerRef,
-    className: 'elr-view' + (showPdfStart ? ' elr-library-view' : '') + (panMode ? ' elr-pan-on' : '') + toneCls,
+    className: 'elr-view' + (showPdfStart ? ' elr-library-view' : '') + (panMode ? ' elr-pan-on' : '') + toneCls
+      + (uiTone === 'prism-dark' ? ' polar-night' : ''),
     onDragOver,
     onDragLeave,
     onDrop,
@@ -11669,6 +11573,7 @@ function Reader(props) {
     onPointerDownCapture: hasPaper ? () => selectCardWindowHost(floatingHost) : undefined,
     onFocusCapture: hasPaper ? () => selectCardWindowHost(floatingHost) : undefined,
   },
+    uiTone === 'prism-dark' ? h('div', { className: 'polar-night__backdrop', 'aria-hidden': true }) : null,
     head,
     h('input', { ref: pdfFileRef, type: 'file', accept: '.pdf,application/pdf', hidden: true, onChange: onPdfFile }),
     h('input', { ref: txtFileRef, type: 'file', accept: '.txt,.md,.text,text/plain', hidden: true, onChange: onTxtFile }),

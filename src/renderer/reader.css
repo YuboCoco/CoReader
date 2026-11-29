@@ -1,4 +1,5 @@
 @import './theme.css';
+@import './polar-night.css';
 
 :root {
   font: 13px 'MiSans', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
@@ -557,22 +558,55 @@ button, input, select, textarea { font: inherit; }
   max-height: 224px;
   overflow: auto;
   padding: 2px;
+  padding-block-start: 8px;
 }
 .settings .bing-wallpaper-card {
+  --bing-wallpaper-lift: 4px;
+  --bing-wallpaper-lift-timing: 200ms cubic-bezier(0.33, 1, 0.68, 1);
+  --bing-wallpaper-lift-shadow: 0 9px 16px -6px rgb(10 14 22 / .37), 0 3px 6px -3px rgb(10 14 22 / .28);
   position: relative;
   display: block;
   width: 100%;
   aspect-ratio: 16 / 10;
   min-height: 0;
   padding: 0;
+  overflow: visible;
+  border: 0;
+  background: transparent;
+}
+.bing-wallpaper-card-face {
+  position: absolute;
+  inset: 0;
+  display: block;
   overflow: hidden;
+  pointer-events: none;
   border-radius: var(--radius-sm);
   border: 2px solid transparent;
   background: var(--dsw-alias-bg-layer-2);
+  box-shadow: var(--bing-wallpaper-selection-ring, 0 0 0 0 transparent), var(--bing-wallpaper-shadow, 0 0 0 0 transparent);
+  translate: var(--bing-wallpaper-face-position, none);
+  transition: translate var(--bing-wallpaper-lift-timing), box-shadow var(--bing-wallpaper-lift-timing);
 }
-.settings .bing-wallpaper-card[aria-pressed="true"] {
+.bing-wallpaper-card[aria-pressed="true"] > .bing-wallpaper-card-face {
+  --bing-wallpaper-selection-ring: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, transparent);
   border-color: var(--dsw-alias-brand-primary);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, transparent);
+}
+.settings .bing-wallpaper-card:focus-visible { outline: none; }
+.bing-wallpaper-card:focus-visible {
+  --bing-wallpaper-face-position: 0 calc(-1 * var(--bing-wallpaper-lift));
+  --bing-wallpaper-shadow: var(--bing-wallpaper-lift-shadow);
+  z-index: 1;
+}
+.bing-wallpaper-card:focus-visible > .bing-wallpaper-card-face { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+@media (hover: hover) and (pointer: fine) {
+  .bing-wallpaper-card:hover:not(:disabled) {
+    --bing-wallpaper-face-position: 0 calc(-1 * var(--bing-wallpaper-lift));
+    --bing-wallpaper-shadow: var(--bing-wallpaper-lift-shadow);
+    z-index: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bing-wallpaper-card-face { transition: none; }
 }
 .bing-wallpaper-card img {
   display: block;

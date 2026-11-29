@@ -11,10 +11,10 @@ import Inbox from 'kubai-icons-react/duotone/icons/inbox';
 import List from 'kubai-icons-react/duotone/icons/list';
 import Search from 'kubai-icons-react/duotone/icons/search';
 import Table from 'kubai-icons-react/duotone/icons/table';
-import { animateSharedDialog, visibleRect } from './surface-motion.js';
+import { animateCoverTransition, fittedImageRect } from './surface-motion.js';
 import appIcon from '../../assets/coreader-cr.png';
 import wordmark from '../../assets/coreader-wordmark-duo.png';
-import { ensurePdfJs, indexPaper, postReader, renderPaperCover } from './desktop-runtime.js';
+import { ensurePdfJs, indexPaper, postReader, readStore, renderPaperCover, writeStore } from './desktop-runtime.js';
 import { EmptySkeleton, EmptyState } from './empty-state.jsx';
 import './paper-library.css';
 
@@ -22,6 +22,7 @@ const api = window.reader;
 const statuses = { unread: '未读', reading: '在读', read: '已读' };
 const scopes = { all: '全部论文', recent: '最近阅读', uncategorized: '未分类' };
 const paperMime = 'application/x-elr-paper';
+const skipCategoryRemovalKey = 'skip-category-removal-confirmation';
 const empty = { papers: [], categories: [], tags: [] };
 const paperTitle = (paper) => paper.title || paper.name.replace(/\.pdf$/i, '');
 const normalize = (value) => value.normalize('NFKC').toLowerCase();
@@ -57,14 +58,22 @@ const libraryIcons = {
 
 function Icon({ name }) {
   const Glyph = libraryIcons[name];
-  return <Glyph size={17} trigger="none" style={{ '--kd-b': 'color-mix(in srgb, currentColor 40%, transparent)' }} />;
+  return <Glyph size={17} trigger="none" style={{ '--kd-b': 'color-mix(in srgb, currentColor var(--pl-icon-fill, 40%), transparent)' }} />;
 }
 
 const covers = new Map();
 const coverLanes = [Promise.resolve(), Promise.resolve(), Promise.resolve()];
 let nextCoverLane = 0;
 
-function PaperCover({ paper, open, onOpenCover, onCoverReady }) {
+async function loadPaperPreview(id, signal) {
+  const preview = covers.get(id) || await renderPaperCover(id, signal);
+  if (!preview || signal.aborted) return '';
+  covers.set(id, preview);
+  if (covers.size > 48) covers.delete(covers.keys().next().value);
+  return preview;
+}
+
+function PaperCover({ paper, onOpen, selecting }) {
   const ref = useRef(null);
   const [src, setSrc] = useState(() => covers.get(paper.id) || '');
   useEffect(() => {
@@ -75,58 +84,61 @@ function PaperCover({ paper, open, onOpenCover, onCoverReady }) {
         controller?.abort();
         return;
       }
+      if (controller && !controller.signal.aborted) return;
       controller = new AbortController();
       const { signal } = controller;
       const lane = nextCoverLane++ % coverLanes.length;
       coverLanes[lane] = coverLanes[lane].then(async () => {
         if (signal.aborted) return;
-        const preview = covers.get(paper.id) || await renderPaperCover(paper.id, signal);
-        if (!preview || signal.aborted) return;
-        covers.set(paper.id, preview);
-        if (covers.size > 48) covers.delete(covers.keys().next().value);
-        setSrc(preview);
+        const preview = await loadPaperPreview(paper.id, signal);
+        if (preview && !signal.aborted) setSrc(preview);
       }).catch(() => {});
     }, { root: ref.current.closest('.pl-results'), rootMargin: '100px' });
     observer.observe(ref.current);
     return () => { observer.disconnect(); controller?.abort(); };
   }, [paper.id, src]);
-  const image = useRef(null);
-  useLayoutEffect(() => {
-    if (image.current?.complete && image.current.naturalWidth) onCoverReady?.(paper.id, image.current);
-  }, [paper.id, src, onCoverReady]);
   return <button type="button" ref={ref} className="pl-cover" title={paperTitle(paper)}
-    aria-label={'阅读 ' + paperTitle(paper)} onClick={(event) => {
-      if (onOpenCover) onOpenCover(paper, image.current, !event.detail);
-      else open(paper);
-    }}>
-    {src ? <img ref={image} src={src} alt="" draggable={false} onLoad={(event) => onCoverReady?.(paper.id, event.currentTarget)} />
+    aria-label={'阅读 ' + paperTitle(paper)} inert={selecting} onClick={() => onOpen(paper)}>
+    {src ? <img src={src} alt="" draggable={false} />
       : <Icon name="paper" />}
   </button>;
 }
 
-function PaperAbstract({ paper, onSaved }) {
-  const [abstract, setAbstract] = useState(paper.abstract || '');
-  const [chinese, setChinese] = useState(false);
-  const [translation, setTranslation] = useState(paper.abstractTranslation || null);
-  const source = abstract.trim();
-  const current = translation?.source === source ? translation : null;
-  const request = useRef(null);
-  useEffect(() => () => request.current?.abort(), []);
-
-  async function toggle() {
-    if (chinese) {
-      setChinese(false);
-      request.current?.abort();
-      request.current = null;
-      return;
-    }
-    setChinese(true);
-    if (current?.text) return;
-
+function PaperPreview({ paper, initialSrc }) {
+  const [src, setSrc] = useState(() => initialSrc || covers.get(paper.id) || '');
+  const [unavailable, setUnavailable] = useState(false);
+  useEffect(() => {
+    if (src) return;
     const controller = new AbortController();
-    request.current = controller;
-    setTranslation(null);
-    try {
+    const { signal } = controller;
+    loadPaperPreview(paper.id, signal).then((preview) => {
+      if (signal.aborted) return;
+      if (preview) setSrc(preview);
+      else setUnavailable(true);
+    }).catch(() => { if (!signal.aborted) setUnavailable(true); });
+    return () => controller.abort();
+  }, [paper.id, src]);
+  return <div className="pl-detail-preview">
+    {src && !unavailable ? <img src={src} alt="论文首页预览" draggable={false} onError={() => setUnavailable(true)} />
+      : <p role="status">{unavailable ? '无法显示首页预览' : '正在加载首页预览…'}</p>}
+  </div>;
+}
+
+function PaperAbstract({ paper, onSaved, editable = false }) {
+  const [draft, setDraft] = useState(paper.abstract || '');
+  const abstract = editable ? draft : paper.abstract || '';
+  const [chinese, setChinese] = useState(!editable);
+  const [translation, setTranslation] = useState(null);
+  const source = abstract.trim();
+  const { id, abstract: savedAbstract, abstractTranslation } = paper;
+  const current = [abstractTranslation, translation].find((entry) => entry?.source === source);
+  const showChinese = chinese && Boolean(source) && !current?.error;
+
+  useEffect(() => {
+    if (!chinese || !source || current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function translate() {
       const paragraphs = [];
       const limit = 6000;
       let remaining = source;
@@ -139,44 +151,69 @@ function PaperAbstract({ paper, onSaved }) {
         }
         const part = remaining.slice(0, end).trim();
         remaining = remaining.slice(end).trimStart();
-        const result = await postReader('/translate', { text: part }, 300000, controller.signal);
+        const result = await postReader('/translate', { text: part }, 300000, signal);
         if (!result?.ok || typeof result.text !== 'string' || !result.text.trim()) {
           throw new Error(result?.error || '翻译未返回正文。');
         }
         paragraphs.push(result.text.trim());
       }
-      controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       const translated = paragraphs.join('\n\n');
-      if (source === paper.abstract) {
-        const record = await api.savePaperAbstractTranslation(paper.id, source, translated);
-        onSaved(paper.id, record);
+      setTranslation({ source, text: translated });
+      if (source === savedAbstract) {
+        // The current session can display a translation even if caching it fails.
+        const record = await api.savePaperAbstractTranslation(id, source, translated).catch(() => null);
+        if (record) onSaved(id, record);
       }
-      if (!controller.signal.aborted) setTranslation({ source, text: translated });
-    } catch (error) {
-      if (!controller.signal.aborted) {
+    }
+    void translate().catch((error) => {
+      if (!signal.aborted) {
         setTranslation({ source, error: error.timeout ? '摘要翻译超时。' : error.message || '摘要翻译失败。' });
       }
-    } finally {
-      if (request.current === controller) request.current = null;
-    }
+    });
+    return () => controller.abort();
+  }, [chinese, current, source, id, savedAbstract, onSaved]);
+
+  function toggle() {
+    if (current?.error) {
+      setTranslation(null);
+      setChinese(true);
+    } else setChinese(!chinese);
   }
 
-  return <section className="pl-abstract" aria-label="摘要">
+  return <section className={'pl-abstract' + (editable ? '' : ' is-reading')} aria-label="摘要">
     <div className="pl-abstract-heading">
-      <label htmlFor="pl-paper-abstract">摘要</label>
-      <button type="button" onClick={toggle} disabled={!abstract.trim()} aria-pressed={chinese}>
-        {chinese ? '查看原文' : '查看中文'}
-      </button>
+      {editable ? <label htmlFor="pl-paper-abstract">摘要</label> : <h3>摘要</h3>}
+      {(editable || source) && <button type="button" onClick={toggle} disabled={!source} aria-pressed={showChinese}>
+        {current?.error ? '重试中文' : showChinese ? '查看原文' : '查看中文'}
+      </button>}
     </div>
-    <textarea id="pl-paper-abstract" name="abstract" maxLength={10000} value={abstract} hidden={chinese}
-      onChange={(event) => setAbstract(event.target.value)} />
-    {current?.text && source !== paper.abstract && <input type="hidden" name="abstractTranslation" value={current.text} />}
-    {chinese && <div className="pl-abstract-translation" lang="zh-CN" tabIndex={0} aria-label="中文摘要"
+    {editable ? <textarea id="pl-paper-abstract" name="abstract" maxLength={10000} value={abstract} hidden={showChinese}
+      onChange={(event) => { setChinese(false); setDraft(event.target.value); }} />
+      : !showChinese && <p className="pl-abstract-original">{source || '暂无摘要'}</p>}
+    {editable && current?.text && source !== paper.abstract && <input type="hidden" name="abstractTranslation" value={current.text} />}
+    {current?.error && <p className="pl-error" role="status">{current.error}</p>}
+    {showChinese && <div className="pl-abstract-translation" lang="zh-CN" aria-label="中文摘要"
       aria-busy={!current}>
-      {current?.error ? <p className="pl-error" role="alert">{current.error}</p>
-        : current?.text || <p role="status">正在翻译摘要…</p>}
+      {current?.text || <p role="status">正在翻译摘要…</p>}
     </div>}
   </section>;
+}
+
+function PaperInformation({ paper, status, onAbstractSaved }) {
+  const fields = [['作者', paper.authors], ['出处', paper.venue], ['年份', paper.year],
+    ['阅读状态', status], ['DOI', paper.doi], ['arXiv', paper.arxiv]];
+  return <div className="pl-paper-information">
+    <dl className="pl-paper-metadata">
+      {fields.filter(([, value]) => value).map(([label, value]) => <div key={label}>
+        <dt>{label}</dt><dd>{value}</dd>
+      </div>)}
+    </dl>
+    {paper.tags?.length > 0 && <section className="pl-paper-detail-tags" aria-label="标签">
+      <h3>标签</h3><ul>{paper.tags.map((tag) => <li key={tag}>{tag}</li>)}</ul>
+    </section>}
+    <PaperAbstract paper={paper} onSaved={onAbstractSaved} />
+  </div>;
 }
 
 function PaperTagPicker({ catalog, selected, onChange, onCreate, busy }) {
@@ -329,52 +366,119 @@ function categoryTree(categories) {
   return walk(null, 0, '');
 }
 
-function LibraryDialog({ title, cancel, submit, busy, issue, children, action = '保存', destructive, details, tone, origin }) {
+function CategoryMenu({ entry, dismiss, create, remove }) {
+  const menu = useRef(null);
+  useLayoutEffect(() => {
+    const node = menu.current;
+    node.showPopover({ source: entry.trigger });
+    const { width, height } = node.getBoundingClientRect();
+    const fit = (point, size, limit) => Math.max(8, Math.min(point, limit - size - 8));
+    node.style.left = fit(entry.x, width, window.innerWidth) + 'px';
+    node.style.top = fit(entry.y, height, window.innerHeight) + 'px';
+    node.querySelector('button').focus({ preventScroll: true });
+    return () => { if (node.matches(':popover-open')) node.hidePopover(); };
+  }, [entry]);
+
+  function close() {
+    menu.current.hidePopover();
+    entry.trigger.focus({ preventScroll: true });
+    dismiss(entry);
+  }
+
+  return <div ref={menu} popover="auto" role="menu" aria-label={entry.category.name + '的分类操作'}
+    className="pl-category-menu" onToggle={(event) => {
+      if (!event.currentTarget.matches(':popover-open')) dismiss(entry);
+    }} onKeyDown={(event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+        return;
+      }
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const buttons = [...menu.current.querySelectorAll('button')];
+      const current = buttons.indexOf(document.activeElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+        : (current + buttons.length + (event.key === 'ArrowDown' ? 1 : -1)) % buttons.length;
+      buttons[next].focus({ preventScroll: true });
+    }}>
+    <button type="button" role="menuitem" onClick={() => { close(); create(entry.category); }}>
+      <Icon name="folderPlus" />新建子分类
+    </button>
+    <button type="button" role="menuitem" className="pl-remove-category" onClick={() => { close(); remove(entry.category); }}>
+      移除分类
+    </button>
+  </div>;
+}
+
+function LibraryDialog({ title, cancel, submit, busy, issue, children, action = '保存', destructive, paper, editing, onEdit, onRead, onDismiss, tone = '', cover }) {
   const ref = useRef(null);
+  const editButton = useRef(null);
+  const wasEditing = useRef(false);
+  const stopMotion = useRef(null);
+  const closing = useRef(false);
+  const backdropPointer = useRef(null);
+  const hasPaper = Boolean(paper);
   useLayoutEffect(() => {
     const dialog = ref.current;
     dialog.showModal();
-    if (!origin) return undefined;
-    const source = origin.button.closest('li, tr');
-    const titleParts = [source?.querySelector('.pl-paper-title')];
-    const titleInput = [dialog.querySelector('input[name="title"]')];
-    const last = origin.running.current;
-    const previous = last?.source === source ? last.stop?.capture() : null;
-    last?.stop?.();
-    const stop = animateSharedDialog(dialog, source, titleParts, titleInput, origin.keyboard, false, previous);
+    if (hasPaper) document.dispatchEvent(new CustomEvent('reader-glass-sync', { detail: dialog }));
+    if (cover) stopMotion.current = animateCoverTransition(dialog, cover);
     return () => {
-      const frame = stop?.capture();
-      const results = origin.button.closest('.pl-results');
-      stop?.();
-      if (dialog.open && origin.button.isConnected) {
-        origin.running.current = { source, stop: animateSharedDialog(dialog, source, titleParts, titleInput, origin.keyboard, true, frame) };
-        dialog.close();
-        queueMicrotask(() => {
-          if (!results?.isConnected || document.querySelector('dialog:modal')) return;
-          const active = document.activeElement;
-          if ((active === document.body || active === origin.button) && !visibleRect(origin.button, results.getBoundingClientRect())) {
-            results.focus({ preventScroll: true });
-          }
-        });
-      }
+      stopMotion.current?.();
+      stopMotion.current = null;
+      if (dialog.open) dialog.close();
     };
-  }, [origin]);
-  return <dialog ref={ref} className={'pl-dialog' + (details ? ' is-details' : '') + tone} aria-label={title}
-    onCancel={(event) => { event.preventDefault(); if (!busy) cancel(); }}
+  }, [cover, hasPaper]);
+  useLayoutEffect(() => {
+    if (wasEditing.current && !editing) editButton.current?.focus({ preventScroll: true });
+    wasEditing.current = editing;
+  }, [editing]);
+  function dismiss() {
+    if (busy || closing.current) return;
+    if (!hasPaper) { cancel(); return; }
+    closing.current = true;
+    stopMotion.current = animateCoverTransition(ref.current, cover, { onClosed: onDismiss, interrupt: stopMotion.current });
+  }
+  function onBackdrop(event) {
+    if (!hasPaper || event.currentTarget !== event.target) return false;
+    const { left, top, right, bottom } = event.currentTarget.getBoundingClientRect();
+    return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom;
+  }
+  const footer = <footer>
+    <button type="button" disabled={busy} onClick={editing ? cancel : dismiss}>{paper && !editing ? '关闭' : '取消'}</button>
+    {paper && !editing ? <>
+      <button ref={editButton} type="button" disabled={busy} onClick={onEdit}>编辑</button>
+      <button type="button" disabled={busy} className="pl-primary" onClick={onRead}>打开论文</button>
+    </> : <button type="submit" disabled={busy} className={destructive ? 'pl-danger' : 'pl-primary'}>{action}</button>}
+  </footer>;
+  const error = issue && <p className="pl-error" role="alert">{issue}</p>;
+  return <dialog ref={ref} className={'pl-dialog' + (paper ? ' is-details' : '') + tone} aria-label={title}
+    style={cover ? { '--pl-preview-ratio': cover.box.width / cover.box.height } : undefined}
+    onCancel={(event) => { event.preventDefault(); dismiss(); }}
+    onPointerDown={(event) => { backdropPointer.current = event.button === 0 && onBackdrop(event) ? event.pointerId : null; }}
+    onPointerCancel={() => { backdropPointer.current = null; }}
+    onClick={(event) => {
+      const startedOutside = backdropPointer.current !== null;
+      backdropPointer.current = null;
+      if (startedOutside && onBackdrop(event)) dismiss();
+    }}
     onKeyDown={(event) => { if (event.key === 'Escape') event.stopPropagation(); }}>
     <form onSubmit={submit}>
-      <h2>{title}</h2>
-      {children}
-      {issue && <p className="pl-error" role="alert">{issue}</p>}
-      <footer>
-        <button type="button" disabled={busy} onClick={cancel}>取消</button>
-        <button type="submit" disabled={busy} className={destructive ? 'pl-danger' : 'pl-primary'}>{action}</button>
-      </footer>
+      {paper ? <>
+        <PaperPreview paper={paper} initialSrc={cover?.src} />
+        <div className="pl-details-summary">
+          <h2 className="pl-detail-title">{editing ? '编辑论文信息' : paperTitle(paper)}</h2>
+          <div key={editing ? 'edit' : 'view'} className="pl-details-fields">{children}{error}</div>
+          {footer}
+        </div>
+      </> : <><h2>{title}</h2>{children}{error}{footer}</>}
     </form>
   </dialog>;
 }
 
-export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, onSettings, version, availableUpdate, updateState, onOpenUpdate, readerError, tone }) {
+export function PaperLibrary({ onOpen, onOpenFile, onSettings, version, availableUpdate, updateState, onOpenUpdate, readerError, tone }) {
   const [data, setData] = useState(empty);
   const [indexedPages, setIndexedPages] = useState(() => new Map());
   const indexedPapers = useRef(new Set());
@@ -394,10 +498,11 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
   const [tag, setTag] = useState('');
   const [status, setStatus] = useState('');
   const [sort, setSort] = useState('recent');
+  const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState(new Set());
+  const operationButton = useRef(null);
   const [editor, setEditor] = useState(null);
-  const detailMotion = useRef(null);
-  useEffect(() => () => detailMotion.current?.stop?.(), []);
+  const [categoryMenu, setCategoryMenu] = useState(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [loadFailed, setLoadFailed] = useState(false);
@@ -588,15 +693,41 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
     });
   }
 
-  function rememberAbstractTranslation(id, translation) {
+  function finishSelection() {
+    setSelecting(false);
+    setSelected(new Set());
+    operationButton.current?.focus({ preventScroll: true });
+  }
+
+  const paperSelection = (paper) => ({
+    'data-paper-selected': selecting && selected.has(paper.id) ? '' : undefined,
+    draggable: true,
+    onDragStart: (event) => startDrag(event, paper),
+    onClickCapture: selecting ? (event) => {
+      if (event.target.matches('.pl-paper-check')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      togglePaper(paper.id);
+    } : undefined,
+  });
+
+  const rememberAbstractTranslation = React.useCallback((id, translation) => {
     if (!alive.current) return;
     setData((previous) => ({ ...previous, papers: previous.papers.map((paper) =>
       paper.id === id && paper.abstract === translation.source ? { ...paper, abstractTranslation: translation } : paper) }));
-  }
+  }, []);
+
+  const detailPaper = editor?.kind === 'details'
+    ? data.papers.find(({ id }) => id === editor.paper.id) || editor.paper : null;
 
   function showEditor(value) {
     setError('');
-    setEditor(value.kind === 'details' ? { ...value, tags: value.paper.tags || [] } : value);
+    setEditor(value);
+  }
+
+  function endEditing() {
+    setError('');
+    setEditor((previous) => previous?.kind === 'details' ? { ...previous, editing: false, tags: undefined } : previous);
   }
 
   function updateDetailTags(tags) {
@@ -614,13 +745,31 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
     });
   }
 
+  function removeCategory(category, remember = false) {
+    let isCurrentBranch = false;
+    for (let item = active; item; item = categoryById.get(item.parent)) {
+      if (item.id === category.id) { isCurrentBranch = true; break; }
+    }
+    void mutate(() => api.removePaperCategory(category.id), () => {
+      if (remember) writeStore(skipCategoryRemovalKey, true);
+      if (isCurrentBranch) navigate(category.parent || 'uncategorized');
+      setEditor(null);
+    });
+  }
+
+  function requestCategoryRemoval(category) {
+    if (readStore(skipCategoryRemovalKey, false)) removeCategory(category);
+    else showEditor({ kind: 'remove', category });
+  }
+
   function submit(event) {
     event.preventDefault();
+    if (editor.kind === 'details' && !editor.editing) return;
     const values = Object.fromEntries(new FormData(event.currentTarget));
     if (editor.kind === 'details') {
       const initial = { ...editor.paper, title: paperTitle(editor.paper) };
       const changed = Object.fromEntries(Object.entries(values).filter(([key, value]) => key === 'status' || value !== (initial[key] || '')));
-      void mutate(() => api.updatePaperDetails(editor.paper.id, { ...changed, tags: editor.tags }), () => setEditor(null));
+      void mutate(() => api.updatePaperDetails(editor.paper.id, { ...changed, tags: editor.tags }), endEditing);
       return;
     }
     if (editor.kind === 'move') {
@@ -631,10 +780,7 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
       return;
     }
     if (editor.kind === 'remove') {
-      void mutate(() => api.removePaperCategory(editor.category.id), () => {
-        navigate(editor.category.parent || 'uncategorized');
-        setEditor(null);
-      });
+      removeCategory(editor.category, values.skipCategoryRemoval === 'on');
       return;
     }
     void mutate(() => api.savePaperCategory({
@@ -658,9 +804,21 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
     }
     return false;
   };
+  function openCategoryMenu(event, category, keyboard) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (busy || editor) return;
+    const trigger = event.currentTarget.querySelector('.pl-nav-button');
+    const rect = trigger.getBoundingClientRect();
+    setCategoryMenu({ category, trigger, x: keyboard ? rect.left : event.clientX, y: keyboard ? rect.bottom : event.clientY });
+  }
   const link = (key, name, icon, count, depth = 0, expandable = false) => <div key={key}
     className={'pl-nav-row' + (drop === key ? ' is-drop' : '')}
     style={{ '--pl-depth': Math.min(depth, 8) }}
+    onContextMenu={icon === 'folder' ? (event) => openCategoryMenu(event, categoryById.get(key), event.clientX === 0 && event.clientY === 0) : undefined}
+    onKeyDown={icon === 'folder' ? (event) => {
+      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) openCategoryMenu(event, categoryById.get(key), true);
+    } : undefined}
     onDragOver={(event) => dragOver(event, ['all', 'recent'].includes(key) ? null : key)}
     onDrop={(event) => {
       if (key === 'all' || key === 'recent') {
@@ -674,24 +832,33 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
         if (next.has(key)) next.delete(key); else next.add(key);
         return next;
       })} />}
-    <button type="button" className="pl-nav-button" aria-current={current === key ? 'page' : undefined}
+    <button type="button" className="pl-nav-button" aria-current={current === key ? 'page' : undefined} aria-haspopup={icon === 'folder' ? 'menu' : undefined}
       onClick={() => navigate(key)} title={name}>
-      <Icon name={icon} /><span>{name}</span>{count != null && <small>{count}</small>}
+      <Icon name={expandable && !collapsed.has(key) ? 'folderOpen' : icon} /><span>{name}</span>{count != null && <small>{count}</small>}
     </button>
   </div>;
 
   const tagButtons = (paper) => (paper.tags || []).slice(0, 6).map((value) => <button type="button" key={value}
-    className="pl-tag" title={value} onClick={() => setTag(value)}>{value}</button>);
-  const openTitle = (paper) => <button type="button" className="pl-paper-title" onClick={() => onOpen(paper)}
+    className="pl-tag" title={value} inert={selecting} onClick={() => setTag(value)}>{value}</button>);
+  const showPaperDetails = (paper, event) => {
+    const image = event.currentTarget.closest('.pl-gallery li')?.querySelector('.pl-cover > img');
+    const box = fittedImageRect(image, image?.closest('.pl-results'));
+    showEditor({ kind: 'details', paper, cover: box ? { box, image, src: image.currentSrc || image.src } : undefined });
+  };
+  const openTitle = (paper) => <button type="button" className="pl-paper-title" inert={selecting} onClick={() => onOpen(paper)}
     title={paperTitle(paper)}>{paperTitle(paper)}</button>;
-  const selectPaper = (paper) => <input type="checkbox" checked={selected.has(paper.id)}
+  const selectPaper = (paper) => <input type="checkbox" className="pl-paper-check" checked={selected.has(paper.id)}
     aria-label={'选择 ' + paperTitle(paper)} onChange={() => togglePaper(paper.id)} />;
-  const details = (paper) => <button type="button" className="pl-plain" title="论文详情"
-    aria-label={'编辑 ' + paperTitle(paper)} onClick={(event) => showEditor({
-      kind: 'details', paper, origin: { button: event.currentTarget, keyboard: !event.detail, running: detailMotion },
-    })}>详情</button>;
+  const details = (paper) => <button type="button" className="pl-plain" title="论文详情" inert={selecting}
+    aria-label={'查看详情 ' + paperTitle(paper)} onClick={(event) => showPaperDetails(paper, event)}>详情</button>;
 
   return <div className={'pl-home' + (drop === 'all' ? ' is-drop' : '')}
+    onKeyDown={(event) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || !selecting || editor) return;
+      event.preventDefault();
+      event.stopPropagation();
+      finishSelection();
+    }}
     onDragOver={(event) => dragOver(event, null)}
     onDrop={(event) => { if (event.dataTransfer.types.includes('Files')) acceptDrop(event, active?.id || null); }}
     onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDrop(null); }}
@@ -707,7 +874,7 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
         {link('uncategorized', scopes.uncategorized, 'uncategorized', data.papers.filter((paper) => !paper.category).length)}
       </nav>
       <div className="pl-section-heading"><span>分类</span><button type="button" className="pl-icon" title="新建分类"
-        aria-label="新建分类" onClick={() => showEditor({ kind: 'category', parent: active?.id || null })}><Icon name="folderPlus" /></button></div>
+        aria-label="新建分类" onClick={() => showEditor({ kind: 'category' })}><Icon name="folderPlus" /></button></div>
       <nav className="pl-folders" aria-label="自定义分类">
         {categories.filter((item) => !isHidden(item)).map((item) => link(item.id, item.name,
           'folder', categoryCount(item), item.depth, item.hasChildren))}
@@ -740,20 +907,29 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
     <section className="pl-main" aria-label={title}>
       <header className="pl-masthead">
         <div className="pl-title"><h1 title={active?.path}>{title}</h1><span>{active ? categoryCount(active) : rootCount} 篇</span></div>
-        {active && <button type="button" onClick={() => showEditor({ kind: 'category', category: active })}>管理分类</button>}
+        <div className="pl-head-actions">
+          {active && <button type="button" className="pl-manage-category"
+            onClick={() => showEditor({ kind: 'category', category: active })}>管理分类</button>}
+          <button type="button" className="pl-operation" ref={operationButton} aria-pressed={selecting}
+            disabled={!selecting && !visible.length} onClick={() => selecting ? finishSelection() : setSelecting(true)}>
+            {selecting ? '完成' : '操作'}
+          </button>
+        </div>
       </header>
       <div className="pl-controls">
-        <label className="pl-search"><Icon name="search" /><input type="search" aria-label="搜索论文" placeholder="搜索标题、作者、标签…"
-          value={query} onChange={(event) => setQuery(event.target.value)} /></label>
-        <select aria-label="标签筛选" value={tag} onChange={(event) => setTag(event.target.value)}>
-          <option value="">全部标签</option>{tags.map((value) => <option key={value}>{value}</option>)}
-        </select>
-        <select aria-label="阅读状态" value={status} onChange={(event) => setStatus(event.target.value)}>
-          <option value="">全部状态</option>{Object.entries(statuses).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-        </select>
-        <select aria-label="论文排序" value={sort} onChange={(event) => setSort(event.target.value)}>
-          <option value="recent">最近打开</option><option value="title">标题顺序</option><option value="year">年份倒序</option>
-        </select>
+        <div className="pl-filters">
+          <label className="pl-search"><Icon name="search" /><input type="search" aria-label="搜索论文" placeholder="搜索标题、作者、标签…"
+            value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+          <select aria-label="标签筛选" value={tag} onChange={(event) => setTag(event.target.value)}>
+            <option value="">全部标签</option>{tags.map((value) => <option key={value}>{value}</option>)}
+          </select>
+          <select aria-label="阅读状态" value={status} onChange={(event) => setStatus(event.target.value)}>
+            <option value="">全部状态</option>{Object.entries(statuses).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
+          <select aria-label="论文排序" value={sort} onChange={(event) => setSort(event.target.value)}>
+            <option value="recent">最近打开</option><option value="title">标题顺序</option><option value="year">年份倒序</option>
+          </select>
+        </div>
         <div className="pl-views" role="group" aria-label="论文显示方式">
           <button type="button" className="pl-view-button" aria-pressed={!gallery && layout === 'list'}
             onClick={(event) => selectViewMode('list', !event.detail)}>
@@ -771,15 +947,16 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
       </div>
       {notice && <div className="pl-feedback" role="status">{notice}</div>}
       {(error && !editor || readerError) && <div className="pl-error pl-feedback" role="alert">{error && !editor ? error : readerError}</div>}
-      {visible.length > 0 && <div className="pl-selection">
+      {selecting && visible.length > 0 && <div className="pl-selection">
         <label><input type="checkbox" checked={picked.length === visible.length}
           ref={(node) => { if (node) node.indeterminate = picked.length > 0 && picked.length !== visible.length; }}
           onChange={(event) => setSelected(new Set(event.target.checked ? visible.map((paper) => paper.id) : []))} />全选</label>
-        {picked.length > 0 && <><span>已选 {picked.length} 篇</span>
+        <span aria-live="polite">已选 {picked.length} 篇</span>
+        {picked.length > 0 && <>
           <button type="button" disabled={Boolean(busy)} onClick={() => showEditor({ kind: 'move', ids: picked })}>分类到…</button>
           {active && <button type="button" disabled={Boolean(busy)} onClick={removeFromCategory}>移出分类</button>}</>}
       </div>}
-      <div className="pl-results" ref={resultsRef} tabIndex={-1}>
+      <div className="pl-results" ref={resultsRef} tabIndex={-1} data-pl-selecting={selecting ? '' : undefined}>
         {busy === 'loading' && visible.length === 0 ? (
           <EmptySkeleton variant="library" rows={5} label="正在读取论文库…" />
         ) : loadFailed && visible.length === 0 ? (
@@ -814,20 +991,20 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
             secondaryAction={{ label: '导入文件夹', variant: 'secondary', onClick: () => importFiles(null, active?.id || null) }}
           />
         )) : gallery ? <ul className="pl-gallery" style={{ '--pl-cover-width': coverWidth + 'px' }}>
-          {visible.map((paper) => <li key={paper.id} draggable onDragStart={(event) => startDrag(event, paper)}>
-            <PaperCover paper={paper} open={onOpen} onOpenCover={onOpenCover} onCoverReady={onCoverReady} />
+          {visible.map((paper) => <li key={paper.id} {...paperSelection(paper)}>
+            {selecting && selectPaper(paper)}
+            <PaperCover paper={paper} onOpen={onOpen} selecting={selecting} />
             <div className="pl-gallery-caption">
               {openTitle(paper)}
               <div className="pl-gallery-actions">
-                {selectPaper(paper)}
                 <ReadingProgress paper={paper} indexedPages={indexedPages} />
                 {details(paper)}
               </div>
             </div>
           </li>)}
         </ul> : layout === 'list' ? <ul className="pl-list">
-          {visible.map((paper) => <li key={paper.id} draggable onDragStart={(event) => startDrag(event, paper)}>
-            {selectPaper(paper)}
+          {visible.map((paper) => <li key={paper.id} {...paperSelection(paper)}>
+            {selecting && selectPaper(paper)}
             <div className="pl-document-icon"><Icon name="paper" /></div>
             <div className="pl-paper-copy">
               {openTitle(paper)}
@@ -836,39 +1013,47 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
               {paper.tags?.length > 0 && <div className="pl-tags">{tagButtons(paper)}</div>}
               <ReadingProgress paper={paper} indexedPages={indexedPages} />
             </div>
-            <span className={'pl-state is-' + paperStatus(paper)}>{statuses[paperStatus(paper)]}</span>
-            {details(paper)}
+            <div className="pl-row-actions">
+              <span className={'pl-state is-' + paperStatus(paper)}>{statuses[paperStatus(paper)]}</span>
+              {details(paper)}
+            </div>
           </li>)}
         </ul> : <table className="pl-table">
           <colgroup>
-            <col className="pl-col-select" /><col className="pl-col-title" /><col className="pl-col-authors" />
+            {selecting && <col className="pl-col-select" />}<col className="pl-col-title" /><col className="pl-col-authors" />
             <col className="pl-col-year" /><col className="pl-col-category" /><col className="pl-col-tags" />
             <col className="pl-col-status" /><col className="pl-col-progress" /><col className="pl-col-actions" />
           </colgroup>
-          <thead><tr><th aria-label="选择" /><th><button type="button" onClick={() => setSort('title')}>标题</button></th>
+          <thead><tr>{selecting && <th aria-label="选择" />}<th><button type="button" onClick={() => setSort('title')}>标题</button></th>
             <th>作者</th><th><button type="button" onClick={() => setSort('year')}>年份</button></th>
             <th>分类</th><th>标签</th><th>状态</th><th>进度</th><th aria-label="操作" /></tr></thead>
-          <tbody>{visible.map((paper) => <tr key={paper.id} draggable onDragStart={(event) => startDrag(event, paper)}>
-            <td>{selectPaper(paper)}</td><td>{openTitle(paper)}</td>
+          <tbody>{visible.map((paper) => <tr key={paper.id} {...paperSelection(paper)}>
+            {selecting && <td>{selectPaper(paper)}</td>}<td>{openTitle(paper)}</td>
             <td><span className="pl-table-authors" title={paper.authors || undefined}>{paper.authors || '—'}</span></td>
-            <td>{paper.year || '—'}</td>
+            <td className="pl-paper-year">{paper.year || '—'}</td>
             <td>{categoryById.get(paper.category)?.path || '—'}</td>
             <td>{paper.tags?.length ? paper.tags.join('；') : '—'}</td>
-            <td>{statuses[paperStatus(paper)]}</td>
+            <td className="pl-paper-status">{statuses[paperStatus(paper)]}</td>
             <td><ReadingProgress paper={paper} indexedPages={indexedPages} compact /></td>
             <td>{details(paper)}</td>
           </tr>)}</tbody>
         </table>}
       </div>
     </section>
+    {categoryMenu && <CategoryMenu entry={categoryMenu}
+      dismiss={(entry) => setCategoryMenu((open) => open === entry ? null : open)}
+      create={(category) => showEditor({ kind: 'category', parent: category.id })} remove={requestCategoryRemoval} />}
     {editor && <LibraryDialog key={editor.kind + (editor.paper?.id || '')} tone={tone} busy={Boolean(busy)}
-      details={editor.kind === 'details'} origin={editor.origin} issue={error} submit={submit}
-      cancel={() => { setEditor(null); setError(''); }}
-      title={editor.kind === 'details' ? '论文详情' : editor.kind === 'move' ? '分类论文' : editor.kind === 'remove' ? '删除分类'
+      paper={detailPaper} editing={editor.editing} cover={editor.cover} issue={error} submit={submit}
+      onEdit={() => setEditor({ ...editor, paper: detailPaper, editing: true, tags: detailPaper.tags || [] })}
+      onRead={() => { setEditor(null); onOpen(detailPaper); }}
+      onDismiss={() => { setEditor(null); setError(''); }}
+      cancel={() => { if (editor.editing) endEditing(); else { setEditor(null); setError(''); } }}
+      title={editor.kind === 'details' ? '论文详情' : editor.kind === 'move' ? '分类论文' : editor.kind === 'remove' ? '移除分类'
         : editor.category ? '编辑分类' : '新建分类'}
-      action={editor.kind === 'remove' ? '删除分类' : editor.kind === 'move' ? '确认分类' : '保存'}
+      action={editor.kind === 'remove' ? '确认移除' : editor.kind === 'move' ? '确认分类' : '保存'}
       destructive={editor.kind === 'remove'}>
-      {editor.kind === 'details' ? <>
+      {editor.kind === 'details' ? editor.editing ? <>
         <div className="pl-fields pl-title-fields">
           <label>标题<input name="title" maxLength={400} defaultValue={paperTitle(editor.paper)} autoFocus required /></label>
           <label>作者<input name="authors" maxLength={600} defaultValue={editor.paper.authors} /></label>
@@ -886,19 +1071,23 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
           <label>arXiv<input name="arxiv" maxLength={80} defaultValue={editor.paper.arxiv} /></label>
         </div>
         <PaperTagPicker catalog={tags} selected={editor.tags} onChange={updateDetailTags} onCreate={createTag} busy={Boolean(busy)} />
-        <PaperAbstract paper={editor.paper} onSaved={rememberAbstractTranslation} />
-      </> : editor.kind === 'move' ? <>
+        <PaperAbstract paper={editor.paper} onSaved={rememberAbstractTranslation} editable />
+      </> : <PaperInformation paper={detailPaper} status={statuses[paperStatus(detailPaper)]} onAbstractSaved={rememberAbstractTranslation} />
+      : editor.kind === 'move' ? <>
         <label>将 {editor.ids.length} 篇论文分类到<select name="category" defaultValue={active?.id || ''} autoFocus>
           <option value="">未分类</option>{categoryOptions()}
         </select></label>
-      </> : editor.kind === 'remove' ? <p>删除「{editor.category.name}」及其子分类。论文和阅读记录会保留，所属论文归到上级分类。</p>
+      </> : editor.kind === 'remove' ? <>
+        <p>移除「{editor.category.name}」{editor.category.hasChildren ? '及其子分类' : ''}后，论文将归入「{categoryById.get(editor.category.parent)?.name || '未分类'}」，阅读记录会保留。</p>
+        <label className="pl-category-removal-option"><input type="checkbox" name="skipCategoryRemoval" />不再提示</label>
+      </>
         : <>
           <label>分类名称<input name="name" required maxLength={80} defaultValue={editor.category?.name} autoFocus /></label>
           <label>上级分类<select name="parent" defaultValue={editor.category?.parent || editor.parent || ''}>
             <option value="">顶级分类</option>{categoryOptions(true)}
           </select></label>
           {editor.category && <button type="button" className="pl-remove-category"
-            onClick={() => showEditor({ kind: 'remove', category: editor.category })}>删除分类…</button>}
+            onClick={() => requestCategoryRemoval(editor.category)}>移除分类…</button>}
         </>}
     </LibraryDialog>}
   </div>;

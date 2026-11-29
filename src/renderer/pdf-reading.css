@@ -338,15 +338,6 @@
   background: color-mix(in srgb, var(--dsw-alias-bg-base) 82%, var(--elr-glass-ambient));
 }
 .elr-pdf-translations[data-elr-motion-copy] { pointer-events: none; }
-/* Preserve the viewer's final layout and hit targets while the cover travels. */
-.elr-pdf-container[data-cover-opening] { opacity: 0; }
-.elr-cover-motion {
-  position: fixed;
-  z-index: 112;
-  pointer-events: none;
-  transform-origin: top left;
-  object-fit: contain;
-}
 .elr-pdf-translations.is-parallel .elr-parallel-sheet {
   box-sizing: border-box; padding: 6px clamp(5px, 2%, 16px) 10px; border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--dsw-alias-border-l1) 70%, transparent);

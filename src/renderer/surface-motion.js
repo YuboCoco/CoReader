@@ -296,27 +296,116 @@ export function animateComparePane(copy, keyboard, exiting, from) {
 }
 
 
-export function fittedImageRect(image) {
-  if (!image?.complete || !image.naturalWidth || !visibleRect(image)) return null;
-  const box = image.getBoundingClientRect();
+export function fittedImageRect(image, scrollArea) {
+  const viewport = scrollArea?.getBoundingClientRect() ?? new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+  const box = image?.complete && image.naturalWidth && visibleRect(image, viewport);
+  if (!box) return null;
   const scale = Math.min(box.width / image.naturalWidth, box.height / image.naturalHeight);
   const width = image.naturalWidth * scale;
   const height = image.naturalHeight * scale;
   return new DOMRect(box.left + (box.width - width) / 2, box.top + (box.height - height) / 2, width, height);
 }
 
-export function coverVisual(image, box, parent) {
-  const sprite = document.createElement('img');
-  sprite.src = image;
-  sprite.alt = '';
-  sprite.inert = true;
-  sprite.setAttribute('aria-hidden', 'true');
-  sprite.className = 'elr-cover-motion';
-  Object.assign(sprite.style, {
-    left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px',
-  });
-  parent.append(sprite);
-  return sprite;
+export function animateCoverTransition(dialog, cover, { onClosed, interrupt } = {}) {
+  const image = dialog.querySelector('.pl-detail-preview > img');
+  const summary = dialog.querySelector('.pl-details-summary');
+  const closing = Boolean(onClosed);
+  const phase = dialog.dataset.plCoverPhase;
+  const currentTransform = closing && phase === 'image' && image ? getComputedStyle(image).transform : 'none';
+  const currentClip = closing && phase === 'rim' ? getComputedStyle(dialog).clipPath : null;
+  const summaryOpacity = closing && summary ? getComputedStyle(summary).opacity : '1';
+  interrupt?.();
+
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  const completeClose = () => {
+    if (dialog.open) dialog.close();
+    onClosed?.();
+  };
+  if (motion.matches) {
+    if (closing) completeClose();
+    return;
+  }
+  const source = cover && (closing ? fittedImageRect(cover.image, cover.image.closest('.pl-results')) : cover.box);
+  const box = image?.getBoundingClientRect();
+  const canFly = source && box?.width && box.height && !(image.complete && !image.naturalWidth);
+  if (!closing && !canFly) return;
+
+  const animations = [];
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    image?.removeEventListener('error', finish);
+    window.removeEventListener('resize', finish);
+    motion.removeEventListener('change', finish);
+    dialog.removeAttribute('data-pl-cover-phase');
+    summary.inert = false;
+    for (const animation of animations) animation.cancel();
+  };
+  const finish = () => {
+    if (stopped) return;
+    if (closing) completeClose();
+    stop();
+  };
+  const easing = 'cubic-bezier(0.2, 0.7, 0.3, 1)';
+  const play = (node, frames, duration) => {
+    const animation = node.animate(frames, { duration, easing, fill: 'forwards' });
+    animations.push(animation);
+    return animation;
+  };
+  async function transition() {
+    if (!canFly) {
+      await play(dialog, [{ opacity: 1 }, { opacity: 0 }], 160).finished;
+      return;
+    }
+    const scale = Math.min(box.width / source.width, box.height / source.height);
+    const width = source.width * scale;
+    const height = source.height * scale;
+    const x = (box.width - width) / 2;
+    const y = (box.height - height) / 2;
+    const page = new DOMRect(box.left + x, box.top + y, width, height);
+    const transformOrigin = `${x}px ${y}px`;
+    const fittedTransform = boxTransform(source, page);
+    const frame = (transform) => ({ transform, transformOrigin, zIndex: 1 });
+    const outer = dialog.getBoundingClientRect();
+    const inset = [page.top - outer.top, outer.right - page.right, outer.bottom - page.bottom, page.left - outer.left]
+      .map((edge) => Math.max(0, edge) + 'px').join(' ');
+    const pageClip = 'inset(' + inset + ' round ' + getComputedStyle(image).borderTopLeftRadius + ')';
+    const shellClip = 'inset(0px round ' + getComputedStyle(dialog).borderTopLeftRadius + ')';
+
+    if (closing) {
+      if (!phase) await play(summary, [{ opacity: summaryOpacity }, { opacity: 0 }], 160).finished;
+      if (stopped) return;
+      if (phase !== 'image') {
+        dialog.dataset.plCoverPhase = 'rim';
+        const collapse = play(dialog, [{ clipPath: currentClip || shellClip }, { clipPath: pageClip }], 240);
+        await collapse.finished;
+        if (stopped) return;
+        dialog.dataset.plCoverPhase = 'image';
+        collapse.cancel();
+      } else dialog.dataset.plCoverPhase = 'image';
+      await play(image, [frame(currentTransform), frame(fittedTransform)], 500).finished;
+      return;
+    }
+
+    dialog.dataset.plCoverPhase = 'image';
+    await play(image, [frame(fittedTransform), frame('none')], 500).finished;
+    if (stopped) return;
+    dialog.dataset.plCoverPhase = 'rim';
+    await play(dialog, [{ clipPath: pageClip }, { clipPath: shellClip }], 240).finished;
+    if (stopped) return;
+    const reveal = play(summary, [{ opacity: 0 }, { opacity: 1 }], 160);
+    dialog.removeAttribute('data-pl-cover-phase');
+    await reveal.finished;
+  }
+
+  if (summary.contains(document.activeElement)) dialog.focus();
+  summary.inert = true;
+  image?.addEventListener('error', finish, { once: true });
+  window.addEventListener('resize', finish);
+  motion.addEventListener('change', finish);
+  void transition().then(finish, finish);
+  return stop;
 }
 
 export function cornerReveal(box, anchor, shift = 8) {

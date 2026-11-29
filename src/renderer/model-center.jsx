@@ -575,9 +575,11 @@ function BingWallpaperSettings({ value, onChange, highlighted = false }) {
                   bingWallpaperMarket: itemMarket,
                   bingWallpaperDate: !showingFavorites && item.date === wallpaper.items[0]?.date && !selectedDate ? '' : item.date,
                 })}>
-                <img src={item.thumbUrl} alt={item.title || item.date} loading="lazy" />
-                {isItemFav && <span className="bing-wallpaper-star" aria-hidden="true">★</span>}
-                <span className="bing-wallpaper-date">{formatShortDate(item.date)}</span>
+                <span className="bing-wallpaper-card-face">
+                  <img src={item.thumbUrl} alt={item.title || item.date} loading="lazy" />
+                  {isItemFav && <span className="bing-wallpaper-star" aria-hidden="true">★</span>}
+                  <span className="bing-wallpaper-date">{formatShortDate(item.date)}</span>
+                </span>
               </button>;
             })}
           </div>

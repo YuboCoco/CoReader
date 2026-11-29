@@ -1,0 +1,57 @@
+.polar-night {
+  position: relative;
+  isolation: isolate;
+  background-color: #18181a;
+  color: #eef2fa;
+}
+
+.polar-night__backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  background: #18181a;
+}
+
+.polar-night__backdrop::before,
+.polar-night__backdrop::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.polar-night__backdrop::before {
+  /* Extend past the clipping edge so the arc can breathe without exposing a seam. */
+  inset: -2%;
+  background: radial-gradient(ellipse 127% 86% at 108% 122% in oklab,
+    #67849a 14%, #4c6b8c 31%, #365e96 43%, #284b85 52%,
+    #1e3a64 61%, #17253d 72%, #18181a00 95%);
+  transform-origin: right bottom;
+  opacity: .94;
+  animation: polar-night-breathe 10s ease-in-out -2s infinite;
+}
+
+.polar-night__backdrop::after {
+  /* Two-tone grain with baked-in low alpha stays fixed above both gradients. */
+  background-image:
+    url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQMAAACQp+OdAAAABlBMVEUAAAD///+l2Z/dAAAAAnRSTlMHAU7Va2kAAAJLSURBVHicAUACv/0AY3qgfuHq8j0AxzltDaZ4FoAABRI6p07en3gAnHBjAAvmyCUAIT2tIrxws4UA2iEjYzYXe8MAef1ibPlmQ/EAH71hY718mZAAZ/PRmPCMiNMAkDQ/FNGq/3IASCc1+d40TrAAShDY1YN+EKQAV03XMTk8Jp8AVmlIOw0yNKcADHk9GiQ3v8IAi9IWIM+EfL4Axrq79Hc/MokAybuu7Qt9FKcAHuDtPA+PPrcAeLZ+IzgEfAEATUtUOL3MOvAAYyMgxktL+/8AvUIzdV//IOUAQG2Jb/ZDd/gA9B8eBIe6AOQAIW6Q8Ub9/QIARwUqF55f2YAAeGmDCnNn0oIAnAsD48D0nTMAdPGfWBqOAicAeFG260UQbUoArf6QZsHh5r8AjJ2fMOjkGtwAKLdA1+N4LMsAjAGWNCZRyzIAqwoYFD8DrS4AElhX1ntN2iAAxu7yT+Iy4S8AIXp5BCNlWcMAJxmlFD9OL3MAqeZdIgfFHb8AHrPQLhIKMzsAZmZH532kO70AGUO94FsCFEwAEJbV5AUjVxAAinvq2nBmUSIAx3q9V2bt22oAgTcHQDVoYuMAVDNVk4mZFUMAPXdQfuksQmwAT2POSEqZOlcAGlYfefm1q8kALmzMBMuZPlAADRlMHk0yULAAt2jXdsuyTmAAh3Ogo/M0gYoAWeEhP3wQLS0ArNwW+6zIEOoAEiQY9iG16wEAssDTeCulhhcADLPIv2FnJ1sAlz7n/iFgYWcAaruoi5KnOnkAnepwXiqdaIaOUerbj0EJWwAAAABJRU5ErkJggg=="),
+    radial-gradient(ellipse 43% 43% at 104% 113% in oklab,
+      #b45528 22%, #aa5e34 32%, #ad7945 38%, #a58b63 43%,
+      #6f7e88 53%, #52698799 67%, #52698700 94%);
+}
+
+@keyframes polar-night-breathe {
+  0%, 100% {
+    transform: none;
+    opacity: .52;
+  }
+  50% {
+    transform: translate(-.7%, -1.8%) scaleX(1.012);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .polar-night__backdrop::before { animation: none; }
+}

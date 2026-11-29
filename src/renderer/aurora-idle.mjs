@@ -13,6 +13,7 @@ export function installAuroraIdle(readSettings, subscribe) {
   let sampleRaf = null;
   let lastPointerMove = 0;
   let activePrism = false;
+  let pauseOnPointerMove = false;
   let mode = 'smooth';
   let idleDelayMs = 1200;
 
@@ -56,7 +57,7 @@ export function installAuroraIdle(readSettings, subscribe) {
   };
 
   const onPointerMove = () => {
-    if (!activePrism) return;
+    if (!pauseOnPointerMove) return;
     const now = performance.now();
     if (now - lastPointerMove < 120) return;
     lastPointerMove = now;
@@ -114,6 +115,7 @@ export function installAuroraIdle(readSettings, subscribe) {
     const changed = nextPrism !== activePrism || nextMode !== mode;
 
     activePrism = nextPrism;
+    pauseOnPointerMove = nextPrism && tone === 'prism-light';
     mode = nextMode;
 
     if (!activePrism) {

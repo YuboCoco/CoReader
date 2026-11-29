@@ -15,12 +15,14 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   const [mode, setMode] = useState('pdf');
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [outline, setOutline] = useState({ status: 'loading', nodes: [] });
+  const [originalSection, setOriginalSection] = useState(null);
   const [target, setTarget] = useState(null);
   const [selectedParagraph, setSelectedParagraph] = useState(null);
   const [hover, setHover] = useState(null);
   const [ratio, setRatio] = useState(() => Math.min(72, Math.max(32, Number(readStore('pdf-compare-width', 52)) || 52)));
   const [translatedRead, setTranslatedRead] = useState(null);
   const outlineRequest = useRef(null);
+  const originalSectionRef = useRef(null);
   const anchor = useRef(null);
   const navigation = useRef(0);
   const owner = useRef('pdf');
@@ -30,6 +32,12 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   const currentMode = useRef(mode);
   currentMode.current = mode;
 
+  function updateOriginalSection(section) {
+    if (originalSectionRef.current === section) return;
+    originalSectionRef.current = section;
+    setOriginalSection(section);
+  }
+
   useEffect(() => {
     setMode('pdf');
     setTarget(null);
@@ -37,6 +45,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     setHover(null);
     setTranslatedRead(null);
     setOutline({ status: 'loading', nodes: [] });
+    updateOriginalSection(null);
     anchor.current = null;
     restore.current = null;
     originalScale.current = null;
@@ -176,6 +185,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     anchor.current = next;
     setTarget(next);
     setTranslatedRead(null);
+    if (currentMode.current === 'pdf') updateOriginalSection(null);
   }
 
   function highlightOutlineTarget(location) {
@@ -481,6 +491,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     };
   }, [mode, ready, edition]);
 
+  const originalOutlineEntries = mode === 'pdf' ? outline.entries : null;
   useEffect(() => {
     if (!ready || (mode !== 'compare' && (mode !== 'pdf' || !outlineOpen))) return;
     const node = container.current;
@@ -493,6 +504,12 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
         frame = 0;
         if (owner.current !== 'pdf') return;
         const location = originalLocation();
+        if (mode === 'pdf') {
+          anchor.current = location;
+          const section = outlineAt(originalOutlineEntries || [], location)?.id || 'page-' + location.page;
+          updateOriginalSection(section);
+          return;
+        }
         const prior = anchor.current;
         if (prior?.page === location.page && Math.abs(prior.y - location.y) < 10 && Math.abs(prior.x - location.x) < 12) return;
         setAnchor(location);
@@ -501,12 +518,13 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     const inputs = ['wheel', 'pointerdown', 'keydown'];
     for (const kind of inputs) node.addEventListener(kind, takeControl, { passive: true });
     node.addEventListener('scroll', track, { passive: true });
+    if (mode === 'pdf') track();
     return () => {
       cancelAnimationFrame(frame);
       for (const kind of inputs) node.removeEventListener(kind, takeControl);
       node.removeEventListener('scroll', track);
     };
-  }, [mode, ready, outlineOpen, edition]);
+  }, [mode, ready, outlineOpen, edition, originalOutlineEntries]);
 
   useEffect(() => {
     if (mode !== 'compare' || !ready) return;
@@ -643,7 +661,8 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   }
 
   const currentLocation = translatedRead?.page === page ? translatedRead : target?.page === page ? target : { page };
-  const current = outline.entries?.length ? outlineAt(outline.entries, currentLocation)?.id : 'page-' + page;
+  const current = (mode === 'pdf' && originalSection) ||
+    (outline.entries?.length ? outlineAt(outline.entries, currentLocation)?.id : 'page-' + page);
   return { mode, changeMode, showSource, locateSource, outline, outlineOpen, setOutlineOpen, loadOutline, loadBlocks, getChapter,
     target, current, ratio, jump, onOriginalPage, followTranslation, selectedParagraph, hover, setHover, getAssets, loadMedia,
     useTranslation: () => {
@@ -786,7 +805,7 @@ export function OriginalPdfMediaAction({ hit, container, label, onExplain }) {
   </div>, hit.node);
 }
 
-export function PdfOutline({ id, open = true, nodes, current, status, onJump, onRetry }) {
+export const PdfOutline = React.memo(function PdfOutline({ id, open = true, nodes, current, status, onJump, onRetry }) {
   const [collapsed, setCollapsed] = useState(() => new Set());
   function toggle(id) {
     setCollapsed((old) => {
@@ -822,7 +841,7 @@ export function PdfOutline({ id, open = true, nodes, current, status, onJump, on
         : <EmptyState size="card" icon="list" title="这篇 PDF 没有目录" />)}
     </nav>
   </aside>;
-}
+});
 
 export function PdfSplitHandle({ stage, ratio, onChange, onInteraction }) {
   const drag = useRef(null);

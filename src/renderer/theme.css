@@ -319,9 +319,9 @@
   --elr-prism-g3: rgb(72 216 196 / .28);
 }
 
-/* 极夜流光 — Restrained deep aurora tailored for Liquid Glass */
+/* 极夜流光 */
 .elr-tone-prism-dark {
-  --dsw-alias-bg-base: #0d1118;
+  --dsw-alias-bg-base: #18181a;
   --dsw-alias-bg-layer-1: #161c27;
   --dsw-alias-bg-layer-2: #202838;
   --dsw-alias-bg-overlay: #1a212e;
@@ -337,9 +337,6 @@
   --elr-glass-saturation: 128%;
   --elr-glass-ambient: #253b61;
   --elr-glass-bounce: #2b2449;
-  --elr-prism-g1: rgb(56 138 255 / .34);
-  --elr-prism-g2: rgb(146 96 255 / .30);
-  --elr-prism-g3: rgb(32 196 176 / .26);
 }
 
 :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark) {
@@ -348,7 +345,7 @@
   background-color: var(--dsw-alias-bg-base);
 }
 
-:is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark)::before {
+:is(.elr-view, .pl-home).elr-tone-prism-light::before {
   content: '';
   position: fixed;
   inset: -10%;
@@ -363,28 +360,34 @@
   will-change: transform;
 }
 
-html[data-elr-aurora-mode="quality"] :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark)::before {
+html[data-elr-aurora-mode="quality"] :is(.elr-view, .pl-home).elr-tone-prism-light::before {
   animation-timing-function: ease-in-out;
 }
 
-html[data-elr-aurora-tier="1"] :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark)::before {
+html[data-elr-aurora-tier="1"] :is(.elr-view, .pl-home).elr-tone-prism-light::before {
   animation-timing-function: steps(120, end);
 }
 
-html[data-elr-aurora-tier="2"] :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark)::before {
+html[data-elr-aurora-tier="2"] :is(.elr-view, .pl-home).elr-tone-prism-light::before {
   animation-duration: 32s;
   animation-timing-function: steps(96, end);
 }
 
-html:is([data-elr-interacting="on"], [data-elr-aurora-paused="on"]) :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark)::before,
-body:is(.elr-card-dragging, .elr-gesturing) :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark)::before {
+html:is([data-elr-interacting="on"], [data-elr-aurora-paused="on"]) :is(.elr-view, .pl-home).elr-tone-prism-light::before,
+body:is(.elr-card-dragging, .elr-gesturing) :is(.elr-view, .pl-home).elr-tone-prism-light::before,
+html:is([data-elr-interacting="on"], [data-elr-aurora-paused="on"]) .elr-view > .polar-night__backdrop::before,
+body:is(.elr-card-dragging, .elr-gesturing) .elr-view > .polar-night__backdrop::before {
   animation-play-state: paused;
 }
 
-html[data-elr-aurora-mode="off"] :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark)::before {
+html[data-elr-aurora-mode="off"] :is(.elr-view, .pl-home).elr-tone-prism-light::before,
+html[data-elr-aurora-mode="off"] .elr-view > .polar-night__backdrop::before {
   animation: none;
   transform: none;
 }
+
+.elr-view.elr-library-view.polar-night { background-image: none; }
+html[data-elr-bing-wallpaper="on"] .elr-view > .polar-night__backdrop { display: none; }
 
 :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark) :is(.elr-body, .elr-main, .elr-side, .elr-feature-workspace, .elr-pdf-wrap) {
   background: transparent;
@@ -406,7 +409,7 @@ html[data-elr-aurora-mode="off"] :is(.elr-view, .pl-home):is(.elr-tone-prism-lig
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark)::before {
+  :is(.elr-view, .pl-home).elr-tone-prism-light::before {
     animation: none;
     transform: none;
   }

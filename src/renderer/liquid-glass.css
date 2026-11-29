@@ -32,6 +32,10 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
 }
 
 @media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
+  html:root .pl-dialog.is-details[data-elr-liquid][data-elr-liquid-ink]:not([data-pl-cover-phase="image"]) {
+    backdrop-filter: blur(14px) saturate(var(--elr-liquid-saturation)) brightness(var(--elr-liquid-brightness));
+  }
+
   html:root .elr-pdf-translations.is-parallel[data-elr-liquid][data-elr-liquid-ink] {
     --elr-parallel-paper: radial-gradient(ellipse at top left,
       rgb(255 255 255 / calc(var(--elr-liquid-highlight) * .42)), transparent 60%),
