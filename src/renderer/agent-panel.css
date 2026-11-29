@@ -11,6 +11,10 @@
   border-radius: var(--elr-card-content-radius);
   background: var(--elr-card-content-bg);
 }
+[data-elr-docked-card="agent"] .elr-agent-feed:has(> .elr-agent-feed-empty:only-child) {
+  display: grid;
+  align-content: safe center;
+}
 .elr-agent-empty { margin: 10px 0; color: var(--dsw-alias-label-secondary); font-size: calc(12px + var(--elr-card-font-adjust, 0px)); line-height: 1.65; }
 .elr-agent-empty p { margin: 0; }
 .elr-agent-turn { display: flow-root; margin: 0 0 15px; overflow-wrap: anywhere; }
@@ -111,3 +115,26 @@
 .elr-agent-cite:hover, .elr-agent-remove:hover { background: var(--dsw-alias-bg-layer-2); }
 .elr-agent-remove { flex: 0 0 20px; padding: 0; background: transparent; color: var(--dsw-alias-label-secondary); border: none; border-radius: 4px; cursor: pointer; }
 .elr-agent-error { display: flex; align-items: center; gap: 6px; font-size: calc(12px + var(--elr-card-font-adjust, 0px)); color: var(--dsw-alias-state-error-primary); }
+
+.elr-body.dock-bottom [data-elr-docked-card="agent"] .elr-agent-slot:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 220px;
+  grid-template-rows: minmax(0, 1fr);
+  gap: 10px;
+  padding: 0 var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading);
+
+  > .elr-agent-feed { margin: 0; }
+  > .elr-agent-compose {
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+  }
+  .elr-agent-compose > .elr-agent-quotes { overscroll-behavior: contain; }
+  .elr-agent-compose > textarea {
+    flex: 1 1 auto;
+    max-height: none;
+    resize: none;
+  }
+  .elr-agent-actions { flex: none; }
+  .elr-agent-send { flex-basis: 100%; }
+}

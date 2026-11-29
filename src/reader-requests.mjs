@@ -1,6 +1,7 @@
 import { analysisBudget, readAnalysisMarkdown } from './paper-analysis.js';
 import { analyzeFigure, analyzePaper, resolveReferenceBatch, referenceFields, referenceWindow } from './research.mjs';
 import { makeMessages } from './model.mjs';
+import { localTranslationModels } from './model-capabilities.mjs';
 
 const limitByAction = { '/translate': 6000, '/term': 200, '/formula': 4000, '/summary': 12000000 };
 const formulaPrompt = '结合提供的英文论文文字，用简体中文解释公式的含义、符号、论文中的作用和实现要点。用 Markdown 与 LaTeX。区分已知与推测，不猜测未说明的符号。';
@@ -8,6 +9,20 @@ const formulaPrompt = '结合提供的英文论文文字，用简体中文解释
 function string(value, max) {
   return typeof value === 'string' ? value.trim().slice(0, max) : '';
 }
+
+export function selectionTranslationModel(path, body) {
+  if (path !== '/translate' || body.full !== false || body.translationModel == null) return null;
+  const { provider, model, reasoningEffort } = body.translationModel;
+  if (typeof provider !== 'string' || !provider || typeof model !== 'string' || !model
+    || (reasoningEffort !== undefined && typeof reasoningEffort !== 'string')) {
+    throw new Error('请重新选择可用的翻译模型。');
+  }
+  if (provider === 'local' && !Object.hasOwn(localTranslationModels, model)) {
+    throw new Error('请选择可用的离线翻译模型。');
+  }
+  return { provider, model, reasoningEffort };
+}
+
 export async function runReaderRequest(path, body, signal, { modelCall, modelInfo, metadata, openAlexKey }) {
   if (path === '/references/resolve') {
     return { ok: true, results: await resolveReferenceBatch(body.entries, signal, openAlexKey, modelCall) };

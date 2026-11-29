@@ -1,5 +1,4 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import ChevronRight from 'kubai-icons-react/icons/chevron-right';
 import Files from 'kubai-icons-react/icons/files';
 import TagPlus from 'kubai-icons-react/icons/tag-plus';
 import FileText from 'kubai-icons-react/duotone/icons/file-text';
@@ -53,7 +52,7 @@ function ReadingProgress({ paper, indexedPages, compact = false }) {
 const libraryIcons = {
   all: Files, recent: History, uncategorized: Inbox, folder: Folder, paper: FileText,
   search: Search, folderPlus: FolderPlus, folderOpen: FolderOpen, tagPlus: TagPlus,
-  list: List, table: Table, gallery: Grid, chevron: ChevronRight,
+  list: List, table: Table, gallery: Grid,
 };
 
 function Icon({ name }) {
@@ -668,13 +667,13 @@ export function PaperLibrary({ onOpen, onOpenCover, onCoverReady, onOpenFile, on
         if (event.dataTransfer.types.includes('Files')) acceptDrop(event, null);
       } else acceptDrop(event, key);
     }}>
-    {expandable && <button type="button" className={'pl-expand' + (collapsed.has(key) ? '' : ' is-open')}
+    {expandable && <button type="button" className="pl-expand"
       aria-expanded={!collapsed.has(key)} aria-label={(collapsed.has(key) ? '展开 ' : '收起 ') + name}
       onClick={() => setCollapsed((previous) => {
         const next = new Set(previous);
         if (next.has(key)) next.delete(key); else next.add(key);
         return next;
-      })}><Icon name="chevron" /></button>}
+      })} />}
     <button type="button" className="pl-nav-button" aria-current={current === key ? 'page' : undefined}
       onClick={() => navigate(key)} title={name}>
       <Icon name={icon} /><span>{name}</span>{count != null && <small>{count}</small>}

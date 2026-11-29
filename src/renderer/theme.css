@@ -494,7 +494,7 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"] :is(.elr-view, .p
   --elr-liquid-primary: rgb(0 0 0 / .86);
   --elr-liquid-secondary: rgb(60 60 67 / .70);
   --elr-liquid-icon: black;
-  --elr-liquid-icon-opacity: .86;
+  --elr-liquid-icon-opacity: 1;
   --elr-liquid-ink-blend: multiply;
   --elr-liquid-highlight: .30;
   --elr-liquid-light-inset: inset 1px 2px 5px -3px rgb(255 255 255 / .55);
@@ -506,6 +506,10 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"] :is(.elr-view, .p
   --elr-liquid-row-hover: rgb(255 255 255 / .42);
   --elr-liquid-row-selected: rgb(255 255 255 / .76);
   --elr-liquid-row-outline: rgb(255 255 255 / .65);
+  --elr-liquid-inset-fill: color-mix(in srgb, var(--elr-liquid-base) 10%, transparent);
+  --elr-liquid-reading-fill: color-mix(in srgb, var(--elr-liquid-base) 58%, transparent);
+  --elr-liquid-control-fill: color-mix(in srgb, var(--elr-liquid-base) 32%, transparent);
+  --elr-liquid-control-selected: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, var(--elr-liquid-control-fill));
 
   --elr-liquid-opacity: clamp(0, calc((var(--elr-liquid-thin) +
     (var(--elr-liquid-dense) - var(--elr-liquid-thin)) * var(--elr-liquid-density) + var(--elr-liquid-protection)) *
@@ -528,7 +532,6 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"] :is(.elr-view, .p
   --elr-liquid-primary: rgb(255 255 255 / .94);
   --elr-liquid-secondary: rgb(235 235 245 / .64);
   --elr-liquid-icon: white;
-  --elr-liquid-icon-opacity: .94;
   --elr-liquid-ink-blend: plus-lighter;
   --elr-liquid-highlight: .10;
   --elr-liquid-light-inset: inset 1px 2px 5px -3px rgb(255 255 255 / .18);
@@ -540,6 +543,9 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"] :is(.elr-view, .p
   --elr-liquid-row-hover: rgb(255 255 255 / .09);
   --elr-liquid-row-selected: rgb(255 255 255 / .17);
   --elr-liquid-row-outline: rgb(255 255 255 / .23);
+  --elr-liquid-inset-fill: color-mix(in srgb, var(--elr-liquid-base) 16%, transparent);
+  --elr-liquid-reading-fill: color-mix(in srgb, var(--elr-liquid-base) 54%, transparent);
+  --elr-liquid-control-fill: color-mix(in srgb, var(--elr-liquid-base) 38%, transparent);
 }
 
 [data-elr-liquid="dark"] {

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, protocol, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, protocol, safeStorage, session, shell } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import { cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -20,12 +20,12 @@ import { createChatGPTAuth } from './chatgpt.mjs';
 import { createKimiCode } from './kimi-code.mjs';
 import { analyzeFigure, analyzePaper, organizeReferences } from './research.mjs';
 import { createHash, randomUUID } from 'node:crypto';
-import { runReaderRequest } from './reader-requests.mjs';
+import { runReaderRequest, selectionTranslationModel } from './reader-requests.mjs';
 import { runReadingAgent } from './reading-agent.mjs';
 import { locateCodeBuddy, readCodeBuddyModels, runCodeBuddy } from './codebuddy.mjs';
 import { createLocalTranslator } from './local-translation.mjs';
 import { detectPdfLayout } from './layout-model.mjs';
-import { findAppUpdateDetails, selectUpdateAsset } from './app-updates.mjs';
+import { createUpdateChecker, selectUpdateAsset } from './app-updates.mjs';
 
 const origin = 'litreader://app';
 const isMac = process.platform === 'darwin';
@@ -47,7 +47,6 @@ let bingWallpaper;
 const jobs = new Map();
 const appLifetime = new AbortController();
 const execFileAsync = promisify(execFile);
-let updateCheck;
 let updateDownloadController = null;
 const translationBundle = app.isPackaged ? join(process.resourcesPath, 'haidass')
   : fileURLToPath(new URL('../release/runtime/haidass/', import.meta.url));
@@ -760,19 +759,23 @@ async function readerRequest(event, path, body) {
   jobs.set(body.request, controller);
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(path === '/summary' ? 790000 : path === '/agent' ? 490000 : 290000)]);
   try {
-    const translation = path === '/translate' ? translationPreference() : null;
+    const override = selectionTranslationModel(path, body);
+    const translation = override?.provider === 'local'
+      ? { mode: 'local', model: override.model }
+      : path === '/translate' && !override ? translationPreference() : null;
     if (translation?.mode === 'local') {
       return { ok: true, ...await translateOffline(body.text, translation, signal) };
     }
     const separate = translation?.mode === 'separate';
-    if (!separate && body.provider && !connectionProviders.includes(body.provider)) throw new Error('请重新选择可用模型。');
-    const provider = body.provider || currentConfig().provider;
+    const requested = override || body;
+    if (!separate && requested.provider && !connectionProviders.includes(requested.provider)) throw new Error('请重新选择可用模型。');
+    const provider = requested.provider || currentConfig().provider;
     const stored = separate ? translateWithConfiguredProfile() : providerConfig(provider);
-    const chosenModel = separate ? stored.model : body.model || stored.model;
+    const chosenModel = separate ? stored.model : requested.model || stored.model;
     const sameModel = chosenModel === stored.model;
     const config = await configuredSelection({ provider: stored.provider, model: chosenModel,
       ...(sameModel ? { contextWindow: stored.contextWindow } : {}),
-      effort: separate ? stored.effort : body.reasoningEffort ?? (sameModel ? stored.effort : 'default') });
+      effort: separate ? stored.effort : requested.reasoningEffort ?? (sameModel ? stored.effort : 'default') });
     const credential = await getCredential(config, savedKey(stored));
     if (path === '/figure' && (config.images === 'no'
       || (config.provider === 'deepseek' && config.images === 'auto' && !/^deepseek-(?:flash|v4(?:\.1)?-flash)/.test(config.model)))) {
@@ -1060,18 +1063,18 @@ function attachActions() {
   });
   registerHandler('job:cancel', (_event, request) => jobs.get(request)?.abort());
   registerHandler('app:version', () => app.getVersion());
-  registerHandler('app:check-update', async (_event, force = false) => {
-    if (force) updateCheck = null;
-    if (!updateCheck) {
-      updateCheck = findAppUpdateDetails(app.getVersion(), fetchThroughSystem,
-        AbortSignal.any([appLifetime.signal, AbortSignal.timeout(10000)])).catch((error) => {
-        updateCheck = null;
-        if (force) throw new Error('检查更新失败，请确认网络或系统代理连接正常。');
-        return null;
-      });
-    }
-    return updateCheck;
+  const updateSession = session.fromPartition('coreader-update-check');
+  const checkUpdate = createUpdateChecker(app.getVersion(), {
+    signal: appLifetime.signal,
+    fetcher: (url, options) => updateSession.fetch(url, options),
+    request: (options) => net.request({ ...options, session: updateSession }),
+    reloadProxy: async (signal) => {
+      await updateSession.forceReloadProxyConfig();
+      signal.throwIfAborted();
+      await updateSession.closeAllConnections();
+    },
   });
+  registerHandler('app:check-update', (_event, force) => checkUpdate(force));
   registerHandler('app:cancel-update', () => {
     updateDownloadController?.abort();
     updateDownloadController = null;
@@ -1371,6 +1374,16 @@ function createWindow() {
     window.on('leave-full-screen', () => window.webContents.send('window:fullscreen-changed', false));
   } else {
     mainWindow.removeMenu();
+  }
+  if (!app.isPackaged) {
+    const { webContents } = mainWindow;
+    webContents.on('before-input-event', (event, input) => {
+      const reloadModifier = isMac ? input.meta && !input.control : input.control && !input.meta;
+      if (input.type !== 'keyDown' || input.isComposing || !reloadModifier ||
+          input.alt || input.shift || input.key.toLowerCase() !== 'r') return;
+      event.preventDefault();
+      if (!input.isAutoRepeat) webContents.reloadIgnoringCache();
+    });
   }
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());

@@ -1,4 +1,5 @@
-import { captionOfLine, equationNumber, equationNumberPattern } from './pdf-reading.mjs';
+import { captionOfLine, equationNumber, equationNumberPattern, visualCaptionLabel } from './pdf-reading.mjs';
+import { extractPdfWordRuns } from './pdf-text-align.mjs';
 
 const mathSymbols = /[=≈≠≤≥±∑∏∫√∞∂∇×÷→←↦∈∉∩∪⊗⊕−^_]/u;
 const mathToken = String.raw`(?:\\[a-zA-Z]+(?:\{[^{}\n]+\})*|[\p{L}\p{N}](?:[_^₀-₉⁰-⁹][\p{L}\p{N}{}]*)?|[∑∏∫√∂∇∞]|[a-zA-Z]{1,3}\([^(),.;\n]{1,45}\)|-?\d+(?:\.\d+)?|[xyz]\[[^\]\n]+\])`;
@@ -76,11 +77,16 @@ export function pdfGraphics(operators, ops, pageBox, hasText) {
   const stack = [];
   let matrix = [1, 0, 0, 1, 0, 0];
   let clip = pageBox;
+  let pendingClip = false;
+  let form = null;
   const pictures = [];
   const drawings = [];
+  const figureForms = [];
+  const textClips = new Map();
   const forms = new Set([ops.paintFormXObjectBegin, ops.beginGroup]);
   const ends = new Set([ops.restore, ops.paintFormXObjectEnd, ops.endGroup]);
   const images = new Set([ops.paintImageXObject, ops.paintInlineImageXObject, ops.paintImageMaskXObject]);
+  const text = new Set([ops.showText, ops.showSpacedText, ops.nextLineShowText, ops.nextLineSetSpacingShowText]);
   const unit = [0, 0, 1, 1];
   const add = (collection, box, transform = matrix) => {
     if (!box || !clip) return;
@@ -95,15 +101,20 @@ export function pdfGraphics(operators, ops, pageBox, hasText) {
     const fn = operators.fnArray[i];
     const args = operators.argsArray[i] || [];
     if (fn === ops.save || forms.has(fn)) {
-      stack.push({ matrix, clip });
+      stack.push({ matrix, clip, form });
       const transform = fn === ops.beginGroup ? args[0]?.matrix : args[0];
       const bbox = fn === ops.beginGroup ? args[0]?.bbox : args[1];
       if (forms.has(fn) && transform) matrix = multiply(matrix, transform);
       if (forms.has(fn) && bbox && clip) clip = intersection(clip, transformed(bbox, matrix));
+      if (fn === ops.paintFormXObjectBegin) form = clip ? { bounds: clip, drawingStart: drawings.length } : null;
     } else if (ends.has(fn)) {
+      if (fn === ops.paintFormXObjectEnd && form && drawings.length - form.drawingStart >= 8 &&
+        area(form.bounds) < area(pageBox) * .6) figureForms.push(form.bounds);
       const state = stack.pop();
-      if (state) ({ matrix, clip } = state);
+      if (state) ({ matrix, clip, form } = state);
     } else if (fn === ops.transform) matrix = multiply(matrix, args);
+    else if (fn === ops.clip || fn === ops.eoClip) pendingClip = true;
+    else if (text.has(fn) && clip !== pageBox) textClips.set(i, clip);
     else if (images.has(fn)) add(pictures, unit);
     else if (fn === ops.paintInlineImageXObjectGroup || fn === ops.paintImageMaskXObjectGroup) {
       for (const item of (fn === ops.paintInlineImageXObjectGroup ? args[1] : args[0]) || []) {
@@ -114,9 +125,39 @@ export function pdfGraphics(operators, ops, pageBox, hasText) {
       for (let offset = 0; offset < positions.length; offset += 2) {
         add(pictures, unit, multiply(matrix, [xScale, 0, 0, yScale, positions[offset], positions[offset + 1]]));
       }
-    } else if (fn === ops.constructPath && args[0] !== ops.endPath) add(drawings, args[2]);
+    } else if (fn === ops.constructPath) {
+      if (args[0] !== ops.endPath) add(drawings, args[2]);
+      if (pendingClip && clip && args[2]) clip = intersection(clip, transformed(args[2], matrix));
+      pendingClip = false;
+    } else if (fn === ops.endPath) pendingClip = false;
   }
-  return { pictures, drawings };
+  return { pictures, drawings, figureForms, textClips };
+}
+
+export function textInsideClips(items, operators, ops, clips) {
+  if (!clips.size) return items;
+  // An identity viewport of 100 units makes the returned percentages PDF coordinates.
+  const runs = extractPdfWordRuns(operators, ops, { transform: [1, 0, 0, 1, 0, 0], width: 100, height: 100 }, clips);
+  const byBaseline = new Map();
+  for (const run of runs) {
+    const key = Math.floor(run.topPct);
+    if (!byBaseline.has(key)) byBaseline.set(key, []);
+    byBaseline.get(key).push(run);
+  }
+  return items.flatMap((item) => {
+    if (!item.str?.trim() || !item.transform) return [item];
+    const [,,, scale, x, y] = item.transform;
+    const size = Math.abs(item.height || scale);
+    const bounds = [x, y - size * .3, x + Math.max(1, item.width), y + size];
+    const token = item.str.trim().split(/\s/, 1)[0].normalize('NFKC');
+    const row = Math.floor(y);
+    const matches = [row - 1, row, row + 1].flatMap((key) => byBaseline.get(key) || []).filter((run) =>
+      Math.abs(run.topPct - y) <= 1 && Math.abs(run.leftPct - x) <= 1.5 &&
+      (run.norm.normalize('NFKC').startsWith(token) || token.startsWith(run.norm.normalize('NFKC'))));
+    // Missing or ambiguous paint matches leave the text layer alone, including searchable OCR.
+    if (!matches.length || matches.some(({ clip }) => clip === undefined || (clip && area(intersection(clip, bounds)) > 0))) return [item];
+    return item.hasEOL ? [{ str: '', hasEOL: true }] : [];
+  });
 }
 
 function lineBox(line) {
@@ -191,6 +232,83 @@ function unlabeledTables(rows, drawings) {
   return tables;
 }
 
+export function separateCaptionedFigure(asset, captions) {
+  const [left, bottom, right, top] = asset.bounds;
+  const width = right - left;
+  const matching = captions.filter(({ kind, line }) => {
+    const center = (line.left + line.right) / 2;
+    return kind === 'figure' && line.y >= bottom - 4 * line.size && line.y <= bottom + (top - bottom) * .46
+      && center >= left && center <= right;
+  }).sort((a, b) => Math.abs(a.line.y - bottom) - Math.abs(b.line.y - bottom));
+  const first = matching[0];
+  if (!first) return [asset];
+  const firstNumber = visualCaptionLabel(first.label)?.number;
+  const other = firstNumber && matching.find(({ line, label }) => {
+    const number = visualCaptionLabel(label)?.number;
+    return number && number !== firstNumber && (line.left > first.line.right || first.line.left > line.right)
+      && Math.abs(line.left + line.right - first.line.left - first.line.right) >= width * .62;
+  });
+  const part = ({ line, label }, x1, x2) => {
+    const captionTop = line.y + line.size * .82 + 3;
+    return {
+      ...asset,
+      bounds: [x1, captionTop < top - 6 ? Math.max(bottom, captionTop) : bottom, x2, top],
+      captionLabel: label,
+    };
+  };
+  if (!other) return [part(first, left, right)];
+  const [leftCaption, rightCaption] = first.line.left < other.line.left ? [first, other] : [other, first];
+  const gutter = Math.min(rightCaption.line.left, Math.max(leftCaption.line.right, (left + right) / 2));
+  return [part(leftCaption, left, gutter - 3), part(rightCaption, gutter + 3, right)];
+}
+
+export function distinctFigureCaptions(a, b) {
+  if (a.kind !== 'figure' || b.kind !== 'figure') return false;
+  const aNumber = visualCaptionLabel(a.captionLabel || a.label)?.number;
+  const bNumber = visualCaptionLabel(b.captionLabel || b.label)?.number;
+  return Boolean(aNumber && bNumber && aNumber !== bNumber);
+}
+
+function numberedEquationBlocks(lines, items, visuals) {
+  const proseLines = lines.filter(({ text }) => /\p{L}{3,}\s+\p{L}{3,}/u.test(text) &&
+    (text.match(/\p{L}{3,}/gu)?.length || 0) >= 4);
+  const rows = lines.filter(({ text }) => {
+    const lhs = text.split(/[=≈≠≤≥]/u, 1)[0];
+    return lhs !== text && /\p{L}/u.test(lhs) && !/\p{Ll}{4}|\b\p{L}{2,}\s+\p{L}{2,}\b/u.test(lhs) &&
+      !/(?:\p{L}{3,}\s+){2}\p{L}{3,}/u.test(text);
+  }).sort((a, b) => b.y - a.y);
+  const numbers = lines.filter(({ text }) => equationNumberPattern.test(text));
+  return numbers.flatMap((number) => {
+    if (visuals.some(({ bounds }) => intersection(bounds, lineBox(number)))) return [];
+    const candidates = rows.filter((row) => row.right <= number.left && row.left < number.left - number.size * 6 &&
+      Math.abs(row.y - number.y) <= number.size * 7 && row.size >= number.size * .65);
+    const anchor = candidates.reduce((closest, row) => !closest || Math.abs(row.y - number.y) < Math.abs(closest.y - number.y) ? row : closest, null);
+    if (!anchor || Math.abs(anchor.y - number.y) > number.size * 1.35) return [];
+    const joins = (upper, lower) => upper.y - lower.y <= number.size * (upper.y >= number.y && lower.y <= number.y ? 3.2 : 2.6) &&
+      upper.y - lower.y >= number.size * .6 && Math.min(upper.right, lower.right) - Math.max(upper.left, lower.left) > number.size * .8 &&
+      !proseLines.some((line) => line.y < upper.y && line.y > lower.y && line.left < number.left && line.right > Math.min(upper.left, lower.left)) &&
+      !numbers.some((other) => other !== number && Math.abs(other.left - number.left) < number.size * 3 &&
+        (other.y > number.y ? upper.y > (other.y + number.y) / 2 : lower.y < (other.y + number.y) / 2));
+    let start = candidates.indexOf(anchor);
+    let end = start;
+    while (start > 0 && joins(candidates[start - 1], candidates[start])) start--;
+    while (end + 1 < candidates.length && joins(candidates[end], candidates[end + 1])) end++;
+    if (start === end) return [];
+    const first = candidates[start];
+    const last = candidates[end];
+    const rowLeft = Math.min(...candidates.slice(start, end + 1).map((row) => row.left));
+    const nearbyProse = proseLines.filter((line) => line.left < number.left && line.right > rowLeft);
+    const surroundingProse = nearbyProse.filter((line) => line.y < first.y + number.size * 4 && line.y > last.y - number.size * 4);
+    const left = Math.max(rowLeft - number.size * 5, Math.min(rowLeft - number.size, ...surroundingProse.map((line) => line.left - 1)));
+    const upper = Math.min(first.y + number.size * 1.7, ...nearbyProse.filter((line) => line.y > first.y).map((line) => lineBox(line)[1] - 2));
+    const lower = Math.max(last.y - number.size * 1.2, ...nearbyProse.filter((line) => line.y < last.y).map((line) => lineBox(line)[3] + 2));
+    const glyphs = items.filter(({ str, transform }) => str?.trim() && transform && transform[4] >= left &&
+      transform[4] <= number.right && transform[5] > lower && transform[5] < upper);
+    return [{ bounds: [Math.min(...glyphs.map(({ transform }) => transform[4]), first.left), lower, number.right, upper],
+      label: glyphs.map(({ str }) => str.trim()).join(' ').replace(/\p{Cc}/gu, ''), number: equationNumber(number.text) }];
+  });
+}
+
 export function pdfMedia(lines, items, graphics, pageBox) {
   const width = pageBox[2] - pageBox[0];
   const height = pageBox[3] - pageBox[1];
@@ -202,18 +320,21 @@ export function pdfMedia(lines, items, graphics, pageBox) {
   const rows = tableRows(items);
   const drawings = groupBoxes(graphics.drawings, 9).filter(({ bounds }) =>
     (bounds[2] - bounds[0]) > 23 && (bounds[3] - bounds[1]) > 12);
-  const media = [];
-  const add = (kind, bounds, label = '', number) => {
+  let media = [];
+  const add = (kind, bounds, label = '', number, evidence) => {
     const clipped = intersection(padding(bounds, kind === 'formula' ? 2 : 3), pageBox);
     if (!clipped || area(clipped) < 25) return;
     if (media.some((item) => area(intersection(item.bounds, clipped)) / Math.min(area(item.bounds), area(clipped)) > .82)) return;
-    media.push({ kind, bounds: clipped, label, number });
+    media.push({ kind, bounds: clipped, label, number, evidence });
   };
 
   for (const { kind, line, label } of captions) {
     const box = lineBox(line);
     const maxGap = Math.min(118, height * .16);
-    const candidates = [...graphics.pictures, ...drawings.map(({ bounds }) => bounds)]
+    const forms = kind === 'figure' ? (graphics.figureForms || []).filter((bounds) =>
+      bounds[1] >= box[3] && bounds[1] - box[3] < line.size * 2 &&
+      box[0] > bounds[0] - line.size && box[2] < bounds[2] + line.size) : [];
+    const candidates = [...forms, ...graphics.pictures, ...drawings.map(({ bounds }) => bounds)]
       .map((bounds) => {
         const overlap = Math.min(bounds[2], box[2]) - Math.max(bounds[0], box[0]);
         const gap = kind === 'table' ? box[1] - bounds[3] : bounds[1] - box[3];
@@ -255,7 +376,7 @@ export function pdfMedia(lines, items, graphics, pageBox) {
         for (const rule of horizontal) bounds = union(bounds, rule);
       }
     }
-    if (bounds) add(kind, bounds, label);
+    if (bounds) add(kind, bounds, label, undefined, forms.includes(bounds) ? 'form' : undefined);
   }
   for (const bounds of unlabeledTables(rows, graphics.drawings)) add('table', bounds);
   for (const bounds of graphics.pictures) add('figure', bounds);
@@ -265,20 +386,37 @@ export function pdfMedia(lines, items, graphics, pageBox) {
       && !lines.some((line) => !captionLines.has(line) && line.text.length > 68 &&
         area(intersection(lineBox(line), bounds)) > area(lineBox(line)) * .7)) add('figure', bounds);
   }
-  for (const line of lines) {
-    if (!isDisplayMath(line.text)) continue;
+  for (const block of numberedEquationBlocks(lines, items, media)) {
+    add('formula', block.bounds, block.label, block.number, 'numbered-rows');
+  }
+  for (const [index, line] of lines.entries()) {
+    const box = lineBox(line);
+    if (media.some((asset) => asset.evidence === 'numbered-rows' && area(intersection(asset.bounds, box)) > area(box) * .55)) continue;
+    const display = isDisplayMath(line.text);
+    const expressionOnOwnLine = /[=≈≠≤≥]/u.test(line.text) && !/[.!?。！？]$/u.test(line.text)
+      && (line.inlineMathBounds?.length || /^\p{L}+\([^()]+\)\s*[=≈≠≤≥]/u.test(line.text));
+    if (!display && !expressionOnOwnLine) continue;
     const number = lines.find((other) => Math.abs(other.y - line.y) < line.size * .35 && other.left > line.right &&
       equationNumberPattern.test(other.text.trim()));
-    const bounds = number ? union(lineBox(line), lineBox(number)) : lineBox(line);
+    if (!display) {
+      const neighbors = [lines[index - 1], lines[lines[index + 1] === number ? index + 2 : index + 1]];
+      if (!number || number.left - line.right < line.size * 1.5 || !neighbors.some((other) =>
+        other?.text.length >= 20 && line.left - other.left >= line.size * 1.5
+        && Math.abs(other.y - line.y) >= line.size * 1.2)) continue;
+    }
+    const expressionBounds = (line.inlineMathBounds || []).reduce(union, lineBox(line));
+    const bounds = number ? union(expressionBounds, lineBox(number)) : expressionBounds;
     add('formula', bounds, number ? line.text + ' ' + number.text : line.text, equationNumber(number?.text ?? line.text));
   }
+  media = media.flatMap((asset) => asset.kind === 'figure' ? separateCaptionedFigure(asset, captions)
+    .map((part) => ({ ...part, label: part.captionLabel || part.label })) : [asset]);
   let merged = true;
   while (merged) {
     merged = false;
     for (let i = 0; i < media.length && !merged; i++) {
       if (media[i].kind !== 'figure') continue;
       for (let j = i + 1; j < media.length; j++) {
-        if (media[j].kind !== 'figure') continue;
+        if (media[j].kind !== 'figure' || distinctFigureCaptions(media[i], media[j])) continue;
         const a = media[i].bounds;
         const b = media[j].bounds;
         const aw = a[2] - a[0];

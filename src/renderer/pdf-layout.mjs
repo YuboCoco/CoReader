@@ -1,5 +1,6 @@
 import { inputSize } from '../layout-spec.mjs';
-import { equationNumber, equationNumberPattern, readingLines } from './pdf-reading.mjs';
+import { captionOfLine, equationNumber, equationNumberPattern, readingLines } from './pdf-reading.mjs';
+import { distinctFigureCaptions, separateCaptionedFigure } from './pdf-media.mjs';
 
 const flowLabels = new Set([
   'abstract', 'aside_text', 'content', 'doc_title', 'figure_title', 'footnote', 'paragraph_title',
@@ -155,6 +156,7 @@ function mergeCompositeVisuals(visuals, flow, glyphs, pageBox) {
       if (items[i].kind !== 'figure' && items[i].kind !== 'table') continue;
       for (let j = i + 1; j < items.length; j++) {
         if (items[j].kind !== items[i].kind) continue;
+        if (distinctFigureCaptions(items[i], items[j])) continue;
         const a = items[i].bounds;
         const b = items[j].bounds;
         const xRatio = overlapX(a, b) / Math.max(1, Math.min(width(a), width(b)));
@@ -264,6 +266,10 @@ export function composeMedia(regions, items, fallback, pageBox, inlineMathBounds
   const formulaRegions = regions.filter(({ label }) => label === 'display_formula' || label === 'formula_number');
   const diagramBlockers = regions.filter(({ label }) => flowLabels.has(label) || ['table', 'display_formula', 'formula_number'].includes(label));
   const textLines = readingLines(items);
+  const captions = textLines.flatMap((line, index) => {
+    const caption = captionOfLine(line, textLines[index - 1]);
+    return caption?.kind === 'figure' ? [{ ...caption, line }] : [];
+  });
   const glyphs = items.flatMap((item) => {
     const box = item.str?.trim() && glyphBounds(item);
     return box ? [{ item, box }] : [];
@@ -272,34 +278,54 @@ export function composeMedia(regions, items, fallback, pageBox, inlineMathBounds
   for (const region of [...regions].sort((a, b) => b.score - a.score)) {
     const { bounds, label } = region;
     const kind = label === 'table' ? 'table' : ['image', 'chart', 'algorithm'].includes(label) ? 'figure' : '';
-    if (!kind || visuals.some((asset) => shares(asset.bounds, bounds) > .7)) continue;
+    if (!kind) continue;
     const refined = kind === 'figure'
       ? extendDiagram(trimFigureTop(bounds, formulaRegions, textLines), glyphs, diagramBlockers, pageBox)
       : trimTableTop(bounds, flow, textLines);
-    visuals.push({ ...region, kind, layout: 'model', bounds: refined });
+    const asset = { ...region, kind, layout: 'model', bounds: refined };
+    const parts = kind === 'figure' ? separateCaptionedFigure(asset, captions) : [asset];
+    visuals.push(...parts.filter((part) => !visuals.some((previous) =>
+      !distinctFigureCaptions(previous, part) && shares(previous.bounds, part.bounds) > .7)));
   }
   for (const asset of fallback.filter(({ kind }) => kind !== 'formula')) {
-    const matching = visuals.find((visual) => shares(visual.bounds, asset.bounds) > .2);
+    const matching = visuals.find((visual) => !distinctFigureCaptions(visual, asset) && shares(visual.bounds, asset.bounds) > .2);
     if (matching) {
       if (asset.kind === matching.kind && asset.label && !matching.captionLabel) matching.captionLabel = asset.label;
+      if (asset.kind === matching.kind && asset.evidence === 'form' && shared(matching.bounds, asset.bounds) >= area(matching.bounds) * .7) {
+        matching.bounds = asset.bounds;
+        matching.evidence = asset.evidence;
+      }
       continue;
     }
-    if (flow.some((region) => shares(region.bounds, asset.bounds) > .62)) continue;
+    if (asset.evidence !== 'form' && flow.some((region) => shares(region.bounds, asset.bounds) > .62)) continue;
     visuals.push({ ...asset, layout: 'geometry' });
   }
   const mergedVisuals = mergeCompositeVisuals(visuals, flow, glyphs, pageBox).map((asset) =>
     asset.kind === 'table' && asset.layout === 'geometry' ? { ...asset, bounds: trimTableTop(asset.bounds, flow, textLines) } : asset);
-  const inline = (bounds) => inlineMathBounds.some((box) => shares(bounds, box) > .55);
-  const equationRegions = regions.filter(({ label, bounds }) => label !== 'display_formula' || !inline(bounds));
+  const inline = (bounds) => inlineMathBounds.some((box) => shared(bounds, box) / Math.max(1, area(bounds)) > .55);
+  const numberedBlocks = fallback.filter(({ evidence, bounds }) => evidence === 'numbered-rows' &&
+    !mergedVisuals.some((visual) => shares(visual.bounds, bounds) > .14));
+  const equationRegions = regions.filter(({ label, bounds }) =>
+    (label !== 'display_formula' || !inline(bounds)) &&
+    !numberedBlocks.some((block) => shared(block.bounds, bounds) > area(bounds) * .6));
   const formulas = addEquations(equationRegions, glyphs, flow, mergedVisuals, pageBox);
   for (const asset of fallback.filter(({ kind }) => kind === 'formula')) {
-    if (inline(asset.bounds)) continue;
-    if ([...mergedVisuals, ...formulas].some((area) => shares(area.bounds, asset.bounds) > .14)) continue;
-    if (flow.some((region) => shares(region.bounds, asset.bounds) > .58)) continue;
+    if (asset.evidence !== 'numbered-rows' && inline(asset.bounds)) continue;
+    if (mergedVisuals.some((visual) => shares(visual.bounds, asset.bounds) > .14)) continue;
+    const matching = formulas.find((formula) => shares(formula.bounds, asset.bounds) > .14);
+    if (matching) {
+      if (matching.layout === 'model' && asset.number && (!matching.number || matching.number === asset.number)
+        && shares(matching.bounds, asset.bounds) > .75) {
+        matching.bounds = union(matching.bounds, asset.bounds);
+        matching.number = asset.number;
+      }
+      continue;
+    }
+    if (!asset.number && flow.some((region) => shares(region.bounds, asset.bounds) > .58)) continue;
     formulas.push({ ...asset, layout: 'geometry' });
   }
   return [...mergedVisuals, ...formulas].map((asset) => {
-    const expanded = padded(asset.bounds, asset.layout === 'model' ? 3 : 0);
+    const expanded = padded(asset.bounds, asset.layout === 'model' && asset.evidence !== 'form' ? 3 : 0);
     return { ...asset, bounds: [Math.max(pageBox[0], expanded[0]), Math.max(pageBox[1], expanded[1]),
       Math.min(pageBox[2], expanded[2]), Math.min(pageBox[3], expanded[3])] };
   });

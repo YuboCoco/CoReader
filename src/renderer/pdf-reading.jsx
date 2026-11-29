@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { postReader, readStore, writeStore } from './desktop-runtime.js';
 import { blockForAnchor, bodyStyleOfLines, chapterRange, embeddedOutline, flattenOutline, headingOutline, outlineAt, paragraphBlocks,
   sourceScrollOffset } from './pdf-reading.mjs';
-import { blockAtPoint, bookmarkWithNumber, insertMedia, lineInsideMedia, pdfGraphics, pdfMedia, protectMath, renderMedia, translationSource, viewportBounds } from './pdf-media.mjs';
+import { blockAtPoint, bookmarkWithNumber, insertMedia, lineInsideMedia, pdfGraphics, pdfMedia, protectMath, renderMedia, textInsideClips, translationSource, viewportBounds } from './pdf-media.mjs';
 import { composeMedia, formulaTextInBounds, readLayout, textOutsideMedia } from './pdf-layout.mjs';
 import { EmptySkeleton, EmptyState } from './empty-state.jsx';
 import './pdf-reading.css';
@@ -58,9 +58,12 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
         readLayout(proxy, (pixels) => api.parallelLayout(pixels)).catch(() => []),
       ]);
       if (job !== pdfJob.current) throw new Error('当前文献已切换。');
-      const { view, items } = contents;
-      const positioned = contents.readingLines ||= formatLines(items);
-      const graphics = pdfGraphics(operators, pdfState.current.pdfjsLib.OPS, view, positioned.length > 0);
+      const { view } = contents;
+      const ops = pdfState.current.pdfjsLib.OPS;
+      const graphics = pdfGraphics(operators, ops, view, contents.items.some((item) => item.str?.trim()));
+      const items = contents.readingItems = textInsideClips(contents.items, operators, ops, graphics.textClips);
+      const positioned = contents.readingLines = formatLines(items);
+      contents.readingFootnoteRules = graphics.drawings.filter(([left, bottom, right, top]) => top - bottom <= 2 && right - left >= 20);
       const inlineMathBounds = positioned.flatMap((line) => line.inlineMathBounds);
       return composeMedia(regions, items, pdfMedia(positioned, items, graphics, view), view, inlineMathBounds).map((asset) => (
         asset.kind === 'formula'
@@ -77,9 +80,10 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     if (job !== pdfJob.current) throw new Error('当前文献已切换。');
     contents.readingBlocks ||= (async () => {
       const assets = await loadMedia(number, job);
-      const { view, items } = contents;
+      const { view, readingItems: items } = contents;
       const bodyLines = assets.length ? formatLines(textOutsideMedia(items, assets)) : contents.readingLines;
-      const paragraphs = paragraphBlocks(bodyLines.filter((line, index) => !lineInsideMedia(line, assets, bodyLines[index - 1])), view)
+      const paragraphs = paragraphBlocks(bodyLines.filter((line, index) => !lineInsideMedia(line, assets, bodyLines[index - 1])),
+        view, null, contents.readingFootnoteRules)
         .map((block) => ({ ...block, parts: protectMath(block.text, block.inlineMath) }));
       return insertMedia(paragraphs, assets);
     })();

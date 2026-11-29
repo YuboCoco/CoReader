@@ -1,7 +1,7 @@
 // The reader surface comes from the English Literature Reader plug-in.
 // Native Windows storage and model requests are provided by desktop-runtime.js.
 import React from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { getBingWallpaperState, isBingFavorited, subscribeBingWallpaper, toggleBingFavorite } from './bing-wallpaper.mjs';
 import ChevronDown from 'kubai-icons-react/icons/chevron-down';
 import ChevronLeft from 'kubai-icons-react/icons/chevron-left';
@@ -41,6 +41,7 @@ import { alignPageTextLayer } from './pdf-text-align.mjs';
 import { pickNextAmbientIndex } from '../ambient-shared.mjs';
 import { ambientTrackIcon } from './ambient-icons.js';
 import { AgentPanel } from './agent-panel.jsx';
+import { TranslationModelMenu } from './translation-model-menu.jsx';
 import { PaperLibrary } from './paper-library.jsx';
 import { FigurePicker } from './figure-picker.jsx';
 import { LayoutIcon } from './layout-icons.jsx';
@@ -52,11 +53,12 @@ import { blockForAnchor, equationNumber, paragraphBlocks, paragraphTermContext, 
   visualCaptionLabel, visualCaptionPattern as FIGURE_LABEL_RE } from './pdf-reading.mjs';
 import { blockAtPoint, viewportBounds } from './pdf-media.mjs';
 import { readingAgentLimits } from '../reading-agent.mjs';
-import { availableEfforts, effortLabels } from '../model-capabilities.mjs';
+import { availableEfforts, effortLabels, localTranslationModels } from '../model-capabilities.mjs';
 
 const h = React.createElement;
 
 const MAX_SELECTION = 6000;
+const offlinePopupModels = Object.entries(localTranslationModels).map(([id, { label }]) => ({ id, name: label }));
 const LIGHT_PAGE_THEMES = ['default', 'paper', 'eye', 'ivory', 'mist', 'sage', 'linen'];
 const DARK_PAGE_THEMES = ['dark-slate', 'dark-midnight', 'dark-sepia', 'dark-forest', 'dark-oled'];
 const PAGE_THEMES = [...LIGHT_PAGE_THEMES, ...DARK_PAGE_THEMES];
@@ -80,6 +82,7 @@ const ANALYSIS_CARD_KEYS = ['summary', 'references', 'figure', 'agent'];
 const CARD_KEYS = ['selection', 'recent', 'terms', 'marks', ...ANALYSIS_CARD_KEYS, 'album', 'ambient', 'clock'];
 const CUSTOM_CARD_LAYOUT_LIMIT = 3;
 const CARD_HEADER_HEIGHT = 54;
+const CARD_DRAG_FLOAT_SCALE = 0.92;
 const CARD_MIN_H = 272;
 const SIDE_CARD_MIN_W = 392;
 const CARD_GRID_PADDING = 10;
@@ -977,9 +980,8 @@ const CSS = [
   // (v31 #2) The floating clone that follows the pointer while reordering.
   // It is portalled to <body>, positioned fixed, and never receives events.
   '.elr-drag-ghost { position: fixed; inset: 0 auto auto 0; z-index: 200; pointer-events: none; box-sizing: border-box; display: grid; place-items: center; padding: 6px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--radius-lg, 15px); color: var(--dsw-alias-label-primary); background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 82%, transparent); backdrop-filter: blur(16px) saturate(1.4); -webkit-backdrop-filter: blur(16px) saturate(1.4); box-shadow: 0 10px 26px rgb(10 18 30 / .20), var(--elr-frosted-rim); overflow: hidden; will-change: translate, transform, opacity; contain: layout style paint; transition: width 160ms var(--ease-out), height 160ms var(--ease-out); }',
-  '.elr-drag-ghost.is-lifting { animation: elr-drag-lift-pop 220ms cubic-bezier(.22, 1, .36, 1) both; }',
-  '@keyframes elr-drag-lift-pop { 0% { opacity: 0; scale: .96; } 100% { opacity: 1; scale: 1; } }',
-  '.elr-sec.elr-card-press-arming { transform: scale(.985); transition: transform 180ms cubic-bezier(.22, 1, .36, 1); }',
+  '.elr-drag-ghost[data-elr-lifting] { visibility: hidden; transition: none; }',
+  '.elr-sec[data-elr-lift-source], .elr-sec[data-elr-lift-source] * { visibility: hidden !important; }',
   '.elr-drag-ghost-label { max-width: 100%; max-height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 650; }',
   '.elr-drag-ghost.is-vertical .elr-drag-ghost-label { writing-mode: vertical-rl; }',
   'body.elr-card-dragging, body.elr-card-dragging * { cursor: grabbing !important; }',
@@ -990,7 +992,7 @@ const CSS = [
   // Ripple avoidance on sibling cards while dragging (transform-only, quick spring).
   '.elr-side-top.drag-active .elr-sec[data-elr-docked-card]:not(.dragging) { will-change: transform; transition: transform 250ms var(--elr-reorder-spring, cubic-bezier(.22, 1.12, .36, 1)) var(--elr-ripple-delay, 0ms), border-color var(--duration-feedback) var(--ease-out), box-shadow var(--duration-feedback) var(--ease-out); transform: translate3d(var(--elr-ripple-x, 0px), var(--elr-ripple-y, 0px), 0); }',
   '@supports (animation-timing-function: linear(0, 1)) { :root { --elr-reorder-spring: linear(0, .42, .88, 1.03, 1.04, 1.01, 1); } }',
-  '@media (prefers-reduced-motion: reduce) { .elr-drag-ghost.is-lifting, .elr-drop-line { animation: none; } .elr-side-top.drag-active .elr-sec[data-elr-docked-card]:not(.dragging) { transition: none; transform: none; } }',
+  '@media (prefers-reduced-motion: reduce) { .elr-drop-line { animation: none; } .elr-side-top.drag-active .elr-sec[data-elr-docked-card]:not(.dragging) { transition: none; transform: none; } }',
   // (v17 #2) `min-height: 0` instead of a hard 120px: a fixed minimum made the
   // analysis/translation column overflow the side panel (which clips) instead
   // of letting `.elr-out` scroll on its own. `flex-basis: 0` is what makes the
@@ -1018,8 +1020,6 @@ const CSS = [
   '.elr-card-tile.is-off { border-style: dashed; background: var(--dsw-alias-bg-layer-2); opacity: .88; cursor: grab; touch-action: none; }',
   '.elr-card-tile.is-off:hover { opacity: 1; background: var(--dsw-alias-bg-layer-1); }',
   '.elr-card-tile.is-off:active { cursor: grabbing; }',
-  '.elr-menu-drag-ghost { position: fixed; left: 0; top: 0; z-index: 200; pointer-events: none; box-sizing: border-box; width: 220px; padding: 10px 12px; border: 1.5px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); box-shadow: 0 10px 24px rgb(10 18 30 / .20); display: flex; flex-direction: column; gap: 3px; will-change: transform; contain: layout style paint; }',
-  '.elr-menu-drag-ghost.is-outside { border-color: var(--dsw-alias-brand-primary); }',
   '.elr-card-tile-top { display: flex; align-items: center; gap: 5px; min-width: 0; }',
   '.elr-card-tile-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }',
   '.elr-card-tile-float { flex: 0 0 auto; padding: 0 5px; border-radius: 4px; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent); color: var(--dsw-alias-brand-primary); font-size: 10px; line-height: 1.5; }',
@@ -1066,10 +1066,10 @@ const CSS = [
   '.elr-sel-card { background: transparent; display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }',
   // Let the card frame provide a single surface behind the title and content.
   '.elr-function-head { flex: 0 0 52px; height: 52px; min-height: 52px; box-sizing: border-box; display: flex; align-items: stretch; padding: 6px; color: var(--dsw-alias-label-primary); font-size: 15px; font-weight: 650; }',
-  '.elr-card-toggle { --elr-toggle-hover-bg: rgb(15 23 42 / .045); --elr-toggle-hover-border: rgb(15 23 42 / .08); --elr-toggle-hover-shadow: inset 0 1px 0 rgb(255 255 255 / .85), inset 0 -1px 0 rgb(0 0 0 / .05), 0 1px 2px rgb(15 23 42 / .06); --elr-toggle-press-bg: rgb(15 23 42 / .075); --elr-toggle-press-border: rgb(15 23 42 / .12); --elr-toggle-press-shadow: inset 0 1px 2px rgb(15 23 42 / .15), inset 0 0 0 transparent, 0 1px 0 rgb(255 255 255 / .9); flex: 1 1 auto; min-width: 0; min-height: 0; display: grid; place-items: center; padding: 5px 10px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: inherit; font: inherit; text-align: center; cursor: pointer; user-select: none; touch-action: none; box-shadow: inset 0 0 0 transparent, inset 0 0 0 transparent, 0 0 0 transparent; transition: transform 120ms ease, box-shadow 140ms ease, background-color 160ms ease, border-color 160ms ease, color 160ms ease; }',
+  '.elr-card-toggle { --elr-toggle-hover-bg: rgb(15 23 42 / .045); --elr-toggle-hover-border: rgb(15 23 42 / .08); --elr-toggle-hover-shadow: inset 0 1px 0 rgb(255 255 255 / .85), inset 0 -1px 0 rgb(0 0 0 / .05), 0 1px 2px rgb(15 23 42 / .06); --elr-toggle-press-bg: rgb(15 23 42 / .075); --elr-toggle-press-border: rgb(15 23 42 / .12); --elr-toggle-press-shadow: inset 0 1px 2px rgb(15 23 42 / .15), inset 0 0 0 transparent, 0 1px 0 rgb(255 255 255 / .9); flex: 1 1 auto; min-width: 0; min-height: 0; display: grid; place-items: center; padding: 5px 10px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: inherit; font: inherit; text-align: center; cursor: pointer; user-select: none; touch-action: none; box-shadow: inset 0 0 0 transparent, inset 0 0 0 transparent, 0 0 0 transparent; transition: box-shadow 140ms ease, background-color 160ms ease, border-color 160ms ease, color 160ms ease; }',
   ':is(:root[data-desktop-scheme="dark"], .elr-tone-navy, .elr-tone-ink, .elr-tone-forest, .elr-tone-plum, .elr-tone-ember, .elr-tone-prism-dark) .elr-card-toggle { --elr-toggle-hover-bg: rgb(255 255 255 / .06); --elr-toggle-hover-border: rgb(255 255 255 / .09); --elr-toggle-hover-shadow: inset 0 1px 0 rgb(255 255 255 / .1), inset 0 -1px 0 rgb(0 0 0 / .22), 0 1px 2px rgb(0 0 0 / .22); --elr-toggle-press-bg: rgb(0 0 0 / .24); --elr-toggle-press-border: rgb(255 255 255 / .07); --elr-toggle-press-shadow: inset 0 1px 2px rgb(0 0 0 / .42), inset 0 0 0 transparent, 0 1px 0 rgb(255 255 255 / .08); }',
   '.elr-card-toggle:hover:not(:active, .is-pressed) { background: var(--elr-toggle-hover-bg); border-color: var(--elr-toggle-hover-border); box-shadow: var(--elr-toggle-hover-shadow); }',
-  '.elr-card-toggle:is(:active, .is-pressed) { transform: translateY(1px); background: var(--elr-toggle-press-bg); border-color: var(--elr-toggle-press-border); box-shadow: var(--elr-toggle-press-shadow); }',
+  '.elr-card-toggle:is(:active, .is-pressed) { background: var(--elr-toggle-press-bg); border-color: var(--elr-toggle-press-border); box-shadow: var(--elr-toggle-press-shadow); }',
   '.elr-card-toggle:focus-visible { outline: 1px solid var(--dsw-alias-brand-primary); outline-offset: -1px; }',
   '.elr-card-label { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; max-height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: .01em; }',
   '.elr-card-label::before { content: ""; flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-brand-primary); opacity: .82; }',
@@ -1176,8 +1176,8 @@ const CSS = [
   '.elr-select-label { font-size: 11px; color: var(--dsw-alias-label-secondary); }',
   '.elr-recent { background: transparent; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }',
   // (v37) `max-height` → flex growth: the list now fills the room the card has.
-  '.elr-recent-list { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 8px 8px; }',
-  '.elr-recent-empty { padding: 4px 12px 10px; color: var(--dsw-alias-label-secondary); font-size: calc(11px + var(--elr-card-font-adjust, 0px)); }',
+  '.elr-recent-list { flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 8px 8px; }',
+  '.elr-recent-empty { padding: 8px 12px; color: var(--dsw-alias-label-secondary); font-size: calc(11px + var(--elr-card-font-adjust, 0px)); }',
   '.elr-recent-item { display: flex; align-items: center; gap: 6px; padding: 5px 6px; border-radius: 6px; font-size: calc(11px + var(--elr-card-font-adjust, 0px)); }',
   '.elr-recent-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--dsw-alias-label-primary); }',
   '.elr-recent-item button { border: none; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; font-size: calc(11px + var(--elr-card-font-adjust, 0px)); padding: 2px 4px; }',
@@ -1249,7 +1249,7 @@ const CSS = [
   '.elr-popup-head .elr-icon-btn { padding: 2px 6px; white-space: nowrap; }',
   '.elr-popup-head .elr-popup-translate { min-width: 0; overflow: hidden; text-overflow: ellipsis; border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); font-weight: 600; }',
   '.elr-floating-card.is-compare-hidden { display: none !important; }',
-  '.elr-popup-head .elr-popup-original-toggle, .elr-popup-head .elr-popup-translate-btn { width: auto; min-width: 24px; padding: 0 6px; font-size: 11px; font-weight: 600; letter-spacing: .01em; }',
+  '.elr-popup-head :is(.elr-popup-original-toggle, .elr-popup-translate-btn, .elr-popup-font-btn, .elr-popup-model-trigger) { font-size: 11px; font-weight: 600; letter-spacing: .01em; }',
   '.elr-popup-head .elr-popup-original-toggle[aria-pressed="true"] { color: var(--dsw-alias-brand-primary); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent); }',
   '.elr-popup-head .elr-popup-translate:hover:not(:disabled) { background: var(--dsw-alias-brand-primary); color: var(--dsw-alias-bg-base); }',
   '.elr-popup-head .elr-popup-translate:disabled { opacity: .5; cursor: default; border-color: var(--dsw-alias-border-l1); color: var(--dsw-alias-label-secondary); }',
@@ -1898,7 +1898,7 @@ const CSS = [
   '.elr-body.dock-bottom .elr-feature-column { box-sizing: border-box; flex: 0 0 auto; min-width: 100%; width: max-content; flex-direction: row; align-items: stretch; padding-inline-end: 10px; }',
   '.elr-body.dock-bottom [data-elr-docked-card] { --elr-card-leading: 0px; box-sizing: border-box; flex: 0 0 auto; width: var(--elr-dock-card-width, 308px); min-width: var(--elr-dock-card-min-width, 226px); }',
   '.elr-body.dock-bottom [data-elr-docked-card="selection"] { --elr-dock-card-width: 510px; --elr-dock-card-min-width: 356px; }',
-  '.elr-body.dock-bottom [data-elr-docked-card="agent"] { --elr-dock-card-width: 456px; --elr-dock-card-min-width: 330px; }',
+  '.elr-body.dock-bottom [data-elr-docked-card="agent"] { --elr-dock-card-width: 660px; --elr-dock-card-min-width: 560px; }',
   '.elr-body.dock-bottom [data-elr-docked-card="summary"] { --elr-dock-card-width: 420px; --elr-dock-card-min-width: 284px; }',
   '.elr-body.dock-bottom :is([data-elr-docked-card="references"],[data-elr-docked-card="figure"]) { --elr-dock-card-width: 380px; --elr-dock-card-min-width: 284px; }',
   '.elr-body.dock-bottom :is([data-elr-docked-card="terms"],[data-elr-docked-card="marks"]) { --elr-dock-card-width: 440px; --elr-dock-card-min-width: 330px; }',
@@ -1957,7 +1957,8 @@ const CSS = [
   '.elr-note-inline-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 5px; }',
   '.elr-note-inline-actions button[type="submit"] { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); }',
   '.elr-term-detail { display: flex; flex-direction: column; overflow: hidden; }',
-  '.elr-term-detail > .elr-term-body { overflow: auto; min-height: 0; overscroll-behavior: contain; }',
+  '.elr-terms > .elr-detail-split { grid-template-rows: minmax(0, 1fr); }',
+  '.elr-term-detail > .elr-term-body { flex: 1 1 auto; overflow: auto; min-height: 0; overscroll-behavior: contain; }',
   '.elr-term-detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 5px; margin: 0 0 6px; min-width: 0; flex: none; }',
   '.elr-term-detail-heading strong { min-width: 0; overflow-wrap: anywhere; }',
   '.elr-term-inline-detail { padding: 2px 7px 5px; }',
@@ -1994,7 +1995,10 @@ const CSS = [
   '.elr-workspace-tab:hover { color: var(--dsw-alias-brand-primary); }',
   '@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) { .elr-workspace-tab { background: var(--dsw-alias-bg-layer-1); backdrop-filter: none; } }',
   '.elr-workspace-head .elr-card-control, .elr-popup-head .elr-inline-control { width: 28px; height: 28px; flex: 0 0 28px; display: grid; place-items: center; padding: 0; border: 1px solid color-mix(in srgb, var(--dsw-alias-border-l2) 70%, transparent); border-radius: 8px; color: var(--dsw-alias-label-primary); background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 70%, transparent); }',
+  '.elr-popup-head .elr-popup-model-trigger { box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 5px; flex: 0 1 auto; width: auto; min-width: 32px; max-width: 132px; padding-inline: 6px; }',
   '.elr-workspace-head .elr-card-control:not(:disabled):hover, .elr-popup-head .elr-inline-control:not(:disabled):hover, .elr-workspace-head .elr-card-control.active { color: var(--dsw-alias-brand-primary); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, var(--dsw-alias-bg-layer-1)); }',
+  ':is(.elr-popup-head .elr-popup-model-trigger, .elr-workspace-head .elr-card-control[aria-haspopup="dialog"]) { transition-property: background-color; }',
+  ':is(.elr-popup-head .elr-popup-model-trigger, .elr-workspace-head .elr-card-control[aria-haspopup="dialog"]):not(:disabled):active { transform: none; background-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, var(--dsw-alias-bg-layer-1)); }',
   ':where(.elr-tone-duo-blue, .elr-tone-duo-orange, .elr-tone-duo-green, .elr-tone-duo-purple) .elr-card-head.elr-workspace-head { color: var(--elr-duo-side-muted); }',
   ':where(.elr-tone-duo-blue, .elr-tone-duo-orange, .elr-tone-duo-green, .elr-tone-duo-purple) .elr-workspace-head .elr-card-control { color: var(--elr-duo-side-label); border-color: rgb(255 255 255 / .20); background: rgb(255 255 255 / .09); }',
   ':where(.elr-tone-duo-blue, .elr-tone-duo-orange, .elr-tone-duo-green, .elr-tone-duo-purple) .elr-workspace-head .elr-card-control:is(:hover:not(:disabled),.active) { color: var(--elr-duo-side-accent); background: rgb(255 255 255 / .16); }',
@@ -2019,7 +2023,7 @@ const CSS = [
   // merge at the rounded corners and follow the same light across every card.
   '.elr-sec[data-elr-docked-card]::after, .elr-sec[data-elr-floating-card]::after { content: ""; position: absolute; inset: 0; border-radius: calc(var(--elr-sec-radius) - 1px); pointer-events: none; z-index: 2; box-shadow: var(--elr-frosted-rim); }',
   '.elr-sec[data-elr-floating-card][data-elr-folding] { contain: layout; }',
-  '.elr-gesturing .elr-feature-grid .elr-sec[data-elr-docked-card], .elr-gesturing .elr-sec[data-elr-floating-card], .elr-gesturing .elr-card-menu, .elr-gesturing .elr-capsule-popover, .elr-gesturing .elr-reader-capsule, .elr-gesturing .elr-toolbar { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }',
+  '.elr-gesturing:not(.elr-card-dragging) :is(.elr-card-menu, .elr-capsule-popover, .elr-reader-capsule, .elr-toolbar) { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }',
   '@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) { .elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card], .elr-drag-ghost { background: var(--dsw-alias-bg-layer-1); backdrop-filter: none; } }',
   '.elr-card-drop-placeholder { --elr-drop-accent: var(--dsw-alias-brand-primary, #2467ab); flex: 0 0 ' + CARD_HEADER_HEIGHT + 'px; min-height: ' + CARD_HEADER_HEIGHT + 'px; box-sizing: border-box; border: 2px solid var(--elr-drop-accent); border-radius: 15px; background: color-mix(in srgb, var(--elr-drop-accent) 24%, var(--dsw-alias-bg-layer-1)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--elr-drop-accent) 42%, transparent), 0 0 0 3px color-mix(in srgb, var(--elr-drop-accent) 24%, transparent), 0 5px 18px rgba(20,28,45,.16); }',
   '.elr-feature-column > .elr-sec.dragging { position: absolute; inset: 0 auto auto 0; visibility: hidden; pointer-events: none; }',
@@ -2347,8 +2351,6 @@ const readerIcons = {
 };
 
 const readerIconPaths = {
-  fontMinus: 'M2.5 15 6.5 5l4 10M4 11.5h5m4 .5h4.5',
-  fontPlus: 'M2.5 15 6.5 5l4 10M4 11.5h5m4 .5h5m-2.5-2.5v5',
   collapse: 'm5 4 5 4 5-4M5 16l5-4 5 4',
   expand: 'm5 8 5-4 5 4M5 12l5 4 5-4',
   outline: 'M5 3.5h10a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 15V5A1.5 1.5 0 0 1 5 3.5zM7.3 3.5v13M9.9 7h3.9m-3.9 3h3.9m-3.9 3h2.6',
@@ -4278,6 +4280,13 @@ function Reader(props) {
   // whole-document translation asks the Host for a fast model.
   const openModelSettings = props.onModelSettings;
   const activeCatalog = catalog?.revision === props.modelRevision ? catalog : null;
+  const [popupModel, setPopupModel] = React.useState(null);
+  const popupModelProviders = [
+    { id: 'local', name: t('popup.offlineModels'), models: offlinePopupModels },
+    ...(activeCatalog?.providers || []),
+  ];
+  const popupModelEntry = popupModelProviders.find((item) => item.id === popupModel?.provider)?.models
+    .find((item) => item.id === popupModel?.model);
   const selectedEntry = activeCatalog?.providers.find((item) => item.id === selProvider)?.models.find((item) => item.id === selModel);
   const efforts = React.useMemo(() => {
     const available = availableEfforts(selProvider, selModel, selectedEntry);
@@ -5194,7 +5203,7 @@ function Reader(props) {
     if (next && state.mode === 'pdf' && state.autoTranslateSelection) void translateRef.current();
   };
 
-  translateRef.current = async () => {
+  translateRef.current = async (translationModel) => {
     const value = readShared().selectionEdit;
     if (!value.trim()) return;
     const seq = ++selectionSeq.current;
@@ -5203,7 +5212,9 @@ function Reader(props) {
       setPopup((previous) => previous || placeTranslationPopup(value));
     }
     try {
-      const data = await post('/translate', Object.assign({ text: value, full: false }, bodyRef.current()));
+      const data = await post('/translate', {
+        ...bodyRef.current(), text: value, full: false, ...(translationModel ? { translationModel } : {}),
+      });
       if (seq !== selectionSeq.current) return;
       if (data && data.ok && data.text) {
         setSelectionResult(data.text);
@@ -8092,7 +8103,7 @@ function Reader(props) {
       // or shrunk gently when carrying a floating card over the reading page.
       const liftX = inDock && !bottomDock ? (sideDock === 'left' ? 18 : -18) : 0;
       const liftY = inDock && bottomDock ? -26 : 0;
-      const scale = inDock ? (bottomDock ? 1 : 0.9) : 0.92;
+      const scale = inDock ? (bottomDock ? 1 : 0.9) : CARD_DRAG_FLOAT_SCALE;
       const box = fitPopupBox({ ...capsule, x: x - grabX * capsule.w + liftX, y: y - grabY * capsule.h + liftY }, bounds);
       return { panel, inDock, vertical, scale, box };
     };
@@ -8152,93 +8163,127 @@ function Reader(props) {
     let previewH;
     let lastBox = null;
     let lastScale = 1;
-    let shrinkClone = null;
+    let liftOrigin = null;
+    let liftTarget = null;
+    let shrinkShell = null;
     let shrinkAnim = null;
+    let handoffFrame = 0;
     const stopShrink = () => {
+      cancelAnimationFrame(handoffFrame);
       shrinkAnim?.cancel();
       shrinkAnim = null;
-      shrinkClone?.remove();
-      shrinkClone = null;
+      shrinkShell?.remove();
+      shrinkShell = null;
+    };
+    const handoffPreview = () => {
+      if (!shrinkShell) return;
+      const preview = cardGhostRef.current;
+      if (!preview) {
+        handoffFrame = requestAnimationFrame(handoffPreview);
+        return;
+      }
+      rememberCardPositions(key);
+      flushSync(() => setGhost((current) => current?.key === key ? { ...current, lifting: false } : current));
+      card.removeAttribute('data-elr-lift-source');
+      stopShrink();
+    };
+    const shrinkFrames = (box, scale) => {
+      const width = box.w * scale;
+      const height = box.h * scale;
+      const shellWidth = Math.max(liftOrigin.width, width);
+      const shellHeight = Math.max(liftOrigin.height, height);
+      shrinkShell.style.width = shellWidth + 'px';
+      shrinkShell.style.height = shellHeight + 'px';
+      const clip = (w, h, radius) =>
+        'inset(0 ' + (shellWidth - w) + 'px ' + (shellHeight - h) + 'px 0 round ' + radius + ')';
+      liftTarget = {
+        x: box.x + (box.w - width) / 2,
+        y: box.y + (box.h - height) / 2,
+        width,
+        height,
+      };
+      return [
+        {
+          transform: 'translate3d(0,0,0)',
+          clipPath: clip(liftOrigin.width, liftOrigin.height, shrinkShell.style.borderRadius),
+        },
+        {
+          transform: 'translate3d(' + (liftTarget.x - liftOrigin.left) + 'px,' + (liftTarget.y - liftOrigin.top) + 'px,0)',
+          clipPath: clip(width, height, 'calc(var(--radius-lg, 15px) * ' + scale + ')'),
+        },
+      ];
     };
     const startDrag = (x, y) => {
       if (started) return;
       started = true;
-      card.classList.remove('elr-card-press-arming');
+      // A previous drop can still be settling while the next card is held.
+      liftOrigin = card.getBoundingClientRect();
+      const cardStyle = getComputedStyle(card);
+      const liquid = card.dataset.elrLiquid || '';
+      const liquidInk = card.dataset.elrLiquidInk || '';
+      // Freeze the surface material across the lift and drag preview.
+      const dragMaterial = {
+        background: cardStyle.background,
+        backdropFilter: cardStyle.backdropFilter,
+        boxShadow: cardStyle.boxShadow,
+      };
       document.body.classList.add('elr-card-dragging');
       gestureStart();
       setTermBubble(null);
       const location = dragLocation(x, y);
       lastBox = location.box;
       lastScale = location.scale;
-      if (!reduceMotion() && (initial.height > CARD_HEADER_HEIGHT + 8 || initial.width > CARD_HEADER_HEIGHT + 8)) {
+      if (!reduceMotion() && (liftOrigin.height > CARD_HEADER_HEIGHT + 8 || liftOrigin.width > CARD_HEADER_HEIGHT + 8)) {
+        card.setAttribute('data-elr-lift-source', '');
         const shell = document.createElement('div');
-        const cardStyle = getComputedStyle(card);
         Object.assign(shell.style, {
           position: 'fixed',
-          left: initial.left + 'px',
-          top: initial.top + 'px',
-          width: initial.width + 'px',
-          height: initial.height + 'px',
+          left: liftOrigin.left + 'px',
+          top: liftOrigin.top + 'px',
+          width: liftOrigin.width + 'px',
+          height: liftOrigin.height + 'px',
           margin: '0',
           zIndex: '199',
           pointerEvents: 'none',
           boxSizing: 'border-box',
           borderRadius: cardStyle.borderRadius || '14px',
           border: '1px solid ' + (cardStyle.borderColor || 'var(--dsw-alias-border-l2)'),
-          background: 'color-mix(in srgb, var(--dsw-alias-bg-layer-1) 72%, transparent)',
-          boxShadow: '0 10px 26px rgb(10 18 30 / .16)',
+          ...dragMaterial,
           contain: 'strict',
-          transformOrigin: 'top left',
-          willChange: 'transform, opacity',
+          willChange: 'transform, clip-path',
         });
         floatingHost.appendChild(shell);
-        shrinkClone = shell;
-        const destX = location.box.x + (location.box.w * (1 - location.scale)) / 2;
-        const destY = location.box.y + (location.box.h * (1 - location.scale)) / 2;
-        const dx = destX - initial.left;
-        const dy = destY - initial.top;
-        const sx = (location.box.w * location.scale) / Math.max(1, initial.width);
-        const sy = (location.box.h * location.scale) / Math.max(1, initial.height);
-        shrinkAnim = shell.animate([
-          {
-            opacity: .92,
-            transform: 'translate3d(0,0,0) scale(1, 1)',
-          },
-          {
-            opacity: 0,
-            transform: 'translate3d(' + dx + 'px,' + dy + 'px,0) scale(' + sx + ',' + sy + ')',
-          },
-        ], { duration: 220, easing: 'cubic-bezier(.22, 1, .36, 1)', fill: 'forwards' });
-        shrinkAnim.onfinish = stopShrink;
+        shrinkShell = shell;
+        shrinkAnim = shell.animate(shrinkFrames(location.box, location.scale),
+          { duration: 160, easing: 'cubic-bezier(.23, 1, .32, 1)', fill: 'both' });
+        shrinkAnim.onfinish = handoffPreview;
       }
       dragCache = null;
       hover = null;
-      rememberCardPositions(key);
+      if (!shrinkShell) rememberCardPositions(key);
       setGhost({
         key,
+        lifting: Boolean(shrinkShell),
         vertical: location.vertical,
         scale: location.scale,
-        liquid: card.dataset.elrLiquid || '',
-        liquidInk: card.dataset.elrLiquidInk || '',
+        liquid,
+        liquidInk,
+        dragMaterial,
         ...location.box,
       });
     };
     handle.classList.add('is-pressed');
-    if (!reduceMotion()) card.classList.add('elr-card-press-arming');
     holdTimer = setTimeout(() => {
       holdTimer = 0;
       if (holdCancelled) return;
       dragArmed = true;
       handle.classList.remove('is-pressed');
-      card.classList.remove('elr-card-press-arming');
       startDrag(lastPointerX, lastPointerY);
     }, LONG_PRESS_MS);
     const painter = frameWriter(({ x, y }) => {
       const location = dragLocation(x, y);
       const { vertical, scale, box } = location;
-      lastBox = box;
-      lastScale = scale;
-      const next = dockAt(x, y, location);
+      const next = shrinkShell ? null : dockAt(x, y, location);
       if (next?.column !== hover?.column || next?.origin !== hover?.origin
         || next?.gapIndex !== hover?.gapIndex || next?.target !== hover?.target || next?.after !== hover?.after) {
         hover = next;
@@ -8258,16 +8303,35 @@ function Reader(props) {
       }
       preview.style.translate = box.x + 'px ' + box.y + 'px 0';
       preview.style.transform = 'scale(' + scale + ')';
+      if (shrinkAnim) {
+        if (box.w !== lastBox.w || box.h !== lastBox.h || scale !== lastScale) {
+          shrinkShell.style.translate = 'none';
+          shrinkAnim.effect.setKeyframes(shrinkFrames(box, scale));
+        } else {
+          // Pointer movement is independent of the animated outline.
+          const x = box.x + box.w * (1 - scale) / 2 - liftTarget.x;
+          const y = box.y + box.h * (1 - scale) / 2 - liftTarget.y;
+          shrinkShell.style.translate = x + 'px ' + y + 'px';
+        }
+      }
+      lastBox = box;
+      lastScale = scale;
     });
-    const cleanup = (settledBox = null, docked = false) => {
+    const cleanup = (destinationFloating = isFloating) => {
       if (cardGestureCancelRef.current !== cleanup) return;
       cardGestureCancelRef.current = null;
       clearTimeout(holdTimer);
       holdTimer = 0;
       handle.classList.remove('is-pressed');
-      card.classList.remove('elr-card-press-arming');
       painter.cancel();
+      const visibleBox = (shrinkShell || cardGhostRef.current)?.getBoundingClientRect();
+      const liftProgress = shrinkAnim?.effect.getComputedTiming().progress ?? 0;
+      const visibleSize = shrinkShell ? {
+        w: liftOrigin.width + (liftTarget.width - liftOrigin.width) * liftProgress,
+        h: liftOrigin.height + (liftTarget.height - liftOrigin.height) * liftProgress,
+      } : { w: visibleBox?.width, h: visibleBox?.height };
       stopShrink();
+      card.removeAttribute('data-elr-lift-source');
       document.body.classList.remove('elr-card-dragging');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', finish);
@@ -8277,11 +8341,14 @@ function Reader(props) {
       capture.removeEventListener('lostpointercapture', cancel);
       try { if (capture.hasPointerCapture?.(pointer)) capture.releasePointerCapture(pointer); } catch (_) {}
       if (started) {
-        const settleSource = settledBox || lastBox;
-        if (!docked && isFloating && settleSource) {
-          floatingSettleRef.current = { key, from: { ...settleSource, scale: lastScale } };
+        const settleSource = visibleBox
+          ? { x: visibleBox.left, y: visibleBox.top, ...visibleSize }
+          : lastBox;
+        const settleScale = visibleBox ? 1 : lastScale;
+        if (destinationFloating && settleSource) {
+          floatingSettleRef.current = { key, from: { ...settleSource, scale: settleScale } };
         }
-        rememberCardPositions(key, true, settleSource, lastScale);
+        rememberCardPositions(key, true, settleSource, settleScale);
         gestureEnd();
         setGhost(null);
         setCardDrop(null);
@@ -8298,7 +8365,6 @@ function Reader(props) {
           holdTimer = 0;
           holdCancelled = true;
           handle.classList.remove('is-pressed');
-          card.classList.remove('elr-card-press-arming');
         }
         return;
       }
@@ -8309,25 +8375,23 @@ function Reader(props) {
       if (e.pointerId !== pointer) return;
       const { clientX: x, clientY: y } = e;
       const inside = x >= 0 && y >= 0 && x <= window.innerWidth && y <= window.innerHeight;
-      let settledBox = null;
-      let docked = false;
+      let destinationFloating = isFloating;
       if (started && inside) {
         const location = dragLocation(x, y);
         const { box } = location;
-        settledBox = box;
         const target = dockAt(x, y, location);
         const readingPane = readingSpaceRef.current ?? capture.querySelector('.elr-main');
         const expand = !location.inDock && containsPoint(readingPane?.getBoundingClientRect(), x, y);
         if (target && !expand) {
-          docked = true;
+          destinationFloating = false;
           if (!target.origin) dockFunctionCard(key, target.target, target.after, columnCount === 2 ? target.column : null);
         } else if (expand) {
           const placed = placeFunctionCard({ ...size, x: box.x, y: box.y }, (open || expand) && !compactCards[key], bounds);
-          floatingSettleRef.current = { key, from: { ...box, scale: location.scale } };
+          destinationFloating = true;
           floatFunctionCard(key, { ...size, x: placed.x, y: placed.y }, bounds, open, expand);
         }
       }
-      cleanup(settledBox, docked);
+      cleanup(destinationFloating);
       if (!started && !dragArmed && !holdCancelled && onTap && handle.isConnected) {
         const target = handle.getBoundingClientRect();
         if (x >= target.left && x <= target.right && y >= target.top && y <= target.bottom) onTap();
@@ -8592,14 +8656,18 @@ function Reader(props) {
     const startX = event.clientX;
     const startY = event.clientY;
     const tileRect = tile.getBoundingClientRect();
-    const menuRect = cardMenuRef.current?.getBoundingClientRect();
-    const clampedOffsetX = Math.min(startX - tileRect.left, 180);
-    const clampedOffsetY = Math.min(startY - tileRect.top, 28);
+    const menu = cardMenuRef.current;
+    const menuRect = menu?.getBoundingClientRect();
+    const viewport = popupViewport();
+    const grabX = clampPopup((startX - tileRect.left) / Math.max(1, tileRect.width), 0, 1);
+    const grabY = clampPopup((startY - tileRect.top) / Math.max(1, tileRect.height), 0, 1);
+    const capsule = {
+      w: Math.min(Math.max(170, tileRect.width), viewport.right - viewport.left),
+      h: Math.min(CARD_HEADER_HEIGHT, viewport.bottom - viewport.top),
+    };
     let dragging = false;
     let ended = false;
     let ghostEl = null;
-    let badgeEl = null;
-    let lastOutside = null;
     let rafId = 0;
     let latestX = startX;
     let latestY = startY;
@@ -8613,46 +8681,35 @@ function Reader(props) {
     const ensureGhost = () => {
       if (ghostEl) return;
       const el = document.createElement('div');
-      const outside = isOutsideMenu(latestX, latestY);
-      lastOutside = outside;
-      el.className = 'elr-menu-drag-ghost' + (outside ? ' is-outside' : '') + toneCls;
+      el.className = 'elr-drag-ghost' + toneCls;
       el.setAttribute('aria-hidden', 'true');
-      el.style.transform = 'translate3d(' + (latestX - clampedOffsetX) + 'px,' + (latestY - clampedOffsetY) + 'px,0)';
-
-      const top = document.createElement('div');
-      top.className = 'elr-card-tile-top';
+      el.style.width = capsule.w + 'px';
+      el.style.height = capsule.h + 'px';
+      el.style.transform = 'scale(' + CARD_DRAG_FLOAT_SCALE + ')';
+      if (menu) {
+        const style = getComputedStyle(menu);
+        for (const name of ['elrLiquid', 'elrLiquidInk']) {
+          if (menu.dataset[name]) el.dataset[name] = menu.dataset[name];
+        }
+        Object.assign(el.style, { background: style.background, backdropFilter: style.backdropFilter, boxShadow: style.boxShadow });
+      }
 
       const name = document.createElement('span');
-      name.className = 'elr-card-tile-name';
+      name.className = 'elr-drag-ghost-label';
       name.textContent = cardLabel(key);
-
-      const badge = document.createElement('span');
-      badge.className = 'elr-card-tile-float';
-      badge.textContent = outside ? '松开悬浮' : '拖出面板';
-
-      const desc = document.createElement('span');
-      desc.className = 'elr-card-tile-desc';
-      desc.textContent = cardDesc(key);
-
-      top.append(name, badge);
-      el.append(top, desc);
+      el.appendChild(name);
       (floatingHost || document.body).appendChild(el);
       ghostEl = el;
-      badgeEl = badge;
+      paintGhost();
     };
 
     const paintGhost = () => {
       rafId = 0;
       if (!ghostEl) return;
-      const x = latestX - clampedOffsetX;
-      const y = latestY - clampedOffsetY;
-      ghostEl.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)';
-      const outside = isOutsideMenu(latestX, latestY);
-      if (outside !== lastOutside) {
-        lastOutside = outside;
-        ghostEl.classList.toggle('is-outside', outside);
-        badgeEl.textContent = outside ? '松开悬浮' : '拖出面板';
-      }
+      const box = fitPopupBox({
+        ...capsule, x: latestX - grabX * capsule.w, y: latestY - grabY * capsule.h,
+      }, viewport);
+      ghostEl.style.translate = box.x + 'px ' + box.y + 'px 0';
     };
 
     const onMove = (ev) => {
@@ -8691,7 +8748,6 @@ function Reader(props) {
       }
       ghostEl?.remove();
       ghostEl = null;
-      badgeEl = null;
       if (!dragging) return;
       document.body.classList.remove('elr-card-dragging');
       gestureEnd();
@@ -9008,7 +9064,7 @@ function Reader(props) {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.deltaX || !event.deltaY) return;
       const target = event.target;
       if (target.closest?.('input, select, textarea, [contenteditable="true"], .elr-detail-navigation, .elr-detail-content')) return;
-      const body = target.closest?.('.elr-out, .elr-agent-feed, .elr-sel-text, .elr-selection-content, .elr-recent-list');
+      const body = target.closest?.('.elr-out, .elr-agent-feed, .elr-agent-compose > .elr-agent-quotes, .elr-sel-text, .elr-selection-content, .elr-recent-list, .elr-terms-list, .elr-recent-empty');
       if (body && body.scrollHeight > body.clientHeight + 1) return;
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1;
       const before = strip.scrollLeft;
@@ -10757,7 +10813,7 @@ function Reader(props) {
   const renderDockCard = (key, column, ripple = null) => {
         const collapsed = !openCards[key];
         const compact = Boolean(compactCards[key]);
-        const dragging = ghost?.key === key;
+        const dragging = ghost?.key === key && !ghost.lifting;
         const baseStyle = dock === 'bottom'
           ? ((!collapsed && !compact && cardWidths[key]) ? { width: cardWidths[key] } : {})
           : ((!collapsed && !compact && cardHeights[key]) ? { height: Math.min(cardHeights[key], cardMaxHeight), flex: '0 0 auto' } : {});
@@ -10833,7 +10889,7 @@ function Reader(props) {
   const visibleIndexByCol = Array.from({ length: columnCount }, () => 0);
   workspaceCards.forEach(({ column, key }) => {
     const list = cardColumns[column];
-    const isDragging = ghost?.key === key;
+    const isDragging = ghost?.key === key && !ghost.lifting;
     let ripple = null;
     if (!isDragging) {
       const idx = visibleIndexByCol[column];
@@ -10849,7 +10905,7 @@ function Reader(props) {
   });
   const sideTop = h('div', {
     ref: sideTopElRef,
-    className: 'elr-side-top elr-feature-workspace' + (ghost ? ' drag-active' : '') + (cardDrop ? ' elr-card-dock-target' : ''),
+    className: 'elr-side-top elr-feature-workspace' + (ghost && !ghost.lifting ? ' drag-active' : '') + (cardDrop ? ' elr-card-dock-target' : ''),
   },
     h('div', { className: 'elr-col-head elr-card-head elr-workspace-head' },
       h('span', null, t('cards.title')),
@@ -11056,7 +11112,7 @@ function Reader(props) {
   };
 
   const startTranslationDrag = (event) => {
-    if (event.button !== 0 || event.isPrimary === false || event.target?.closest?.('button')) return;
+    if (event.button !== 0 || event.isPrimary === false || event.target?.closest?.('button, [popover]')) return;
     const handle = event.currentTarget;
     const card = handle.parentElement;
     const origin = card.getBoundingClientRect();
@@ -11189,6 +11245,11 @@ function Reader(props) {
         h('span', { className: 'elr-launcher-dot' }),
         h('span', { title: t('popup.dismissHint') }, t('popup.title')),
         h('span', { className: 'elr-spacer' }),
+        h(TranslationModelMenu, {
+          providers: popupModelProviders,
+          model: popupModelEntry ? popupModel : null,
+          entry: popupModelEntry, onChange: setPopupModel, t,
+        }),
         h('button', {
           type: 'button', className: 'elr-card-control elr-inline-control elr-popup-original-toggle',
           title: popupOriginalVisible ? '隐藏英文原文' : '显示英文原文',
@@ -11201,19 +11262,19 @@ function Reader(props) {
           title: t(selectionBusy ? 'selection.working' : selectionResult ? 'popup.retranslate' : 'popup.translate'),
           'aria-label': t(selectionResult ? 'popup.retranslate' : 'popup.translate'), 'aria-busy': selectionBusy,
           disabled: selectionBusy || !hasSelectionDraft,
-          onClick: () => translateRef.current(),
+          onClick: () => translateRef.current(popupModelEntry ? popupModel : undefined),
         }, '译'),
         // (v14 #2) Explicit font-size controls. They must NOT start a drag.
         h('button', {
-          type: 'button', className: 'elr-card-control elr-inline-control', title: t('popup.fontDec'), 'aria-label': t('popup.fontDec'),
+          type: 'button', className: 'elr-card-control elr-inline-control elr-popup-font-btn', title: t('popup.fontDec'), 'aria-label': t('popup.fontDec'),
           disabled: popupFont <= POPUP_FONT_MIN,
           onClick: () => changePopupFont(-1),
-        }, readerIcon('fontMinus')),
+        }, 'A−'),
         h('button', {
-          type: 'button', className: 'elr-card-control elr-inline-control', title: t('popup.fontInc'), 'aria-label': t('popup.fontInc'),
+          type: 'button', className: 'elr-card-control elr-inline-control elr-popup-font-btn', title: t('popup.fontInc'), 'aria-label': t('popup.fontInc'),
           disabled: popupFont >= POPUP_FONT_MAX,
           onClick: () => changePopupFont(1),
-        }, readerIcon('fontPlus')),
+        }, 'A+'),
         h('button', {
           type: 'button', className: 'elr-card-control elr-inline-control elr-popup-layout-toggle',
           title: t(popupHorizontal ? 'popup.stack' : 'popup.columns'),
@@ -11570,11 +11631,13 @@ function Reader(props) {
   const ghostNode = ghost ? createPortal(
     h('div', {
       ref: cardGhostRef,
-      className: 'elr-drag-ghost is-lifting' + (ghost.vertical ? ' is-vertical' : '') + toneCls,
+      className: 'elr-drag-ghost' + (ghost.vertical ? ' is-vertical' : '') + toneCls,
       'aria-hidden': true,
+      'data-elr-lifting': ghost.lifting || undefined,
       'data-elr-liquid': ghost.liquid || undefined,
       'data-elr-liquid-ink': ghost.liquidInk || undefined,
       style: {
+        ...ghost.dragMaterial,
         translate: ghost.x + 'px ' + ghost.y + 'px 0',
         transform: 'scale(' + (ghost.scale ?? 1) + ')',
         width: ghost.w,
@@ -11584,7 +11647,8 @@ function Reader(props) {
     },
       h('span', { className: 'elr-drag-ghost-label' }, cardLabel(ghost.key))
     ),
-    floatingHost
+    floatingHost,
+    ghost.key
   ) : null;
 
   const bodyClass = 'elr-body' + (dock === 'bottom' ? ' dock-bottom' : (isLeftSide ? ' dock-left' : ''));
@@ -11762,6 +11826,7 @@ const dictionaries = {
     'popup.fontDec': 'Decrease font size', 'popup.fontInc': 'Increase font size',
     'popup.original': 'English original (editable)', 'popup.translation': '中文译文',
     'popup.retranslate': 'Re-translate', 'popup.translate': 'Translate',
+    'popup.model': 'Translation model', 'popup.followModel': 'Follow translation settings', 'popup.offlineModels': 'Offline models',
     minimize: 'Minimize', expand: 'Expand', reanalyze: 'Re-analyze',
     'mark.add': 'Highlight', 'mark.note': 'Add note', 'mark.title': 'Highlights & notes',
     'mark.empty': 'Select text to add a highlight or note.',
@@ -11942,6 +12007,7 @@ const dictionaries = {
     'popup.fontDec': '缩小字体', 'popup.fontInc': '放大字体',
     'popup.original': '英文原文（可编辑）', 'popup.translation': '中文译文',
     'popup.retranslate': '重新翻译', 'popup.translate': '翻译',
+    'popup.model': '翻译模型', 'popup.followModel': '跟随翻译设置', 'popup.offlineModels': '离线模型',
     minimize: '最小化', expand: '展开', reanalyze: '重新分析',
     'mark.add': '高亮', 'mark.note': '批注', 'mark.title': '高亮与批注',
     'mark.empty': '选中文本后可添加高亮或批注。',

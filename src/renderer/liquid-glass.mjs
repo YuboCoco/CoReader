@@ -6,11 +6,11 @@ const surfaces = {
   '.elr-reading-round, .elr-find, .elr-zoom-menu, .elr-reader-options, .elr-settings-panel, .elr-pdf-outline': 0,
   '.elr-selection-tools, .elr-popup, .elr-note-bubble, .elr-term-popover, .elr-formula-card': 0,
   '.elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card], .elr-card-menu, .elr-menu, .elr-agent-model-menu': 0,
-  '.elr-parallel-status, .elr-workspace-tab, .desktop-update': 0,
+  '.elr-pdf-translations.is-parallel, .elr-parallel-status, .elr-workspace-tab, .desktop-update': 0,
   '.pl-dialog, .settings.model-center, .settings.connection-detail, .settings.pdf-password, .report-dialog': 0,
 };
 const modalDialogSelector = '.pl-dialog, .settings.model-center, .settings.connection-detail, .settings.pdf-password, .report-dialog';
-const fixedInkSelector = modalDialogSelector + ', .elr-pdf-outline, .elr-sec[data-elr-docked-card]';
+const fixedInkSelector = modalDialogSelector + ', .elr-pdf-outline, .elr-sec[data-elr-docked-card], .elr-pdf-translations.is-parallel';
 const surfaceSelector = Object.keys(surfaces).join(', ');
 const materialProperties = ['density', 'brightness', 'saturation', 'protection'];
 const sceneSelector = '.elr-view, .elr-reading-space, .elr-pdf-container, .elr-pdf-wrap, .pl-home, .pdfViewer .page';
@@ -213,6 +213,7 @@ export function installLiquidGlass(readSettings, subscribe) {
   try { remembered = JSON.parse(localStorage.getItem(inkKey)) || {}; } catch {}
   let timer;
   let scrollTimer;
+  let viewportResizeTimer;
   let scrollWindowStart = 0;
   let frame;
   let dirtyInk = false;
@@ -249,6 +250,7 @@ export function installLiquidGlass(readSettings, subscribe) {
     surface.removeAttribute('data-elr-liquid');
     surface.removeAttribute('data-elr-liquid-ink');
     surface.removeAttribute('data-elr-liquid-strong-labels');
+    surface.removeAttribute('data-elr-liquid-textured');
     surface.style.removeProperty('--elr-liquid-lens');
     for (const name of materialProperties) surface.style.removeProperty('--elr-liquid-' + name);
   }
@@ -278,7 +280,8 @@ export function installLiquidGlass(readSettings, subscribe) {
 
   function update() {
     frame = null;
-    if (document.body.classList.contains('elr-card-dragging') || document.body.classList.contains('elr-gesturing')) return;
+    if (viewportResizeTimer || document.body.classList.contains('elr-card-dragging')
+      || document.body.classList.contains('elr-gesturing')) return;
     for (const [surface, state] of active) {
       if (!surface.isConnected || !surface.matches(surfaceSelector) || surface.closest('[data-elr-motion-copy]')) {
         state.lens?.clear();
@@ -352,6 +355,9 @@ export function installLiquidGlass(readSettings, subscribe) {
         dirtyInk = true;
       }
       surface.toggleAttribute('data-elr-liquid-strong-labels', Boolean(material?.strongLabels));
+      if (surface.matches('[data-elr-floating-card]')) {
+        surface.toggleAttribute('data-elr-liquid-textured', Boolean(scene?.readable && scene.texture >= .08));
+      }
       if (material) {
         for (const name of materialProperties) {
           const property = '--elr-liquid-' + name;
@@ -426,6 +432,14 @@ export function installLiquidGlass(readSettings, subscribe) {
     sampler.refresh(detail);
     schedule();
   });
-  window.addEventListener('resize', schedule, { passive: true });
+  window.addEventListener('resize', () => {
+    if (!enabled) return;
+    // Keep the current material while the viewport and PDF layers reflow.
+    clearTimeout(viewportResizeTimer);
+    viewportResizeTimer = setTimeout(() => {
+      viewportResizeTimer = null;
+      updateSoon();
+    }, 150);
+  }, { passive: true });
   noGlass.addEventListener('change', schedule);
 }

@@ -269,11 +269,13 @@ export function bodyStyleOfLines(lines) {
   return { bodySize, bodyFont };
 }
 
-export function paragraphBlocks(lines, view = [], bodyStyle = null) {
+export function paragraphBlocks(lines, view = [], bodyStyle = null, rules = []) {
   const ordered = lines.filter((line) => line.text.trim() && Number.isFinite(line.y));
   const { bodySize, bodyFont } = bodyStyle && bodyStyle.bodySize > 0 ? bodyStyle : bodyStyleOfLines(ordered);
   const [leftEdge = 0, bottom = 0, rightEdge = 0, top = 0] = view;
   const edge = (top - bottom) * .065;
+  const footnoteZone = bottom + (top - bottom) * .28;
+  const detachedNoteMark = /^[*∗†‡§♠♣♥♦]$/u;
   const standardGaps = ordered.slice(1).map((line, index) => {
     const previous = ordered[index];
     const gap = previous.y - line.y;
@@ -290,7 +292,22 @@ export function paragraphBlocks(lines, view = [], bodyStyle = null) {
     for (const text of chunks) result.push({ ...paragraph, text, index: result.length });
     paragraph = null;
   };
-  for (const line of ordered) {
+  for (let index = 0; index < ordered.length; index++) {
+    let line = ordered[index];
+    const following = ordered[index + 1];
+    if (top > bottom && following && line.y <= footnoteZone && detachedNoteMark.test(line.text.trim())
+      && line.size <= following.size * .85 && following.size <= bodySize * .98
+      && line.y >= following.y && line.y - following.y <= following.size * .65
+      && following.left >= line.left && following.left - line.right <= following.size * .75
+      && /\p{L}{4,}/u.test(following.text)) {
+      const separated = rules.some(([start, low, end, high]) =>
+        high - low <= 2 && end - start >= bodySize * 4 && start <= line.left && end >= line.right
+        && low >= line.y && low - line.y <= bodySize * 1.25);
+      if (separated || !previous || previous.y - line.y >= bodySize * 1.65) {
+        line = { ...following, left: line.left, text: line.text.trim() + ' ' + following.text };
+        index++;
+      }
+    }
     const text = line.text.trim();
     if (/^\d{1,5}$/.test(text) && (line.y < bottom + edge || line.y > top - edge)) continue;
     const heading = headingFromLine(line, bodySize, bodyFont);
@@ -315,16 +332,20 @@ export function paragraphBlocks(lines, view = [], bodyStyle = null) {
     const dashContinuation = Boolean(paragraph && !paragraph.listItem && !previousEnds && !indent) && /^[–—]\s+\S/u.test(text);
     const listItem = !dashContinuation && bulletStart.test(text);
     const extraLeading = leading && previousEnds && verticalGap >= Math.max(lineSize * 1.3, leading * 1.42);
-    const nearBottom = top > bottom && line.y <= bottom + (top - bottom) * .28;
+    const nearBottom = top > bottom && line.y <= footnoteZone;
     const hasProseWords = /(?:[A-Za-z]{4,}.*){2,}/.test(text);
     const hasFootnoteText = /[A-Za-z]{4,}|[\u4e00-\u9fff]{2,}|https?:\/\/|www\./i.test(text);
-    const footnoteMarker = /^(?:[*†‡§♠♣♥♦]\s*\S|\d{1,2}\s+(?:Please|http|https|Corresponding|These|This|See|For|Note|The|In|We|Copyright)\b|\d{1,2}https?:\/\/)/u.test(text)
-      || (nearBottom && /^(?:[*†‡§♠♣♥♦]\s*\S|\d{1,2}\s*(?:[A-Z][a-z]{2,}|https?:\/\/|www\.))/u.test(text));
-    const isFootnote = (footnoteMarker && hasFootnoteText && lineSize <= bodySize * (nearBottom ? .98 : .93))
+    const footnoteMarker = /^(?:[*∗†‡§♠♣♥♦]\s*\S|\d{1,2}\s+(?:Please|http|https|Corresponding|These|This|See|For|Note|The|In|We|Copyright)\b|\d{1,2}https?:\/\/)/u.test(text)
+      || (nearBottom && /^\d{1,2}\s*(?:[A-Z][a-z]{2,}|https?:\/\/|www\.)/u.test(text));
+    const startsFootnote = footnoteMarker && hasFootnoteText && lineSize <= bodySize * (nearBottom ? .98 : .93);
+    const prevWasFootnote = Boolean(previous?._isFootnote);
+    const footnoteContinuation = prevWasFootnote && !startsFootnote && !heading && !isCaption && !listItem
+      && nearBottom && lineSize <= bodySize * .98 && Math.abs(lineSize - previous.size) <= bodySize * .16
+      && verticalGap > 0 && verticalGap <= lineSize * 1.55 && Math.abs(left - previous.left) <= bodySize * 2.8;
+    const isFootnote = startsFootnote || footnoteContinuation
       || (nearBottom && lineSize <= bodySize * .9 && (hasProseWords || /https?:\/\/|www\.|Copyright/i.test(text))
         && bodySize - lineSize > bodySize * .12
         && !/[=+−]$/.test(previous?.text?.trim() || ''));
-    const prevWasFootnote = Boolean(previous?._isFootnote);
     line._isFootnote = isFootnote;
     const isMathFragment = Boolean(paragraph) && !heading && !isCaption && !listItem && !isFootnote
       && Math.abs(verticalGap) <= bodySize * 2.85
@@ -341,7 +362,7 @@ export function paragraphBlocks(lines, view = [], bodyStyle = null) {
       ? lineSize * 3.1 : lineSize * 1.75;
     const continuesFromMath = (prevWasMath || sameBaselineContinuation) && !heading && !isCaption && !listItem && !isFootnote && !line.runIn
       && Math.abs(verticalGap) <= bodySize * 3.1 && !previousEnds;
-    if (paragraph && (isFootnote || prevWasFootnote !== isFootnote || (!isMathFragment && !continuesFromMath && (heading || isCaption || listItem || extraLeading || verticalGap < -lineSize * .3 || verticalGap > maxLineGap
+    if (paragraph && (startsFootnote || prevWasFootnote !== isFootnote || (!footnoteContinuation && !isMathFragment && !continuesFromMath && (heading || isCaption || listItem || extraLeading || verticalGap < -lineSize * .3 || verticalGap > maxLineGap
       || columnJump || ((indent || outdent || line.runIn) && previousEnds) || Math.abs((previous.size || bodySize) - lineSize) > bodySize * .3)))) save();
     if (!paragraph) paragraph = { text, x: left, right, y: box[3], bottom: box[1], heading, listItem, inlineMath: [...(line.inlineMath || [])], boxes: [box] };
     else {

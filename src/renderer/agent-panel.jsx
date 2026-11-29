@@ -228,7 +228,8 @@ export function AgentPanel({ active, paper, page, ready, incoming, readPages, pr
         const feed = event.currentTarget;
         follow.current = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 72;
       }}>
-      {turns?.length === 0 && !pending && <EmptyState size="card" icon="chat" title="还没有对话记录" />}
+      {turns?.length === 0 && !pending &&
+        <EmptyState className="elr-agent-feed-empty" size="card" icon="chat" title="还没有对话记录" />}
       {turns === null && !issue && <EmptySkeleton variant="chat" rows={3} label="正在读取对话…" />}
       {turns?.map((turn) => <article className="elr-agent-turn" key={turn.id}>
         <div className="elr-agent-question">{turn.question}</div>

@@ -1,11 +1,59 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { blockForAnchor, bodyStyleOfLines, chapterRange, embeddedOutline, flattenOutline, headingOutline,
   captionOfLine, equationNumber, outlineAt, paragraphBlocks, paragraphTermContext, readingLines,
   sourceScrollOffset, termContextWindow, visualCaptionLabel } from '../src/renderer/pdf-reading.mjs';
 import { composeMedia, formulaTextInBounds, textOutsideMedia } from '../src/renderer/pdf-layout.mjs';
 import { extractPaperMetadata } from '../src/renderer/pdf-metadata.mjs';
-import { blockAtPoint, bookmarkWithNumber, insertMedia, isDisplayMath, lineInsideMedia, pdfMedia, protectMath, translationSource } from '../src/renderer/pdf-media.mjs';
+import { blockAtPoint, bookmarkWithNumber, insertMedia, isDisplayMath, lineInsideMedia, pdfGraphics, pdfMedia, protectMath, textInsideClips, translationSource } from '../src/renderer/pdf-media.mjs';
+
+test('the bundled Transformer paper separates the author note and crops the numbered attention equation', async () => {
+  const task = pdfjs.getDocument({ data: new Uint8Array(readFileSync(new URL(
+    '../assets/samples/Attention Is All You Need.pdf', import.meta.url,
+  ))) });
+  try {
+    const document = await task.promise;
+    const first = await document.getPage(1);
+    const { items: firstItems } = await first.getTextContent();
+    const firstLines = readingLines(firstItems);
+    const rules = pdfGraphics(await first.getOperatorList(), pdfjs.OPS, first.view, true).drawings;
+    const blocks = paragraphBlocks(firstLines, first.view, null, rules);
+    const abstract = blocks.find(({ text }) => text.startsWith('The dominant sequence'));
+    const authorNote = blocks.find(({ text }) => text.includes('Equal contribution.'));
+    assert.match(abstract.text, /large and limited training data\.$/);
+    assert.match(authorNote.text, /^∗ Equal contribution\..*our research\.$/);
+    assert.ok(blocks.some(({ text }) => text.startsWith('†Work performed')));
+
+    const fourth = await document.getPage(4);
+    const { items } = await fourth.getTextContent();
+    const lines = readingLines(items);
+    const equation = lines.find(({ text }) => text.startsWith('Attention(Q, K, V)'));
+    const graphics = pdfGraphics(await fourth.getOperatorList(), pdfjs.OPS, fourth.view, true);
+    const fallback = pdfMedia(lines, items, graphics, fourth.view);
+    const inline = lines.flatMap(({ inlineMathBounds }) => inlineMathBounds);
+    const number = items.find(({ str }) => str === '(1)');
+    const [fraction] = equation.inlineMathBounds;
+    const flow = [{ label: 'text', score: .9, bounds: [equation.left, fraction[1], number.transform[4] + number.width, fraction[3]] }];
+    const model = [{ label: 'display_formula', score: .9, order: 1,
+      bounds: [equation.left, equation.y - 3, equation.right, equation.y + 8] }];
+    for (const regions of [[], flow, model]) {
+      const assets = composeMedia(regions, items, fallback, fourth.view, inline);
+      const matches = assets.filter(({ kind, number }) => kind === 'formula' && number === '1');
+      assert.equal(matches.length, 1);
+      const [{ bounds }] = matches;
+      assert.ok(bounds[1] <= fraction[1] && bounds[3] >= fraction[3]);
+      assert.ok(bounds[2] >= number.transform[4] + number.width);
+      const body = readingLines(textOutsideMedia(items, assets));
+      const parsed = insertMedia(paragraphBlocks(body.filter((line, index) => !lineInsideMedia(line, assets, body[index - 1])), fourth.view), assets);
+      assert.ok(!parsed.some(({ kind, text }) => !kind && (text.includes('Attention(Q, K, V)') || text.trim() === '(1)')));
+      assert.ok(parsed.some(({ text }) => text.startsWith('The two most commonly used attention functions')));
+    }
+  } finally {
+    await task.destroy();
+  }
+});
 
 test('term context follows the chosen occurrence and supplies neighboring paragraphs', () => {
   const blocks = [
@@ -598,6 +646,82 @@ test('near-body-size bottom footnote with asterisk separates and stacked subfigu
     [0, 0, 612, 792],
   );
   assert.equal(separateWithCaption.filter((item) => item.kind === 'figure').length, 2);
+});
+
+test('independently captioned column figures do not merge or cover the prose under the shorter figure', () => {
+  const glyph = (str, left, y, width) => ({ str, width, height: 9, transform: [9, 0, 0, 9, left, y], hasEOL: true });
+  const items = [
+    glyph('Figure 4: Modeling mechanisms.', 77, 507, 175),
+    glyph('Figure 5: Correlation characteristics.', 352, 592, 178),
+    glyph('The adjacent column continues with ordinary body text.', 322, 567, 220),
+  ];
+  const view = [0, 0, 612, 792];
+  const region = (bounds) => ({ bounds, label: 'image', score: .9, order: 1 });
+  const wideBounds = [51, 521, 561, 741];
+  const fallback = pdfMedia(readingLines(items), items, { pictures: [wideBounds], drawings: [] }, view);
+  const modes = [
+    composeMedia([], items, fallback, view),
+    composeMedia([region(wideBounds)], items, [], view),
+    composeMedia([region([51, 521, 302, 741]), region([312, 606, 561, 741])], items, [], view),
+  ];
+  for (const figures of modes) {
+    assert.deepEqual(figures.map(({ captionLabel }) => captionLabel), ['Figure 4', 'Figure 5']);
+    assert.ok(figures[0].bounds[2] <= figures[1].bounds[0]);
+    assert.ok(figures[1].bounds[1] > 592);
+    assert.ok(textOutsideMedia(items, figures).some(({ str }) => str?.startsWith('The adjacent column')));
+  }
+  const sharedCaption = [glyph('Figure 6: Two panels of one figure.', 127, 507, 330)];
+  assert.equal(composeMedia([region([51, 521, 302, 741]), region([312, 521, 561, 741])], sharedCaption, [], view).length, 1);
+});
+
+test('cropped PDF forms exclude hidden text and retain the full captioned diagram', () => {
+  const ops = pdfjs.OPS;
+  const glyph = (str, x, y, width) => ({ str, transform: [10, 0, 0, 10, x, y], width, height: 10 });
+  const items = [glyph('Inside', 100, 520, 30), glyph('Duplicate', 100, 580, 45),
+    glyph('OCR', 100, 560, 15), glyph('Figure 3: A single diagram in two parts.', 80, 392, 290)];
+  const paint = (text, y) => [[ops.beginText], [ops.setTextMatrix, [1, 0, 0, 1, 100, y]],
+    [ops.setFont, ['font', 10]], [ops.showText, [[...text].map((unicode) => ({ unicode, width: 500 }))]]];
+  const instructions = [
+    [ops.paintFormXObjectBegin, [null, [75, 403, 470, 600]]],
+    ...Array.from({ length: 8 }, (_, i) => [ops.constructPath, [ops.fill, [], [80 + i * 45, 410, 112 + i * 45, 550]]]),
+    [ops.clip], [ops.constructPath, [ops.endPath, [], [75, 403, 470, 550]]],
+    ...paint('Inside', 520), ...paint('Duplicate', 580),
+    [ops.paintFormXObjectEnd], [ops.setTextRenderingMode, [3]], ...paint('OCR', 560),
+  ];
+  const operators = { fnArray: instructions.map(([op]) => op), argsArray: instructions.map(([, args]) => args) };
+  const page = [0, 0, 612, 792];
+  const graphics = pdfGraphics(operators, ops, page, true);
+  const visible = textInsideClips(items, operators, ops, graphics.textClips);
+  assert.deepEqual(visible.map(({ str }) => str), ['Inside', 'OCR', items.at(-1).str]);
+  const fallback = pdfMedia(readingLines(visible), visible, graphics, page);
+  const regions = [{ label: 'image', bounds: [85, 406, 463, 503], score: .9 }];
+  const assets = composeMedia(regions, visible, fallback, page);
+  assert.equal(assets.length, 1);
+  assert.equal(assets[0].captionLabel, 'Figure 3');
+  assert.ok(assets[0].bounds[3] >= 550);
+  assert.ok(assets[0].bounds[1] > 399);
+});
+
+test('a detached equation number groups aligned rows and split tokens without consuming prose', () => {
+  const glyph = (str, x, y, width) => ({ str, transform: [10, 0, 0, 10, x, y], width, height: 10 });
+  const items = [glyph('The process is formalized as follows:', 80, 534, 260),
+    glyph('A, {f1, …, fk} = Period', 100, 514, 170), glyph('(X)', 278, 514, 22),
+    glyph('X = Reshape', 215, 496, 84), glyph('(Padding(X))', 323, 496, 70),
+    glyph('Y = Inception', 215, 477, 104), glyph('(X)', 342, 477, 22),
+    glyph('Z = Trunc', 215, 455, 90), glyph(', i ∈ {1, …, k}', 380, 455, 90),
+    glyph('(5)', 491, 483, 14), glyph('where each expression transforms the original input.', 80, 430, 311)];
+  const page = [0, 0, 612, 792];
+  const lines = readingLines(items);
+  const fallback = pdfMedia(lines, items, { pictures: [], drawings: [] }, page);
+  const model = [{ label: 'display_formula', bounds: [211, 449, 303, 462], score: .9 },
+    { label: 'display_formula', bounds: [213, 473, 366, 486], score: .9 }];
+  for (const regions of [[], model]) {
+    const assets = composeMedia(regions, items, fallback, page);
+    assert.equal(assets.length, 1);
+    assert.equal(assets[0].number, '5');
+    assert.match(assets[0].label, /Period.*Reshape.*Inception.*Trunc.*\(5\)/);
+    assert.deepEqual(textOutsideMedia(items, assets).map(({ str }) => str), [items[0].str, items.at(-1).str]);
+  }
 });
 
 test('extendDiagram ignores equations/tables above figures, split tables merge, and tall delimiters stay in paragraph', () => {

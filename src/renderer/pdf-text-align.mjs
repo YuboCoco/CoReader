@@ -29,7 +29,7 @@ function matrixArg(a) {
   return a;
 }
 
-export function extractPdfWordRuns(operators, OPS, viewport) {
+export function extractPdfWordRuns(operators, OPS, viewport, clipByOperator) {
   if (!operators?.fnArray?.length || !OPS || !viewport?.transform || !viewport.width || !viewport.height) return [];
   const { fnArray, argsArray } = operators;
   const vt = viewport.transform;
@@ -46,7 +46,7 @@ export function extractPdfWordRuns(operators, OPS, viewport) {
   let leading = 0;
   const runs = [];
 
-  const emitShowText = (glyphs) => {
+  const emitShowText = (glyphs, clip) => {
     if (!Array.isArray(glyphs)) return;
     const trm = mulMat(ctm, tm);
     const totalTrm = mulMat(vt, trm);
@@ -67,6 +67,7 @@ export function extractPdfWordRuns(operators, OPS, viewport) {
             leftPct: (Math.min(vx0, vx1) / pageWidth) * 100,
             widthPct: (w / pageWidth) * 100,
             topPct: (vy0 / pageHeight) * 100,
+            clip,
           });
         }
       }
@@ -144,17 +145,17 @@ export function extractPdfWordRuns(operators, OPS, viewport) {
       tlm = mulMat(tlm, [1, 0, 0, 1, 0, -leading]);
       tm = [...tlm];
     } else if (fn === OPS.showText || fn === OPS.showSpacedText) {
-      emitShowText(a?.[0]);
+      emitShowText(a?.[0], clipByOperator?.get(i));
     } else if (fn === OPS.nextLineShowText) {
       tlm = mulMat(tlm, [1, 0, 0, 1, 0, -leading]);
       tm = [...tlm];
-      emitShowText(a?.[0]);
+      emitShowText(a?.[0], clipByOperator?.get(i));
     } else if (fn === OPS.nextLineSetSpacingShowText) {
       wordSpacing = a?.[0] ?? wordSpacing;
       charSpacing = a?.[1] ?? charSpacing;
       tlm = mulMat(tlm, [1, 0, 0, 1, 0, -leading]);
       tm = [...tlm];
-      emitShowText(a?.[2]);
+      emitShowText(a?.[2], clipByOperator?.get(i));
     }
   }
   return runs;

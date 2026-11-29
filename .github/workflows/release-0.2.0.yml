@@ -1,0 +1,124 @@
+name: Release CoReader 0.2.0
+
+on:
+  push:
+    tags: [v0.2.0]
+
+permissions:
+  contents: read
+
+env:
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+  ONNXRUNTIME_NODE_INSTALL: skip
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always --no-audit --no-fund
+      - run: node --test --test-concurrency=1
+      - run: npm run prepare:translation:win
+      - run: npm run prepare:layout:win
+      - name: Build Windows installer and portable ZIP
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (Test-Path -LiteralPath $compiler) { $env:COREADER_ISCC = $compiler }
+          npm run installer:win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-Item -LiteralPath 'release/CoReader-win32-x64/CoReader.exe'
+          if ($exe.VersionInfo.ProductVersion -ne '0.2.0') { throw 'Unexpected Windows version' }
+          tar.exe -tf release/CoReader-0.2.0-win-x64.zip > $null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-x64
+          path: |
+            release/CoReader-0.2.0-Setup-win-x64.exe
+            release/CoReader-0.2.0-win-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always --no-audit --no-fund
+      - run: npm run prepare:translation:mac -- ${{ matrix.arch }}
+      - run: npm run prepare:layout:mac
+      - run: npm run package:mac -- ${{ matrix.arch }}
+      - run: unzip -tq release/CoReader-0.2.0-mac-${{ matrix.arch }}.zip
+      - uses: actions/upload-artifact@v6
+        with:
+          name: mac-${{ matrix.arch }}
+          path: release/CoReader-0.2.0-mac-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Publish the verified downloads
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=v0.2.0
+          cd packages
+          files=(
+            CoReader-0.2.0-Setup-win-x64.exe
+            CoReader-0.2.0-win-x64.zip
+            CoReader-0.2.0-mac-arm64.zip
+            CoReader-0.2.0-mac-x64.zip
+          )
+          for file in "${files[@]}"; do test -s "$file"; done
+          cat > "$RUNNER_TEMP/coreader-020-notes.md" <<'EOF'
+          ## CoReader v0.2.0
+
+          - **划词翻译**：可在浮窗直接选择离线或在线模型，并为支持的在线模型调整思考强度。优化模型菜单布局，统一字号控件与翻译按钮样式。
+          - **PDF 对照阅读**：改进多栏图文、图注、脚注和公式的识别。并排插图可分别定位，带编号的多行公式可完整保留，减少图内文字和脚注被误并入正文的问题。
+          - **伴读工作区**：优化卡片长按、缩小和拖动的过渡，修复卡片抖动、内容残影及玻璃效果闪变。术语解释和近期阅读的内容区随卡片缩放，空状态居中。
+          - **阅读界面**：对照翻译采用液态玻璃样式。修复功能栏下拉菜单打开时的轻微位移，统一从功能栏和管理菜单拖出卡片的预览样式。
+          - **论文库**：搜索聚焦时使用外层圆角高亮。优化筛选菜单的选中背景和侧栏分类的展开箭头、缩进及篇数对齐。
+          - **更新检查**：手动检查时刷新系统代理配置。GitHub API 超时或失败后会查询官方发布页，并区分代理连接失败、超时和 HTTP 错误。
+          EOF
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title 'CoReader 0.2.0' --notes-file "$RUNNER_TEMP/coreader-020-notes.md"
+          else
+            gh release create "$tag" --draft --verify-tag --title 'CoReader 0.2.0' --notes-file "$RUNNER_TEMP/coreader-020-notes.md"
+          fi
+          gh release upload "$tag" "${files[@]}" --clobber
+          gh release edit "$tag" --draft=false --latest

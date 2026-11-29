@@ -7,6 +7,27 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { openLibrary } from '../src/library.mjs';
 import { complete, makeMessages, modelSelection } from '../src/model.mjs';
+import { selectionTranslationModel } from '../src/reader-requests.mjs';
+
+test('only explicit selection translation requests can override the translation model', () => {
+  const translationModel = { provider: 'deepseek', model: 'test-model', reasoningEffort: 'high' };
+  assert.deepEqual(selectionTranslationModel('/translate', { full: false, translationModel }), translationModel);
+  assert.equal(selectionTranslationModel('/translate', { full: false, ...translationModel }), null);
+  assert.equal(selectionTranslationModel('/translate', { full: true, translationModel }), null);
+  assert.equal(selectionTranslationModel('/term', { full: false, translationModel }), null);
+  assert.throws(() => selectionTranslationModel('/translate', { full: false, translationModel: { provider: 'deepseek' } }),
+    /请重新选择可用的翻译模型/);
+});
+
+test('selection translation accepts only known offline models for the local provider', () => {
+  for (const model of ['hy-mt2-1.8b', 'haidass-translate-143m']) {
+    const translationModel = { provider: 'local', model };
+    assert.deepEqual(selectionTranslationModel('/translate', { full: false, translationModel }),
+      { ...translationModel, reasoningEffort: undefined });
+  }
+  assert.throws(() => selectionTranslationModel('/translate', { full: false,
+    translationModel: { provider: 'local', model: 'constructor' } }), /请选择可用的离线翻译模型/);
+});
 
 test('the library deduplicates a PDF and persists page position, notes and term requests', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'english-lit-reader-unit-'));

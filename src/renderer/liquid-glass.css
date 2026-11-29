@@ -19,18 +19,8 @@ html:root :is(.elr-zoom-menu, .elr-reader-options)[data-elr-liquid][data-elr-liq
   -webkit-backdrop-filter: blur(18px) saturate(var(--elr-liquid-saturation)) brightness(var(--elr-liquid-brightness));
 }
 
-html[data-elr-aurora-tier="2"] :is(.elr-tone-prism-light, .elr-tone-prism-dark) .elr-sec[data-elr-docked-card][data-elr-liquid][data-elr-liquid-ink] {
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-
 html:root :is(.elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card], .elr-drag-ghost)[data-elr-liquid]::after {
   box-shadow: none;
-}
-
-html:root .elr-drag-ghost[data-elr-liquid][data-elr-liquid-ink] {
-  backdrop-filter: blur(18px) saturate(var(--elr-liquid-saturation, 1.45)) brightness(var(--elr-liquid-brightness, 1));
-  -webkit-backdrop-filter: blur(18px) saturate(var(--elr-liquid-saturation, 1.45)) brightness(var(--elr-liquid-brightness, 1));
 }
 
 html:root .elr-reading-round[data-elr-liquid]:is(:active, [aria-expanded="true"]) {
@@ -39,6 +29,84 @@ html:root .elr-reading-round[data-elr-liquid]:is(:active, [aria-expanded="true"]
 
 html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] {
   --dsw-alias-label-secondary: var(--elr-liquid-primary);
+}
+
+@media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
+  html:root .elr-pdf-translations.is-parallel[data-elr-liquid][data-elr-liquid-ink] {
+    --elr-parallel-paper: radial-gradient(ellipse at top left,
+      rgb(255 255 255 / calc(var(--elr-liquid-highlight) * .42)), transparent 60%),
+      color-mix(in srgb, var(--elr-liquid-base) 84%, transparent);
+    border-inline-start-color: var(--elr-liquid-row-outline);
+  }
+
+  html:root .elr-pdf-translations.is-parallel[data-elr-liquid][data-elr-liquid-ink] .elr-parallel-sheet {
+    --dsw-alias-label-secondary: color-mix(in srgb, var(--elr-liquid-primary) 86%, transparent);
+    border-color: var(--elr-liquid-row-outline);
+    box-shadow: var(--elr-liquid-shadow);
+  }
+
+  .elr-pdf-wrap[data-reading-mode="compare"]:has(> .elr-pdf-translations.is-parallel[data-elr-liquid][data-elr-liquid-ink]) {
+    > .elr-pdf-container {
+      background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 10%, transparent);
+    }
+
+    > .elr-pdf-parallel-divider:not(:hover, :active, :focus-visible)::after {
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--dsw-alias-bg-layer-1) 55%, transparent);
+    }
+  }
+}
+
+/* The ambient card shell filters the scene. Its interior uses tint only. */
+@media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
+  html:root :is([data-elr-docked-card="ambient"], [data-elr-floating-card="ambient"])[data-elr-liquid][data-elr-liquid-ink]:where(
+    [data-elr-bing-wallpaper="on"] *, .elr-tone-prism-light, .elr-tone-prism-dark,
+    .elr-tone-prism-light *, .elr-tone-prism-dark *, [data-elr-liquid-textured]
+  ) {
+    .elr-ambient-body {
+      background: var(--elr-liquid-inset-fill);
+      border-color: var(--elr-liquid-row-outline);
+    }
+
+    :is(.elr-ambient-search, .elr-ambient-cat, .elr-ambient-tile, .elr-ambient-preset,
+      .elr-ambient-mode, .elr-ambient-source .elr-btn, .elr-ambient-preset-btn, .elr-ambient-preset-edit input) {
+      background: var(--elr-liquid-control-fill);
+    }
+
+    :is(.elr-ambient-cat[aria-pressed="true"], .elr-ambient-tile.is-active,
+      .elr-ambient-preset.is-active, .elr-ambient-play) {
+      background: var(--elr-liquid-control-selected);
+    }
+
+    :is(.elr-ambient-cat[aria-pressed="true"], .elr-ambient-track, .elr-ambient-preset-name,
+      .elr-ambient-play, .elr-ambient-source .elr-btn) {
+      color: var(--dsw-alias-label-primary);
+    }
+
+    .elr-ambient-search input::placeholder { color: var(--dsw-alias-label-secondary); }
+  }
+
+  html:root :is([data-elr-docked-card]:not([data-elr-docked-card="ambient"]),
+    [data-elr-floating-card]:not([data-elr-floating-card="ambient"]))[data-elr-liquid][data-elr-liquid-ink]:where(
+    [data-elr-bing-wallpaper="on"] *, .elr-tone-prism-light, .elr-tone-prism-dark,
+    .elr-tone-prism-light *, .elr-tone-prism-dark *, [data-elr-liquid-textured]
+  ) {
+    :is(.elr-out, .elr-agent-feed, .elr-agent-compose textarea, .elr-sel-edit, .elr-sel-text,
+      .elr-recent-list, .elr-recent-empty, .elr-terms-list, .elr-marks-list, .elr-marks-empty,
+      .elr-album-empty, .elr-detail-content) {
+      background: var(--elr-liquid-reading-fill);
+      border-color: var(--elr-liquid-row-outline);
+    }
+
+    :is(.elr-analysis-output .elr-markdown code, .elr-analysis-output .elr-md-table th,
+      .elr-agent-question, .elr-agent-scope, .elr-agent-quotes li, .elr-agent-cite, .elr-agent-source-tag,
+      .elr-content-tabs, .elr-figure-entry, .elr-ref) {
+      background: var(--elr-liquid-control-fill);
+    }
+
+    :is(.elr-agent-scope button[aria-pressed="true"], .elr-content-tabs button[aria-pressed="true"]) {
+      background: var(--elr-liquid-control-selected);
+    }
+  }
 }
 
 [data-elr-liquid="light"][data-elr-liquid-ink="light"] {
