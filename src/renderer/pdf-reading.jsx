@@ -6,10 +6,14 @@ import { blockForAnchor, bodyStyleOfLines, chapterRange, embeddedOutline, flatte
 import { blockAtPoint, bookmarkWithNumber, insertMedia, lineInsideMedia, pdfGraphics, pdfMedia, protectMath, renderMedia, textInsideClips, translationSource, viewportBounds } from './pdf-media.mjs';
 import { composeMedia, formulaTextInBounds, readLayout, textOutsideMedia } from './pdf-layout.mjs';
 import { EmptySkeleton, EmptyState } from './empty-state.jsx';
+import { createResizePreview } from './resize-preview.js';
+import { useTranslationFont, translationFontMin, translationFontMax } from './translation-font.js';
 import './pdf-reading.css';
 
 const api = window.reader;
 const scopes = { page: '翻译本页', chapter: '翻译本章', paper: '翻译全文' };
+const minOriginalWidth = 32;
+const minTranslationWidth = 28;
 
 export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, pdfJob, container, readText, formatLines }) {
   const [mode, setMode] = useState('pdf');
@@ -19,7 +23,8 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   const [target, setTarget] = useState(null);
   const [selectedParagraph, setSelectedParagraph] = useState(null);
   const [hover, setHover] = useState(null);
-  const [ratio, setRatio] = useState(() => Math.min(72, Math.max(32, Number(readStore('pdf-compare-width', 52)) || 52)));
+  const [ratio, setRatio] = useState(() =>
+    Math.min(100 - minTranslationWidth, Math.max(minOriginalWidth, Number(readStore('pdf-compare-width', 52)) || 52)));
   const [translatedRead, setTranslatedRead] = useState(null);
   const outlineRequest = useRef(null);
   const originalSectionRef = useRef(null);
@@ -670,7 +675,8 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
       owner.current = 'translation';
       return changed;
     },
-    setRatio: (value) => { setRatio(value); writeStore('pdf-compare-width', value); }, originalScale: originalScale.current };
+    setRatio: (value) => { setRatio(value); writeStore('pdf-compare-width', value); },
+    originalScale: originalScale.current };
 }
 
 const originalPageSelector = '.pdfViewer .page[data-page-number]';
@@ -843,37 +849,74 @@ export const PdfOutline = React.memo(function PdfOutline({ id, open = true, node
   </aside>;
 });
 
-export function PdfSplitHandle({ stage, ratio, onChange, onInteraction }) {
+export function PdfSplitHandle({ stage, ratio, onChange, onInteraction, previewHost, tone, onResizeStart, onResizeEnd }) {
   const drag = useRef(null);
-  const clampRatio = (value) => Math.max(32, Math.min(72, Math.round(value)));
+  const clampRatio = (value) => Math.max(minOriginalWidth, Math.min(100 - minTranslationWidth, Math.round(value)));
+  const ratioAt = (event, pointer) => clampRatio(pointer.ratio + (event.clientX - pointer.startX) * 100 / pointer.width);
+  const clearDrag = () => {
+    const pointer = drag.current;
+    if (!pointer) return;
+    drag.current = null;
+    cancelAnimationFrame(pointer.frame);
+    pointer.preview.remove();
+    pointer.wrap.classList.remove('is-resizing-compare');
+    if (pointer.handle.hasPointerCapture(pointer.id)) pointer.handle.releasePointerCapture(pointer.id);
+    onResizeEnd();
+  };
+  useEffect(() => {
+    window.addEventListener('blur', clearDrag);
+    window.addEventListener('resize', clearDrag);
+    return () => {
+      window.removeEventListener('blur', clearDrag);
+      window.removeEventListener('resize', clearDrag);
+      clearDrag();
+    };
+  }, [onResizeEnd]);
   const move = (event) => {
     const pointer = drag.current;
     if (pointer?.id !== event.pointerId) return;
-    pointer.pending = clampRatio((event.clientX - pointer.left) * 100 / pointer.width);
+    pointer.pending = ratioAt(event, pointer);
     if (!pointer.frame) pointer.frame = requestAnimationFrame(() => {
       pointer.frame = 0;
-      stage.current?.style.setProperty('--elr-original-width', pointer.pending + '%');
+      pointer.preview.update(pointer.span * (100 - pointer.pending) / 100);
     });
   };
   const end = (event) => {
     const pointer = drag.current;
     if (pointer?.id !== event.pointerId) return;
-    cancelAnimationFrame(pointer.frame);
-    drag.current = null;
-    stage.current?.style.setProperty('--elr-original-width', pointer.pending + '%');
-    onChange(pointer.pending);
+    const next = ratioAt(event, pointer);
+    clearDrag();
+    if (next !== pointer.ratio) onChange(next);
   };
   return <div className="elr-pdf-parallel-divider" role="separator" aria-label="调整原文和译文宽度"
-    aria-orientation="vertical" aria-valuemin={32} aria-valuemax={72} aria-valuenow={ratio} tabIndex={0}
+    aria-orientation="vertical" aria-valuemin={minOriginalWidth} aria-valuemax={100 - minTranslationWidth}
+    aria-valuenow={ratio} tabIndex={0}
     onPointerDown={(event) => {
       const box = stage.current?.getBoundingClientRect();
-      if (event.button !== 0 || !box?.width) return;
+      if (event.button !== 0 || event.isPrimary === false || drag.current || !box?.width) return;
       onInteraction?.();
-      drag.current = { id: event.pointerId, left: box.left, width: box.width, pending: ratio, frame: 0 };
-      event.currentTarget.setPointerCapture(event.pointerId);
+      const handle = event.currentTarget;
+      const wrap = handle.parentElement;
+      const divider = handle.offsetWidth;
+      const span = Math.max(1, box.width - divider);
+      handle.setPointerCapture(event.pointerId);
+      const preview = createResizePreview(previewHost, wrap.getBoundingClientRect(), {
+        direction: 'right', tone, divider, readerTitle: '原文', sideTitle: '译文',
+      });
+      preview.update(span * (100 - ratio) / 100);
+      drag.current = { id: event.pointerId, startX: event.clientX, width: box.width, span, ratio, pending: ratio, frame: 0, preview, handle, wrap };
+      handle.focus({ preventScroll: true });
+      wrap.classList.add('is-resizing-compare');
+      onResizeStart();
       event.preventDefault();
-    }} onPointerMove={move} onPointerUp={end} onPointerCancel={end} onLostPointerCapture={end}
+    }} onPointerMove={move} onPointerUp={end}
+    onPointerCancel={(event) => { if (drag.current?.id === event.pointerId) clearDrag(); }}
+    onLostPointerCapture={(event) => { if (drag.current?.id === event.pointerId) clearDrag(); }}
     onKeyDown={(event) => {
+      if (drag.current) {
+        if (event.key === 'Escape') { event.preventDefault(); clearDrag(); }
+        return;
+      }
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       event.preventDefault();
       onInteraction?.();
@@ -894,6 +937,9 @@ function savedTranslation(page, block) {
 export function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePaper = false, target, selectedParagraph, surfaceRef, loadBlocks, getChapter, getModel,
   onRead, onUserInput, onOriginal, onPage, getAssets, hover, onHover }) {
   const scroll = useRef(null);
+  const sheetDrag = useRef(null);
+  const [sheetWidth, setSheetWidth] = useState(() => Number(readStore('pdf-compare-sheet-width', 0)) || 0);
+  const [translationFont, changeTranslationFont] = useTranslationFont('compare-translation-font', 14);
   const actions = useRef(null);
   const latest = useRef(null);
   const pendingFrame = useRef(0);
@@ -914,6 +960,88 @@ export function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePap
   const centerTranslation = mode === 'compare' && Boolean(target?.centerTranslation);
   const targetView = results[targetPage]?.data;
   const currentBlock = useMemo(() => targetView && blockForAnchor(targetView.blocks, target), [targetView, target]);
+
+  function availableSheetWidth() {
+    const node = scroll.current;
+    const style = getComputedStyle(node);
+    return Math.max(0, node.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+  }
+
+  function clampSheetWidth(width, available) {
+    return Math.round(Math.max(Math.min(200, available), Math.min(available, width)));
+  }
+
+  function saveSheetWidth(width) {
+    setSheetWidth(width);
+    scroll.current.style.setProperty('--elr-translation-sheet-width', width + 'px');
+    writeStore('pdf-compare-sheet-width', width);
+  }
+
+  function endSheetDrag(event, commit = false) {
+    const drag = sheetDrag.current;
+    if (!drag || (event?.pointerId !== undefined && drag.id !== event.pointerId)) return;
+    sheetDrag.current = null;
+    cancelAnimationFrame(drag.frame);
+    drag.handle.classList.remove('is-resizing');
+    if (drag.handle.hasPointerCapture(drag.id)) drag.handle.releasePointerCapture(drag.id);
+    if (commit && event.clientX !== drag.x) {
+      saveSheetWidth(clampSheetWidth(drag.width + 2 * drag.direction * (event.clientX - drag.x), drag.available));
+    } else if (drag.initial) {
+      drag.scroll.style.setProperty('--elr-translation-sheet-width', drag.initial);
+    } else {
+      drag.scroll.style.removeProperty('--elr-translation-sheet-width');
+    }
+  }
+
+  useLayoutEffect(() => {
+    const cancel = () => endSheetDrag();
+    window.addEventListener('blur', cancel);
+    window.addEventListener('resize', cancel);
+    return () => {
+      window.removeEventListener('blur', cancel);
+      window.removeEventListener('resize', cancel);
+      cancel();
+    };
+  }, [mode]);
+
+  const sheetGrip = (direction, number) => <div key={direction}
+    className={'elr-parallel-sheet-grip elr-rz ' + (direction < 0 ? 'elr-rz-w' : 'elr-rz-e')}
+    role="separator" aria-orientation="vertical" aria-label={direction < 0 ? '调整译文板块宽度（左侧）' : '调整译文板块宽度（右侧）'}
+    tabIndex={number === page ? 0 : -1}
+    onPointerDown={(event) => {
+      if (event.button !== 0 || event.isPrimary === false || sheetDrag.current) return;
+      const handle = event.currentTarget;
+      const node = scroll.current;
+      handle.focus({ preventScroll: true });
+      handle.setPointerCapture(event.pointerId);
+      handle.classList.add('is-resizing');
+      sheetDrag.current = {
+        id: event.pointerId, x: event.clientX, direction, width: handle.parentElement.offsetWidth, handle, scroll: node,
+        available: availableSheetWidth(), initial: node.style.getPropertyValue('--elr-translation-sheet-width'), frame: 0,
+      };
+      event.preventDefault();
+    }}
+    onPointerMove={(event) => {
+      const drag = sheetDrag.current;
+      if (drag?.id !== event.pointerId) return;
+      drag.pending = drag.width + 2 * drag.direction * (event.clientX - drag.x);
+      if (!drag.frame) drag.frame = requestAnimationFrame(() => {
+        drag.frame = 0;
+        drag.scroll.style.setProperty('--elr-translation-sheet-width', clampSheetWidth(drag.pending, drag.available) + 'px');
+      });
+    }}
+    onPointerUp={(event) => endSheetDrag(event, true)}
+    onPointerCancel={endSheetDrag} onLostPointerCapture={endSheetDrag}
+    onKeyDown={(event) => {
+      if (event.key === 'Escape' && sheetDrag.current) {
+        event.preventDefault();
+        endSheetDrag();
+      } else if (!sheetDrag.current && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        const width = event.currentTarget.parentElement.offsetWidth;
+        event.preventDefault();
+        saveSheetWidth(clampSheetWidth(width + direction * (event.key === 'ArrowLeft' ? -16 : 16), availableSheetWidth()));
+      }
+    }} />;
 
   function load(pageNumber) {
     const pages = cache.current;
@@ -979,7 +1107,8 @@ export function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePap
     if (destination === row && row && !centerTranslation) {
       const controls = actions.current?.getBoundingClientRect();
       const inset = controls ? Math.min(controls.bottom - node.getBoundingClientRect().top + 8, node.clientHeight * .38) : 10;
-      node.scrollTop = Math.max(sheet.offsetTop - 4, row.offsetTop - inset);
+      const rowTop = row.offsetTop + (row.offsetParent === sheet ? sheet.offsetTop : 0);
+      node.scrollTop = Math.max(sheet.offsetTop - 4, rowTop - inset);
     }
   }, [mode, page, target, targetPage, currentBlock, targetView, centerTranslation]);
 
@@ -1031,7 +1160,8 @@ export function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePap
       if (!sheet) return;
       const page = Number(sheet.dataset.pdfSheet);
       const rows = sheet.querySelectorAll('[data-pdf-paragraph]');
-      const nearest = Array.from(rows).find((row) => row.offsetTop + row.offsetHeight > line) || rows[rows.length - 1];
+      const nearest = Array.from(rows).find((row) =>
+        row.offsetTop + (row.offsetParent === sheet ? sheet.offsetTop : 0) + row.offsetHeight > line) || rows[rows.length - 1];
       const index = nearest ? Number(nearest.dataset.pdfParagraph) : undefined;
       const key = page + ':' + (index ?? '');
       if (latest.current === key) return;
@@ -1136,19 +1266,29 @@ export function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePap
   if (mode === 'pdf') return null;
   const loading = !results[page];
   return <section ref={surfaceRef} className={'elr-pdf-translations' + (mode === 'compare' ? ' is-parallel' : '')} aria-label="PDF 对照译文">
-    <div ref={actions} className="elr-parallel-actions" role="group" aria-label="翻译范围">
+    <div ref={actions} className="elr-parallel-actions" role="group" aria-label={mode === 'compare' ? '译文工具' : '翻译范围'}>
       {task ? <button type="button" className="elr-btn" aria-label="暂停翻译" title="暂停翻译" onClick={() => operation.current?.abort()}>
         <span className="elr-parallel-label">暂停翻译</span><span className="elr-parallel-short" aria-hidden="true">暂停</span>
       </button> : Object.entries(scopes).map(([scope, label]) => <button type="button" className={'elr-btn' + (scope === 'page' ? ' primary' : '')}
         key={scope} aria-label={label} title={label} disabled={loading || (scope === 'page' && !hasParagraphs)} onClick={() => translate(scope)}>
         <span className="elr-parallel-label">{label}</span><span className="elr-parallel-short" aria-hidden="true">{label.slice(2)}</span>
       </button>)}
+      {mode === 'compare' && [-1, 1].map((delta) => {
+        const label = delta < 0 ? '缩小译文字号' : '放大译文字号';
+        return <button key={delta} type="button" className="elr-btn elr-parallel-font-btn" title={label} aria-label={label}
+          disabled={delta < 0 ? translationFont <= translationFontMin : translationFont >= translationFontMax}
+          onClick={() => changeTranslationFont(delta)}>{delta < 0 ? 'A−' : 'A+'}</button>;
+      })}
     </div>
     {(task || problem) && <div className="elr-parallel-status" role="status">
       {task ? '正在翻译第 ' + task.page + ' 页' + (task.last > task.page ? ' / ' + task.last : '') + ' · 已完成 ' + task.done + ' 段' : problem}
       {failure && failure.page !== page && <button type="button" className="elr-btn" onClick={() => onPage(failure.page)}>查看</button>}
     </div>}
     <div className="elr-parallel-scroll" data-center-target={centerTranslation || undefined}
+      style={mode === 'compare' ? {
+        '--elr-compare-translation-font': translationFont + 'px',
+        '--elr-translation-sheet-width': sheetWidth ? sheetWidth + 'px' : undefined,
+      } : undefined}
       ref={scroll} onScroll={scrollChanged} onWheel={takeTranslationControl}
       onPointerDown={takeTranslationControl} onKeyDown={takeTranslationControl} onPointerLeave={() => onHover(null)} tabIndex={0} aria-label="译文段落">
       {Array.from({ length: pageCount }, (_, i) => {
@@ -1161,6 +1301,7 @@ export function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePap
             sheetHeights={sheetHeights} selectedIndex={selectedParagraph?.page === number ? selectedParagraph.index : undefined}
             task={task} failure={failure} onOriginal={onOriginal} translate={translate} hover={hover} onHover={onHover} />
             : Math.abs(page - number) <= 1 && <EmptySkeleton variant="sheet" rows={3} label="正在提取段落…" />}
+          {mode === 'compare' && [sheetGrip(-1, number), sheetGrip(1, number)]}
         </section>;
       })}
     </div>

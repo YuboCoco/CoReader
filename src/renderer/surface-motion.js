@@ -5,16 +5,23 @@ export const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)')
 export function motionDuration(size) {
   const value = motionToken('duration-' + size);
   // CSS minification can serialize the duration in seconds.
-  return parseFloat(value) * (value.endsWith('ms') ? 1 : 1000);
+  const time = /^(\d*\.?\d+)(ms|s)$/.exec(value);
+  const duration = time ? Number(time[1]) * (time[2] === 'ms' ? 1 : 1000) : 0;
+  return Number.isFinite(duration) ? duration : 0;
 }
-export const motionEasing = (role) => motionToken('ease-' + curveByRole[role]);
+
+export function motionEasing(role, fallback = 'linear') {
+  const easing = motionToken('ease-' + curveByRole[role]);
+  return CSS.supports('animation-timing-function', easing) ? easing : fallback;
+}
 
 export function motionTiming(size, role, keyboard = false) {
   const reduced = reduceMotion();
   const fadeOnly = reduced || keyboard;
   const duration = reduced ? motionDuration('reduced') : keyboard ? motionDuration('keyboard')
     : motionDuration(role === 'exit' ? 'exit-' + size : size) * (role === 'settle' ? 1.5 : 1);
-  return { fadeOnly, duration, easing: motionEasing(fadeOnly && role !== 'exit' ? 'enter' : role) };
+  const easing = motionEasing(fadeOnly && role !== 'exit' ? 'enter' : role, null);
+  return { fadeOnly, duration: easing ? duration : 0, easing: easing || 'linear' };
 }
 
 const scrollMotions = new WeakMap();
@@ -41,14 +48,17 @@ export function scrollWithMotion(container, { top, left }) {
   const targetLeft = Math.max(0, Math.min(left, container.scrollWidth - container.clientWidth));
   const targetTop = Math.max(0, Math.min(top, container.scrollHeight - container.clientHeight));
   const write = (x, y) => container.scrollTo({ left: x, top: y, behavior: 'instant' });
-  if (reduceMotion()) {
+  const duration = motionDuration('md');
+  if (reduceMotion() || !duration) {
     write(targetLeft, targetTop);
     return;
   }
   if (targetLeft === startLeft && targetTop === startTop) return;
 
-  const controlPoints = motionEasing('move').slice('cubic-bezier('.length, -1).split(',').map(Number);
-  const duration = motionDuration('md');
+  const easing = motionEasing('move');
+  const controlPoints = easing.startsWith('cubic-bezier(')
+    ? easing.slice('cubic-bezier('.length, -1).split(',').map(Number)
+    : null;
   const inputs = new AbortController();
   let lastLeft = startLeft;
   let lastTop = startTop;
@@ -75,7 +85,7 @@ export function scrollWithMotion(container, { top, left }) {
       stop();
       return;
     }
-    const eased = bezierProgress(progress, controlPoints);
+    const eased = controlPoints ? bezierProgress(progress, controlPoints) : progress;
     write(startLeft + (targetLeft - startLeft) * eased, startTop + (targetTop - startTop) * eased);
     lastLeft = container.scrollLeft;
     lastTop = container.scrollTop;
@@ -85,7 +95,7 @@ export function scrollWithMotion(container, { top, left }) {
 }
 
 function revealContent(element, timing) {
-  const delay = motionDuration('feedback');
+  const delay = Math.min(timing.duration, motionDuration('feedback'));
   return element.animate([{ opacity: 0 }, { opacity: 1 }], {
     delay, duration: timing.duration - delay, easing: motionEasing('response'), fill: 'backwards',
   });
@@ -416,8 +426,12 @@ export function cornerReveal(box, anchor, shift = 8) {
 }
 
 export function animateSelectionSurface(node, anchor, keyboard, exiting, previous) {
-  const box = node.getBoundingClientRect();
   const timing = motionTiming('md', exiting ? 'exit' : 'enter', keyboard);
+  if (!timing.duration) {
+    previous?.cancel();
+    return null;
+  }
+  const box = node.getBoundingClientRect();
   const previousElement = previous?.copy?.isConnected ? previous.copy : previous?.node?.isConnected ? previous.node : null;
   const style = previousElement ? getComputedStyle(previousElement) : null;
   const current = style ? { opacity: style.opacity, transform: style.transform, clipPath: style.clipPath } : null;

@@ -41,8 +41,13 @@ import { alignPageTextLayer } from './pdf-text-align.mjs';
 import { pickNextAmbientIndex } from '../ambient-shared.mjs';
 import { ambientTrackIcon } from './ambient-icons.js';
 import { AgentPanel } from './agent-panel.jsx';
+import { transferGlassMaterial } from './liquid-glass.mjs';
+import { createResizePreview } from './resize-preview.js';
 import { TranslationModelMenu } from './translation-model-menu.jsx';
+import { useTranslationFont, translationFontMin, translationFontMax } from './translation-font.js';
 import { PaperLibrary } from './paper-library.jsx';
+import { installNotePreview } from './note-preview.mjs';
+import './card-beam.css';
 import { FigurePicker } from './figure-picker.jsx';
 import { LayoutIcon } from './layout-icons.jsx';
 import { animateComparePane, animateSelectionSurface, comparePaneCopy,
@@ -139,8 +144,6 @@ const MODEL_KEY = 'model';
 // (v14 #2) Explicit popup font size (px), adjustable with the A−/A+ buttons.
 const POPUP_FONT_KEY = 'popupFont';
 const POPUP_FONT_DEFAULT = 13;
-const POPUP_FONT_MIN = 10;
-const POPUP_FONT_MAX = 24;
 const NOTE_POPUP_MIN = { w: 344, h: 214 };
 const RECENT_KEY = 'recent';
 // (v24 #2) Which records the "highlights & notes" list shows: 'all' | 'hl' | 'note'.
@@ -904,13 +907,11 @@ const CSS = [
   '.elr-divider { box-sizing: border-box; flex: 0 0 ' + PANE_DIVIDER_SIZE + 'px; position: relative; display: grid; place-items: center; cursor: col-resize; touch-action: none; user-select: none; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 78%, transparent); border-inline: 1px solid var(--dsw-alias-border-l1); transition: background var(--duration-feedback) var(--ease-out), border-color var(--duration-feedback) var(--ease-out); }',
   '.elr-divider::before { content: ""; position: absolute; inset: 0 -5px; }',
   '.elr-divider::after { content: ""; width: 4px; height: 56px; max-height: 100%; border-radius: 999px; background: var(--dsw-alias-brand-primary); opacity: .68; transform: scaleY(.46); transition: transform var(--duration-feedback) var(--ease-out), opacity var(--duration-feedback) var(--ease-out), box-shadow var(--duration-feedback) var(--ease-out); pointer-events: none; }',
-  '.elr-divider:is(:hover,.active,:focus-visible) { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, var(--dsw-alias-border-l1)); }',
   '.elr-divider:is(:hover,.active,:focus-visible)::after { transform: scaleY(1); opacity: 1; box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 50%, transparent); }',
   '.elr-divider.axis-row { cursor: row-resize; border-inline: 0; border-block: 1px solid var(--dsw-alias-border-l1); }',
   '.elr-divider.axis-row::before { inset: -5px 0; }',
   '.elr-divider.axis-row::after { width: 56px; height: 4px; max-width: 100%; transform: scaleX(.46); }',
   '.elr-divider.axis-row:is(:hover,.active,:focus-visible)::after { transform: scaleX(1); box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 50%, transparent); }',
-  '.elr-divider:focus-visible { outline: 1px solid var(--dsw-alias-brand-primary); outline-offset: -1px; }',
   '@media (prefers-reduced-motion: reduce) { .elr-divider::after { transition-property: opacity; } }',
   '.elr-body.is-resizing-panes { user-select: none; }',
   '.elr-body.is-resizing-panes .elr-main, .elr-body.is-resizing-panes .elr-side { visibility: hidden; pointer-events: none !important; contain: strict; }',
@@ -1039,8 +1040,6 @@ const CSS = [
   '.elr-floating-card { position: fixed; z-index: 114; box-sizing: border-box; box-shadow: 0 10px 32px rgba(0,0,0,.24); color: var(--dsw-alias-label-primary); font-size: 13px; --elr-rz-corner: 15px; }',
   '.elr-floating-card.is-front { z-index: 115; }',
   '.elr-floating-card .elr-card-content { overflow: auto; }',
-  '.elr-floating-card .elr-rz-se::after { content: ""; position: absolute; right: 4px; bottom: 4px; width: 8px; height: 8px; color: var(--dsw-alias-label-secondary); opacity: .55; background: repeating-linear-gradient(-45deg, currentColor 0 1.25px, transparent 1.25px 3.2px); clip-path: polygon(100% 0, 100% 100%, 0 100%); pointer-events: none; transition: color var(--duration-feedback) var(--ease-out), opacity var(--duration-feedback) var(--ease-out); }',
-  '.elr-floating-card .elr-rz-se:is(:hover, .is-resizing)::after { color: var(--dsw-alias-brand-primary); opacity: .95; }',
   '.elr-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); }',
   '.elr-btn { border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); border-radius: 7px; padding: 6px 12px; cursor: pointer; font-size: calc(12px + var(--elr-card-font-adjust, 0px)); }',
   '.elr-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); }',
@@ -1077,6 +1076,7 @@ const CSS = [
   '.elr-selection-content { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; padding: var(--elr-card-content-gap) var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); overflow: hidden auto; }',
   '.elr-floating-card .elr-selection-content { overscroll-behavior: contain; }',
   '.elr-sel-actions { flex: 0 0 auto; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-bottom: 7px; }',
+  '.elr-selection-font-controls { display: inline-flex; gap: 4px; }',
   '.elr-sel-actions .elr-btn, .elr-selection-copy { padding: 3px 7px; font-size: calc(11px + var(--elr-card-font-adjust, 0px)); white-space: nowrap; }',
   '.elr-selection-hint { flex: 0 0 auto; min-width: 0; max-width: 100%; color: var(--dsw-alias-label-secondary); font-size: calc(11px + var(--elr-card-font-adjust, 0px)); line-height: 1.4; overflow-wrap: anywhere; }',
   '.elr-sel-working { color: var(--dsw-alias-brand-primary); }',
@@ -1093,8 +1093,7 @@ const CSS = [
   '.elr-selection-panes.is-side-by-side > .elr-selection-split { grid-row: 1 / -1; cursor: ew-resize; background: linear-gradient(var(--dsw-alias-border-l1), var(--dsw-alias-border-l1)) center / 1px calc(100% - 6px) no-repeat; }',
   '.elr-selection-panes.is-side-by-side > .elr-selection-split::after { width: 3px; height: 28px; }',
   '.elr-selection-split:is(:hover,:active,:focus-visible)::after { background: var(--dsw-alias-brand-primary); }',
-  '.elr-selection-split:focus-visible { outline: 1px solid var(--dsw-alias-brand-primary); outline-offset: -1px; }',
-  '.elr-sel-edit, .elr-sel-text { flex: 1 1 0; min-height: 0; min-width: 0; width: 100%; box-sizing: border-box; overflow: auto; padding: 5px 7px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; font-size: calc(12px + var(--elr-card-font-adjust, 0px)); line-height: 1.6; overflow-wrap: anywhere; }',
+  '.elr-sel-edit, .elr-sel-text { flex: 1 1 0; min-height: 0; min-width: 0; width: 100%; box-sizing: border-box; overflow: auto; padding: 5px 7px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; font-size: var(--elr-selection-text-size, 12px); line-height: 1.6; overflow-wrap: anywhere; }',
   '.elr-sel-edit { display: block; resize: none; }',
   '.elr-selection-panes.is-side-by-side :is(.elr-sel-edit,.elr-sel-text) { align-self: stretch; }',
   '.elr-sel-text { white-space: pre-wrap; }',
@@ -1272,45 +1271,39 @@ const CSS = [
   // directly, so ANY edge or corner can be dragged. `overflow: hidden` is kept
   // because the inner body owns its own scrollbar.
   '.elr-resizable { overflow: hidden; }',
-  '.elr-grip-corner { position: absolute; right: 3px; bottom: 3px; width: 11px; height: 11px; pointer-events: none; opacity: .65; background: linear-gradient(135deg, transparent 0 45%, var(--dsw-alias-border-l2) 45% 55%, transparent 55% 70%, var(--dsw-alias-border-l2) 70% 80%, transparent 80%); transition: opacity var(--duration-feedback) var(--ease-out), filter var(--duration-feedback) var(--ease-out); }',
-  '.elr-rz { position: absolute; z-index: 6; background: transparent; touch-action: none; transition: background var(--duration-feedback) var(--ease-out); }',
-  '.elr-rz::before { content: ""; position: absolute; pointer-events: none; opacity: 0; transition: opacity var(--duration-feedback) var(--ease-out), transform var(--duration-feedback) var(--ease-out), filter var(--duration-feedback) var(--ease-out); }',
-  '.elr-rz:is(:hover, .is-resizing)::before { opacity: .94; }',
-  '.elr-rz.is-resizing::before { opacity: 1; }',
+  '.elr-rz { position: absolute; z-index: 6; background: transparent; touch-action: none; }',
+  ':is(.elr-rz, .elr-card-rz) { --elr-resize-glow: var(--dsw-alias-brand-primary); }',
+  ':is(.elr-rz, .elr-card-rz)::before { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; opacity: 0; background: radial-gradient(ellipse at var(--elr-glow-origin), var(--elr-resize-glow) 0, color-mix(in srgb, var(--elr-resize-glow) 55%, transparent) 16%, transparent 70%), radial-gradient(ellipse at var(--elr-glow-origin), color-mix(in srgb, var(--elr-resize-glow) 49%, transparent), transparent 76%); transition: opacity var(--duration-feedback) var(--ease-out); }',
+  '@media (hover: hover) { :is(.elr-rz, .elr-card-rz):hover::before { opacity: .88; } }',
+  ':is(.elr-rz, .elr-card-rz).is-resizing::before { opacity: 1; }',
   '.elr-rz-n { top: 0; left: 18px; right: 18px; height: 7px; cursor: ns-resize; border-radius: 999px; }',
   '.elr-rz-s { bottom: 0; left: 18px; right: 18px; height: 7px; cursor: ns-resize; border-radius: 999px; }',
   '.elr-rz-e { right: 0; top: 18px; bottom: 18px; width: 7px; cursor: ew-resize; border-radius: 999px; }',
   '.elr-rz-w { left: 0; top: 18px; bottom: 18px; width: 7px; cursor: ew-resize; border-radius: 999px; }',
-  '.elr-rz-n::before, .elr-rz-s::before { left: 6px; right: 6px; height: 2.5px; border-radius: 999px; background: var(--dsw-alias-brand-primary); box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 55%, transparent); }',
-  '.elr-rz-n::before { top: 0; transform: scaleX(.72); }',
-  '.elr-rz-s::before { bottom: 0; transform: scaleX(.72); }',
-  '.elr-rz-n:is(:hover, .is-resizing)::before, .elr-rz-s:is(:hover, .is-resizing)::before { transform: scaleX(1); }',
-  '.elr-rz-n:is(:hover, .is-resizing) { background: radial-gradient(ellipse at 50% 0%, color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent), transparent 76%); }',
-  '.elr-rz-s:is(:hover, .is-resizing) { background: radial-gradient(ellipse at 50% 100%, color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent), transparent 76%); }',
-  '.elr-rz-e::before, .elr-rz-w::before { top: 6px; bottom: 6px; width: 2.5px; border-radius: 999px; background: var(--dsw-alias-brand-primary); box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 55%, transparent); }',
-  '.elr-rz-e::before { right: 0; transform: scaleY(.72); }',
-  '.elr-rz-w::before { left: 0; transform: scaleY(.72); }',
-  '.elr-rz-e:is(:hover, .is-resizing)::before, .elr-rz-w:is(:hover, .is-resizing)::before { transform: scaleY(1); }',
-  '.elr-rz-e:is(:hover, .is-resizing) { background: radial-gradient(ellipse at 100% 50%, color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent), transparent 76%); }',
-  '.elr-rz-w:is(:hover, .is-resizing) { background: radial-gradient(ellipse at 0% 50%, color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent), transparent 76%); }',
   '.elr-rz-ne { top: 0; right: 0; width: 18px; height: 18px; cursor: nesw-resize; border-top-right-radius: var(--elr-rz-corner, 15px); }',
   '.elr-rz-nw { top: 0; left: 0; width: 18px; height: 18px; cursor: nwse-resize; border-top-left-radius: var(--elr-rz-corner, 15px); }',
   '.elr-rz-se { bottom: 0; right: 0; width: 18px; height: 18px; cursor: nwse-resize; border-bottom-right-radius: var(--elr-rz-corner, 15px); }',
   '.elr-rz-sw { bottom: 0; left: 0; width: 18px; height: 18px; cursor: nesw-resize; border-bottom-left-radius: var(--elr-rz-corner, 15px); }',
-  ':is(.elr-rz-ne, .elr-rz-nw, .elr-rz-se, .elr-rz-sw)::before { width: 15px; height: 15px; box-sizing: border-box; border: 0 solid var(--dsw-alias-brand-primary); filter: drop-shadow(0 0 4px color-mix(in srgb, var(--dsw-alias-brand-primary) 60%, transparent)); transform: scale(.86); }',
-  ':is(.elr-rz-ne, .elr-rz-nw, .elr-rz-se, .elr-rz-sw):is(:hover, .is-resizing)::before { transform: scale(1); }',
-  '.elr-rz-nw::before { top: 0; left: 0; border-top-width: 2.5px; border-left-width: 2.5px; border-top-left-radius: var(--elr-rz-corner, 16px); transform-origin: top left; }',
-  '.elr-rz-ne::before { top: 0; right: 0; border-top-width: 2.5px; border-right-width: 2.5px; border-top-right-radius: var(--elr-rz-corner, 16px); transform-origin: top right; }',
-  '.elr-rz-sw::before { bottom: 0; left: 0; border-bottom-width: 2.5px; border-left-width: 2.5px; border-bottom-left-radius: var(--elr-rz-corner, 16px); transform-origin: bottom left; }',
-  '.elr-rz-se::before { bottom: 0; right: 0; border-bottom-width: 2.5px; border-right-width: 2.5px; border-bottom-right-radius: var(--elr-rz-corner, 16px); transform-origin: bottom right; }',
-  '.elr-rz-nw:is(:hover, .is-resizing) { background: radial-gradient(circle at 0% 0%, color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent), transparent 76%); }',
-  '.elr-rz-ne:is(:hover, .is-resizing) { background: radial-gradient(circle at 100% 0%, color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent), transparent 76%); }',
-  '.elr-rz-sw:is(:hover, .is-resizing) { background: radial-gradient(circle at 0% 100%, color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent), transparent 76%); }',
-  '.elr-rz-se:is(:hover, .is-resizing) { background: radial-gradient(circle at 100% 100%, color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, transparent), transparent 76%); }',
   '.elr-popup, .elr-note-bubble { --elr-rz-corner: 15px; }',
   '.elr-formula-card { --elr-rz-corner: 9px; }',
-  '.elr-resizable:has(.elr-rz-se:is(:hover, .is-resizing)) > .elr-grip-corner { opacity: 1; filter: drop-shadow(0 0 2px var(--dsw-alias-brand-primary)); }',
-  '@media (prefers-reduced-motion: reduce) { .elr-rz, .elr-rz::before, .elr-grip-corner { transition: none; } }',
+  '.elr-rz-n { --elr-glow-origin: 50% 0%; }',
+  ':is(.elr-rz-s, .elr-card-rz.is-bottom) { --elr-glow-origin: 50% 100%; }',
+  ':is(.elr-rz-w, .elr-card-rz.is-left) { --elr-glow-origin: 0% 50%; }',
+  ':is(.elr-rz-e, .elr-card-rz.is-right) { --elr-glow-origin: 100% 50%; }',
+  '.elr-rz-nw { --elr-glow-origin: 22% 22%; }',
+  '.elr-rz-ne { --elr-glow-origin: 78% 22%; }',
+  '.elr-rz-sw { --elr-glow-origin: 22% 78%; }',
+  '.elr-rz-se { --elr-glow-origin: 78% 78%; }',
+  '.elr-rz-n::before { bottom: -8px; }',
+  ':is(.elr-rz-s, .elr-card-rz.is-bottom)::before { top: -8px; }',
+  ':is(.elr-rz-e, .elr-card-rz.is-right)::before { left: -8px; }',
+  ':is(.elr-rz-w, .elr-card-rz.is-left)::before { right: -8px; }',
+  '.elr-rz-nw::before { right: -9px; bottom: -9px; }',
+  '.elr-rz-ne::before { left: -9px; bottom: -9px; }',
+  '.elr-rz-sw::before { right: -9px; top: -9px; }',
+  '.elr-rz-se::before { left: -9px; top: -9px; }',
+  '@media (prefers-reduced-motion: reduce) { :is(.elr-rz, .elr-card-rz)::before { transition: none; } }',
+  '@media (forced-colors: active) { :is(.elr-rz, .elr-card-rz)::before { forced-color-adjust: none; --elr-resize-glow: Highlight; } }',
   // (v18 #3/#5) A box that resizes by dragging its own bottom edge. The height
   // is written into the element's inline style by the handle, so React never
   // fights the browser over it.
@@ -1520,22 +1513,9 @@ const CSS = [
   '.elr-card-rz { position: absolute; top: 10px; bottom: 10px; width: 8px; cursor: col-resize; background: transparent; touch-action: none; z-index: 3; border-radius: 999px; }',
   '.elr-card-rz.is-right { right: 0; }',
   '.elr-card-rz.is-left { left: 0; }',
-  '.elr-card-rz::before { content: ""; position: absolute; top: 6px; bottom: 6px; width: 2.5px; border-radius: 999px; background: var(--dsw-alias-brand-primary); opacity: 0; box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 54%, transparent); transition: opacity var(--duration-feedback) var(--ease-out), transform var(--duration-feedback) var(--ease-out); transform: scaleY(.72); pointer-events: none; }',
-  '.elr-card-rz::after { content: ""; position: absolute; inset: 0; border-radius: 999px; opacity: 0; transition: opacity var(--duration-feedback) var(--ease-out); pointer-events: none; }',
-  '.elr-card-rz.is-right::before { right: 0; }',
-  '.elr-card-rz.is-left::before { left: 0; }',
-  '.elr-card-rz.is-right::after { background: radial-gradient(ellipse at 100% 50%, color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent), transparent 78%); }',
-  '.elr-card-rz.is-left::after { background: radial-gradient(ellipse at 0% 50%, color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent), transparent 78%); }',
-  '.elr-card-rz:is(:hover, :active, .is-resizing)::before { opacity: .94; transform: scaleY(1); }',
-  '.elr-card-rz:is(:hover, :active, .is-resizing)::after { opacity: 1; }',
-  '.elr-card-rz.is-resizing::before { opacity: 1; }',
   // (v38 #1) Bottom edge handle — right/left dock only, where the cards are stacked
   // and each one can have its own height.
   '.elr-card-rz.is-bottom { top: auto; bottom: 0; left: 10px; right: 10px; width: auto; height: 8px; cursor: row-resize; border-radius: 999px; }',
-  '.elr-card-rz.is-bottom::before { top: auto; bottom: 0; left: 6px; right: 6px; width: auto; height: 2.5px; transform: scaleX(.72); }',
-  '.elr-card-rz.is-bottom::after { background: radial-gradient(ellipse at 50% 100%, color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent), transparent 78%); }',
-  '.elr-card-rz.is-bottom:is(:hover, :active, .is-resizing)::before { opacity: .94; transform: scaleX(1); }',
-  '.elr-card-rz.is-bottom.is-resizing::before { opacity: 1; }',
   '.elr-recent-name { cursor: pointer; }',
   '.elr-recent-item.current { border-color: var(--dsw-alias-brand-primary); }',
   '.elr-recent-item.current .elr-recent-name { color: var(--dsw-alias-brand-primary); font-weight: 600; }',
@@ -1980,8 +1960,8 @@ const CSS = [
   '.elr-body:not(.dock-bottom) [data-elr-docked-card="agent"]:not(.is-collapsed), [data-elr-floating-card="agent"].is-open { min-height: ' + AGENT_CARD_MIN_H + 'px; }',
   '.elr-sec.is-compact .elr-out-empty { padding: 6px var(--elr-card-content-gap); }',
   '.elr-sec.is-compact .elr-selection-panes { flex: 0 0 auto; grid-template: auto / minmax(0,1fr); min-height: 0; }',
-  '.elr-sec.is-compact .elr-selection-panes > :first-child { grid-row: auto; grid-template-rows: auto 30px; }',
-  '.elr-sec.is-compact :is(.elr-sel-actions, .elr-selection-panes > :not(:first-child)) { display: none; }',
+  '.elr-sec.is-compact .elr-selection-panes > :first-child { grid-row: auto; grid-template-rows: auto max(30px, calc(var(--elr-selection-text-size, 12px) * 1.6 + 12px)); }',
+  '.elr-sec.is-compact :is(.elr-sel-actions > :not(.elr-selection-font-controls), .elr-selection-panes > :not(:first-child)) { display: none; }',
   '.elr-feature-column > .elr-sec.is-collapsed .elr-analysis-card-inner { min-height: 54px; }',
   '.elr-sec > :first-child > .elr-card-fold-content { opacity: 1; transition: opacity var(--duration-md) var(--ease-out); }',
   '.elr-sec.is-collapsed > :first-child > .elr-card-fold-content { opacity: 0; transition: opacity var(--duration-exit-md) var(--ease-in); pointer-events: none; }',
@@ -4394,17 +4374,8 @@ function Reader(props) {
   const selectedHighlightRef = React.useRef(null);
   // (v14 #2) Persisted, user-controlled font size for the inline-translation
   // card. Resizing the card no longer changes it implicitly.
-  const [popupFont, setPopupFont] = React.useState(() => {
-    const v = Number(readStore(POPUP_FONT_KEY, POPUP_FONT_DEFAULT));
-    return Number.isFinite(v) ? Math.max(POPUP_FONT_MIN, Math.min(POPUP_FONT_MAX, v)) : POPUP_FONT_DEFAULT;
-  });
-  const changePopupFont = (delta) => {
-    setPopupFont((prev) => {
-      const next = Math.max(POPUP_FONT_MIN, Math.min(POPUP_FONT_MAX, prev + delta));
-      writeStore(POPUP_FONT_KEY, next);
-      return next;
-    });
-  };
+  const [popupFont, changePopupFont] = useTranslationFont(POPUP_FONT_KEY, POPUP_FONT_DEFAULT);
+  const [selectionCardFont, changeSelectionCardFont] = useTranslationFont('selection-card-font', 12);
   const [menu, setMenu] = React.useState(null);
   const [noteBubble, setNoteBubble] = React.useState(null);
   const noteBubbleRef = React.useRef(noteBubble);
@@ -4436,6 +4407,7 @@ function Reader(props) {
   const cardPositionsBeforeMove = React.useRef(null);
   const cardMoveAnimations = React.useRef(new Map());
   const floatingSettleRef = React.useRef(null);
+  const cardMaterialHandoff = React.useRef(null);
   const floatingSettleAnimRef = React.useRef(null);
   // (v32 #3) Same idea for the two live-resize handles below: the pending pixel
   // size is written to the element during the gesture and only committed to
@@ -4531,7 +4503,8 @@ function Reader(props) {
         { transformOrigin: 'top left', transform: 'translate3d(0,0,0) scale(1, 1)' },
       ] : [{ transform: 'translate3d(' + x + 'px,' + y + 'px,0)' }, { transform: 'translate3d(0,0,0)' }];
       const animation = card.animate(frames, timing);
-      animation.id = 'elr-card-avoidance';
+      animation.id = before.settling && card.dataset.elrDockedCard === before.draggedKey
+        ? 'elr-card-settle' : 'elr-card-avoidance';
       running.set(card, animation);
       animation.onfinish = () => running.delete(card);
     }
@@ -4554,6 +4527,13 @@ function Reader(props) {
 
   // Animate a floating card expanding back from its dragged capsule into full window size.
   React.useLayoutEffect(() => {
+    const handoff = cardMaterialHandoff.current;
+    if (handoff && !ghost) {
+      cardMaterialHandoff.current = null;
+      const host = handoff.floating ? floatingHost : sideTopElRef.current;
+      const attribute = handoff.floating ? 'data-elr-floating-card' : 'data-elr-docked-card';
+      transferGlassMaterial(handoff.source, host?.querySelector('[' + attribute + '="' + handoff.key + '"]'));
+    }
     const pending = floatingSettleRef.current;
     if (!pending || ghost) return;
     floatingSettleRef.current = null;
@@ -4573,16 +4553,15 @@ function Reader(props) {
     const sy = (from.h * fromScale) / Math.max(1, to.height);
     const animation = node.animate([
       {
-        opacity: 0.9,
         transformOrigin: 'top left',
         transform: 'translate3d(' + dx + 'px,' + dy + 'px,0) scale(' + sx + ',' + sy + ')',
       },
       {
-        opacity: 1,
         transformOrigin: 'top left',
         transform: 'translate3d(0,0,0) scale(1, 1)',
       },
     ], { duration: 200, easing: 'cubic-bezier(.22, 1, .36, 1)' });
+    animation.id = 'elr-card-settle';
     floatingSettleAnimRef.current = animation;
     animation.onfinish = () => { if (floatingSettleAnimRef.current === animation) floatingSettleAnimRef.current = null; };
     animation.oncancel = () => { if (floatingSettleAnimRef.current === animation) floatingSettleAnimRef.current = null; };
@@ -6359,6 +6338,20 @@ function Reader(props) {
     const el = containerRef.current;
     if (!el) return;
     let menuRequest = 0;
+    const findSpanNote = (span, requireText = false) => {
+      const ids = span.dataset.elrMark?.split(' ') || [];
+      return (marksRef.current || []).find((mark) => {
+        if (!ids.includes(mark.id)) return false;
+        return (!requireText && mark.kind === 'note') || String(mark.note || '').trim();
+      });
+    };
+    const disposePreview = installNotePreview(el, {
+      host: floatingHost,
+      findNote: (span) => findSpanNote(span, true),
+      canOpen: () => !figurePickingRef.current && !noteBubbleRef.current,
+      viewport: popupViewport,
+      toneClass: toneCls,
+    });
     const onContextMenu = async (e) => {
       // (v9 #4) Two ways in, and the FIRST one needs no selection at all:
       // right-clicking an already highlighted/annotated sentence must open
@@ -6436,11 +6429,9 @@ function Reader(props) {
       if (!target || !target.closest) return;
       const span = target.closest('.textLayer span.elr-hl-note');
       if (!span) return;
-      const rawIds = span.dataset ? String(span.dataset.elrMark || '') : '';
-      const ids = rawIds ? rawIds.split(' ').filter(Boolean) : [];
       // (v23 #1) A double-click opens the ANNOTATION, so only note records are
       // considered — a plain highlight must not open the bubble.
-      const mark = (marksRef.current || []).find((m) => ids.indexOf(m.id) !== -1 && (m.kind === 'note' || String(m.note || '').trim())) ||
+      const mark = findSpanNote(span) ||
         (marksRef.current || []).find((m) => String(m.note || '').trim() && String(m.text || '').trim() &&
           String(span.textContent || '').trim().indexOf(String(m.text || '').trim()) !== -1);
       if (!mark) return;
@@ -6456,12 +6447,13 @@ function Reader(props) {
     document.addEventListener('scroll', dismiss, true);
     return () => {
       menuRequest++;
+      disposePreview();
       el.removeEventListener('contextmenu', onContextMenu);
       el.removeEventListener('dblclick', onDoubleClick);
       document.removeEventListener('click', dismiss);
       document.removeEventListener('scroll', dismiss, true);
     };
-  }, [mode, hasPdf, originalMediaEnabled, paperId, dropSeq]);
+  }, [mode, hasPdf, originalMediaEnabled, paperId, dropSeq, floatingHost, toneCls]);
 
   React.useEffect(() => {
     const isPdf = mode === 'pdf';
@@ -8248,6 +8240,9 @@ function Reader(props) {
       capture.removeEventListener('lostpointercapture', cancel);
       try { if (capture.hasPointerCapture?.(pointer)) capture.releasePointerCapture(pointer); } catch (_) {}
       if (started) {
+        if (placeCard && destinationFloating !== isFloating) {
+          cardMaterialHandoff.current = { key, source: card, floating: destinationFloating };
+        }
         placeCard?.();
         gestureEnd();
         setGhost(null);
@@ -8678,6 +8673,7 @@ function Reader(props) {
       const previous = state.floatingCards || {};
       const savedOpen = previous[key]?.dockedOpen;
       const dockedOpen = typeof savedOpen === 'boolean' ? savedOpen : true;
+      if (menu) cardMaterialHandoff.current = { key, source: menu, floating: true };
       writeShared({
         cards: nextCards,
         floatingCards: { ...previous, [key]: { ...box, dockedOpen } },
@@ -9080,88 +9076,25 @@ function Reader(props) {
       else if (dualColumns) setDualSideWidth(size);
       else setSideWidth(size);
     };
-    const buildResizeBadge = (kind, titleText) => {
-      const badge = document.createElement('div');
-      badge.className = 'elr-resize-pane-badge';
-      const iconBox = document.createElement('div');
-      iconBox.className = 'elr-resize-pane-icon';
-      const svgNs = 'http://www.w3.org/2000/svg';
-      const svg = document.createElementNS(svgNs, 'svg');
-      svg.setAttribute('viewBox', '0 0 24 24');
-      svg.setAttribute('fill', 'none');
-      svg.setAttribute('aria-hidden', 'true');
-      const addNode = (tag, attrs) => {
-        const node = document.createElementNS(svgNs, tag);
-        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-        svg.appendChild(node);
-      };
-      if (kind === 'reader') {
-        addNode('rect', { x: '4', y: '3', width: '16', height: '18', rx: '2.5', stroke: 'currentColor', 'stroke-width': '1.7' });
-        addNode('path', { d: 'M8 8h8M8 12h8M8 16h5', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linecap': 'round' });
-      } else {
-        addNode('rect', { x: '3', y: '4', width: '8', height: '7', rx: '2', fill: 'currentColor', 'fill-opacity': '.18', stroke: 'currentColor', 'stroke-width': '1.6' });
-        addNode('rect', { x: '13', y: '4', width: '8', height: '7', rx: '2', stroke: 'currentColor', 'stroke-width': '1.6' });
-        addNode('rect', { x: '3', y: '13', width: '18', height: '7', rx: '2', stroke: 'currentColor', 'stroke-width': '1.6' });
-      }
-      iconBox.appendChild(svg);
-      const title = document.createElement('span');
-      title.className = 'elr-resize-pane-title';
-      title.textContent = titleText;
-      const sub = document.createElement('span');
-      sub.className = 'elr-resize-pane-sub';
-      badge.append(iconBox, title, sub);
-      return { badge, sub };
-    };
-    const updateShare = (state, size) => {
-      const sidePct = Math.round((size / state.totalSpan) * 100);
-      const readerPct = Math.max(0, 100 - sidePct);
-      state.readerSub.textContent = '文献正文 · ' + readerPct + '%';
-      state.sideSub.textContent = '工具卡片 · ' + sidePct + '%';
-    };
     const painter = frameWriter((size) => {
-      if (size === drag.size) return;
+      if (!drag || size === drag.size) return;
       drag.size = size;
-      drag.sidePane.style[dimension] = Math.max(24, size - 8) + 'px';
-      updateShare(drag, size);
+      drag.preview.update(size);
       handle.setAttribute('aria-valuenow', String(size));
     });
     const down = (event) => {
       if (event.button !== 0 || event.isPrimary === false || drag) return;
       const limits = readLimits();
       if (!limits) return;
-      const bodyRect = body.getBoundingClientRect();
       const divider = (bottom ? handle.offsetHeight : handle.offsetWidth) || PANE_DIVIDER_SIZE;
-      const totalSpan = Math.max(1, (bottom ? bodyRect.height : bodyRect.width) - divider);
-      const clipEl = document.createElement('div');
-      clipEl.className = 'elr-resize-curtain-clip ' + (bottom ? 'is-bottom' : (isLeftSide ? 'is-left' : 'is-right')) + toneCls;
-      clipEl.style.left = bodyRect.left + 'px';
-      clipEl.style.top = bodyRect.top + 'px';
-      clipEl.style.width = bodyRect.width + 'px';
-      clipEl.style.height = bodyRect.height + 'px';
-
-      const readerPane = document.createElement('div');
-      readerPane.className = 'elr-resize-pane is-reader';
-      const readerBadge = buildResizeBadge('reader', '阅读区域');
-      readerPane.appendChild(readerBadge.badge);
-
-      const edgeEl = document.createElement('div');
-      edgeEl.className = 'elr-resize-curtain-edge';
-      if (bottom) edgeEl.style.height = divider + 'px';
-      else edgeEl.style.width = divider + 'px';
-
-      const sidePane = document.createElement('div');
-      sidePane.className = 'elr-resize-pane is-side';
-      sidePane.style[dimension] = Math.max(24, limits.start - 8) + 'px';
-      const sideBadge = buildResizeBadge('side', '功能栏');
-      sidePane.appendChild(sideBadge.badge);
-
-      clipEl.append(readerPane, edgeEl, sidePane);
-      (floatingHost || document.body).appendChild(clipEl);
+      const preview = createResizePreview(floatingHost, body.getBoundingClientRect(), {
+        direction: bottom ? 'bottom' : (isLeftSide ? 'left' : 'right'),
+        tone: toneCls, divider, readerTitle: '阅读区域', sideTitle: '功能栏', readerLabel: '文献正文', sideLabel: '工具卡片', sideIcon: 'side',
+      });
       drag = {
-        id: event.pointerId, origin: coordinate(event), limits, size: limits.start, initialStyle: side.style[dimension],
-        clipEl, sidePane, totalSpan, readerSub: readerBadge.sub, sideSub: sideBadge.sub,
+        id: event.pointerId, origin: coordinate(event), limits, size: limits.start, initialStyle: side.style[dimension], preview,
       };
-      updateShare(drag, limits.start);
+      preview.update(limits.start);
       handle.focus({ preventScroll: true });
       handle.classList.add('active');
       body.classList.add('is-resizing-panes');
@@ -9178,10 +9111,10 @@ function Reader(props) {
     };
     const finish = (size) => {
       if (!drag) return;
-      const { id, limits, initialStyle, clipEl } = drag;
+      const { id, limits, initialStyle, preview } = drag;
       drag = null;
       painter.cancel();
-      clipEl?.remove();
+      preview.remove();
       if (size === undefined || size === limits.start) {
         side.style[dimension] = initialStyle;
         syncCurrent();
@@ -9755,8 +9688,8 @@ function Reader(props) {
     mainContent = h('div', { className: 'elr-pdf-wrap' + (showPdfStart ? ' is-start' : ''),
       'data-reading-mode': pdfReading.mode,
       onFocusCapture: cancelCompareMotion,
-      onWheelCapture: () => { cancelCompareMotion(); cancelCoverFlight(); },
-      onPointerDownCapture: () => { cancelCompareMotion(); cancelCoverFlight(); } },
+      onWheelCapture: cancelCompareMotion,
+      onPointerDownCapture: cancelCompareMotion },
       pdfjsLayer,
       nativeLayer,
       pdfAnalysisReady && paperId ? h(PdfTranslations, {
@@ -9770,6 +9703,7 @@ function Reader(props) {
       }) : null,
       pdfAnalysisReady && pdfReading.mode === 'compare' ? h(PdfSplitHandle, {
         stage: readingSpaceRef, ratio: pdfReading.ratio, onChange: pdfReading.setRatio, onInteraction: cancelCompareMotion,
+        previewHost: floatingHost, tone: toneCls, onResizeStart: gestureStart, onResizeEnd: gestureEnd,
       }) : null,
       showPdfStart ? h(PaperLibrary, {
         onOpen: openRecent,
@@ -9982,6 +9916,16 @@ function Reader(props) {
           type: 'button', className: 'elr-btn primary', disabled: !hasSelectionDraft || selectionBusy,
           onClick: () => translateRef.current(),
         }, t('selection.translate')),
+        h('div', { className: 'elr-selection-font-controls', role: 'group', 'aria-label': t('popup.fontSize') },
+          [-1, 1].map((delta) => {
+            const label = t(delta < 0 ? 'popup.fontDec' : 'popup.fontInc');
+            return h('button', {
+              key: delta, type: 'button', className: 'elr-btn', title: label, 'aria-label': label,
+              disabled: delta < 0 ? selectionCardFont <= translationFontMin : selectionCardFont >= translationFontMax,
+              onClick: () => changeSelectionCardFont(delta),
+            }, delta < 0 ? 'A−' : 'A+');
+          })
+        ),
         h('button', {
           type: 'button', className: 'elr-btn', disabled: !hasSelectionDraft,
           onClick: () => explainSelectionTerm(selectionSourceRef.current),
@@ -9992,7 +9936,7 @@ function Reader(props) {
       ),
       h('div', {
         className: 'elr-selection-panes' + (selectionSideBySide ? ' is-side-by-side' : ''),
-        style: { '--elr-selection-source': selectionPaneSize(paneSplit) },
+        style: { '--elr-selection-source': selectionPaneSize(paneSplit), '--elr-selection-text-size': selectionCardFont + 'px' },
       },
         h('div', { className: 'elr-selection-pane' },
           h('div', { className: 'elr-selection-pane-head' },
@@ -10593,6 +10537,7 @@ function Reader(props) {
   );
   const agentPanel = mode === 'pdf' && paperId ? h(AgentPanel, {
     key: paperId, active: true, paper: paperId, page: pageNum, ready: pdfAnalysisReady,
+    splitSideBySide: dock === 'bottom' && !floatingCards.agent,
     incoming: agentQuote, readPages: readAgentPages, onJump: jumpAgentSource,
     providers: activeCatalog?.providers, defaultModel: modelBody(), modelPreference: agentModel,
     onModelChange: setAgentModel, onModelSettings: openModelSettings,
@@ -10678,6 +10623,10 @@ function Reader(props) {
     ambient: false,
     clock: false,
   };
+  const cardBeam = (key) => {
+    const running = (key === 'summary' && summaryBusy) || (key === 'references' && referencesBusy);
+    return running ? h('span', { className: 'elr-card-beam', 'aria-hidden': true }) : null;
+  };
   const dockedCards = functionCardOrder(sectionOrder).filter((key) => enabledCards.includes(key) && !floatingCards[key]);
   const floatingCardNodes = hasPaper && ownsCardWindows ? enabledCards.filter((key) => floatingCards[key]).map((key) => {
     const open = openCards[key];
@@ -10708,7 +10657,7 @@ function Reader(props) {
       style: { left: box.x, top: box.y, width: box.w, height: box.h, '--elr-card-font-adjust': cardFontAdjust },
       onPointerDownCapture: () => setFrontCard(key),
       onFocus: () => setFrontCard(key),
-    }, cardNodes[key], resizeHandles(saveSize, minWidth, minHeight, popupViewport, {
+    }, cardNodes[key], cardBeam(key), resizeHandles(saveSize, minWidth, minHeight, popupViewport, {
       edges: open ? RESIZE_EDGES : ['e', 'w'], cancelRef: cardGestureCancelRef, title: t('card.floatResize'),
     })), floatingHost, key);
   }) : [];
@@ -10735,7 +10684,7 @@ function Reader(props) {
             + (compact ? ' is-compact' : '')
             + (dragging ? ' dragging' : ''),
           style: combinedStyle,
-        }, cardNodes[key],
+        }, cardNodes[key], cardBeam(key),
           // Bottom-docked cards with content can be resized horizontally.
           (dock === 'bottom' && !collapsed && !compact) ? h('div', {
             className: 'elr-card-rz is-right',
@@ -11170,12 +11119,12 @@ function Reader(props) {
         // (v14 #2) Explicit font-size controls. They must NOT start a drag.
         h('button', {
           type: 'button', className: 'elr-card-control elr-inline-control elr-popup-font-btn', title: t('popup.fontDec'), 'aria-label': t('popup.fontDec'),
-          disabled: popupFont <= POPUP_FONT_MIN,
+          disabled: popupFont <= translationFontMin,
           onClick: () => changePopupFont(-1),
         }, 'A−'),
         h('button', {
           type: 'button', className: 'elr-card-control elr-inline-control elr-popup-font-btn', title: t('popup.fontInc'), 'aria-label': t('popup.fontInc'),
-          disabled: popupFont >= POPUP_FONT_MAX,
+          disabled: popupFont >= translationFontMax,
           onClick: () => changePopupFont(1),
         }, 'A+'),
         h('button', {
@@ -11190,8 +11139,6 @@ function Reader(props) {
       // (v15 #1/#2) Two visually distinct cards. The English original is a
       // controlled <textarea>, and 翻译 re-runs the translation with the
       // corrected text (rect === null keeps the card where the user dragged it).
-      // (v17 #1) Both boxes carry their own native `resize: vertical` handle, so
-      // the English height and the Chinese height are set INDEPENDENTLY.
       // (v17 #3) A fresh selection only fills the English box (`pending`); the
       // Chinese box shows a hint until 翻译 is pressed.
       // (v18 #4/#5) The textarea is bound to the SHARED `selectionEdit`, and the
@@ -11229,7 +11176,6 @@ function Reader(props) {
           popupOriginalVisible && !popupHorizontal && h('div', { className: 'elr-popup-grip', title: t('box.editHint'), onPointerDown: rebalance('rw', 'ow', 1) })
         )
       ),
-      h('span', { className: 'elr-grip-corner' }),
       // (v18 #3) Grippable edges (N/S/E/W + the four corners), so the card can be
       // resized from any border instead of only the bottom-right corner.
       resizeHandles(
@@ -11324,7 +11270,6 @@ function Reader(props) {
       formulaCard.text ? h('div', { className: 'elr-formula-src' }, formulaCard.text) : null,
       h('div', { className: 'elr-formula-body elr-markdown' + (formulaCard.body ? '' : ' elr-out-empty') },
         formulaCard.busy ? t('formula.working') : (formulaCard.body ? renderMarkdown(formulaCard.body) : t('formula.empty'))),
-      h('span', { className: 'elr-grip-corner' }),
       resizeHandles((patch) => setFormulaCard((prev) => (prev ? Object.assign({}, prev, patch) : prev)), 260, 160)
     ),
     floatingHost
@@ -11728,7 +11673,7 @@ const dictionaries = {
     'popup.label': 'Inline popup', 'popup.onShort': 'On', 'popup.offShort': 'Off',
     'popup.title': 'Selection translation', 'popup.dismissHint': 'Press Escape to close',
     'popup.stack': 'Stack original and translation', 'popup.columns': 'Show original and translation side by side',
-    'popup.fontDec': 'Decrease font size', 'popup.fontInc': 'Increase font size',
+    'popup.fontSize': 'Font size', 'popup.fontDec': 'Decrease font size', 'popup.fontInc': 'Increase font size',
     'popup.original': 'English original (editable)', 'popup.translation': '中文译文',
     'popup.retranslate': 'Re-translate', 'popup.translate': 'Translate',
     'popup.model': 'Translation model', 'popup.followModel': 'Follow translation settings', 'popup.offlineModels': 'Offline models',
@@ -11909,7 +11854,7 @@ const dictionaries = {
     'popup.label': '内联翻译浮层', 'popup.onShort': '开', 'popup.offShort': '关',
     'popup.title': '划词翻译', 'popup.dismissHint': '按 Esc 收起翻译浮窗',
     'popup.stack': '切换为上下排列', 'popup.columns': '切换为左右排列',
-    'popup.fontDec': '缩小字体', 'popup.fontInc': '放大字体',
+    'popup.fontSize': '字号', 'popup.fontDec': '缩小字体', 'popup.fontInc': '放大字体',
     'popup.original': '英文原文（可编辑）', 'popup.translation': '中文译文',
     'popup.retranslate': '重新翻译', 'popup.translate': '翻译',
     'popup.model': '翻译模型', 'popup.followModel': '跟随翻译设置', 'popup.offlineModels': '离线模型',

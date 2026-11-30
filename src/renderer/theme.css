@@ -464,7 +464,10 @@ html[data-elr-bing-wallpaper="on"] :is(.elr-view, .pl-home) .elr-card-head.elr-w
   background: linear-gradient(180deg, color-mix(in srgb, var(--dsw-alias-bg-base) 62%, transparent) 0%, color-mix(in srgb, var(--dsw-alias-bg-base) 24%, transparent) 58%, transparent 100%);
 }
 
-html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"] :is(.elr-view, .pl-home, .settings.model-center) {
+/* Floating cards and resize previews are portalled outside the reader in windowed mode. */
+html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"]
+  :is(.elr-view, .pl-home, .settings.model-center, .elr-resize-curtain-clip,
+    .elr-floating-host > :is([data-elr-floating-card], .elr-popup, .elr-note-bubble, .elr-formula-card)) {
   --dsw-alias-brand-primary: var(--elr-bing-brand);
   --elr-glass-ambient: var(--elr-bing-ambient);
   --elr-glass-bounce: var(--elr-bing-bounce);
@@ -564,12 +567,12 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"] :is(.elr-view, .p
 
 /* Rounded customizable select dropdown pickers (Chromium / Electron 45). */
 @supports (appearance: base-select) {
-  select:not(.elr-agent-model-choice select) {
+  select {
     appearance: base-select;
     align-items: center;
     border-radius: var(--radius-sm);
   }
-  select:not(.elr-agent-model-choice select)::picker(select) {
+  select::picker(select) {
     appearance: base-select;
     border: 1px solid var(--dsw-alias-border-l2);
     border-radius: var(--radius-md);
@@ -585,45 +588,72 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"] :is(.elr-view, .p
     scrollbar-gutter: stable;
     scrollbar-color: color-mix(in srgb, var(--dsw-alias-label-secondary) 40%, transparent) transparent;
   }
-  select:not(.elr-agent-model-choice select)::picker(select):hover {
+  select::picker(select):hover {
     scrollbar-color: color-mix(in srgb, var(--dsw-alias-label-secondary) 68%, transparent) transparent;
   }
-  select:not(.elr-agent-model-choice select)::picker-icon {
+  select::picker-icon {
     color: var(--dsw-alias-label-secondary);
     transition: rotate var(--duration-sm, 180ms) var(--ease-out, ease);
   }
-  select:not(.elr-agent-model-choice select):open::picker-icon {
+  select:open::picker-icon {
     rotate: 180deg;
   }
-  select:not(.elr-agent-model-choice select) option {
+  select option {
     border-radius: var(--radius-sm);
     padding: 4px 8px;
     gap: 8px;
   }
-  select:not(.elr-agent-model-choice select) option:hover,
-  select:not(.elr-agent-model-choice select) option:focus-visible {
+  select option:hover,
+  select option:focus-visible {
     background: var(--dsw-alias-bg-layer-2);
     color: var(--dsw-alias-brand-primary);
   }
-  select:not(.elr-agent-model-choice select) option:checked {
+  select option:checked {
     background: color-mix(in srgb, var(--dsw-alias-brand-primary) 13%, transparent);
     color: var(--dsw-alias-brand-primary);
     font-weight: 600;
   }
-  select:not(.elr-agent-model-choice select) optgroup {
+  select optgroup {
     color: var(--dsw-alias-label-secondary);
     font-size: 11px;
     font-weight: 600;
     padding: 4px 8px 4px;
   }
-  select:not(.elr-agent-model-choice select) optgroup option {
+  select optgroup option {
     font-size: 13px;
     font-weight: 450;
     color: var(--dsw-alias-label-primary);
   }
-  select:not(.elr-agent-model-choice select) optgroup option:checked {
+  select optgroup option:checked {
     color: var(--dsw-alias-brand-primary);
     font-weight: 600;
+  }
+
+  @media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
+    select::picker(select) {
+      background: radial-gradient(ellipse at top left, rgb(255 255 255 / var(--elr-glass-highlight)), transparent 70%),
+        light-dark(color-mix(in srgb, var(--dsw-alias-bg-overlay) 62%, transparent),
+          color-mix(in srgb, var(--dsw-alias-bg-overlay) 68%, transparent));
+      backdrop-filter: blur(12px) saturate(135%);
+      border-color: color-mix(in srgb, var(--elr-glass-rim-light) 65%, var(--elr-glass-rim-shade));
+      box-shadow: inset 0 1px 0 var(--elr-glass-rim-light),
+        inset 0 -1px 0 var(--elr-glass-rim-shade), 0 10px 28px rgb(12 20 32 / .22);
+    }
+    select option:is(:hover, :focus-visible) {
+      background: light-dark(rgb(255 255 255 / .30), rgb(255 255 255 / .09));
+      color: var(--dsw-alias-label-primary);
+    }
+    select option:checked {
+      background: light-dark(color-mix(in srgb, var(--dsw-alias-brand-primary) 23%, transparent),
+        color-mix(in srgb, color-mix(in srgb, var(--dsw-alias-brand-primary) 55%, black) 28%, transparent));
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-brand-primary) 44%, transparent);
+    }
+    select optgroup {
+      color: color-mix(in srgb, var(--dsw-alias-label-primary) 82%, var(--dsw-alias-label-secondary));
+    }
+    select option:checked, select optgroup option:checked {
+      color: var(--dsw-alias-label-primary);
+    }
   }
 }
 

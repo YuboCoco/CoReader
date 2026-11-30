@@ -8,6 +8,8 @@ import { installAuroraIdle } from './aurora-idle.mjs';
 import { loadLibrary } from './desktop-runtime.js';
 import { ModelCenter } from './model-center.jsx';
 import { OnboardingTour, WelcomeDialog, shouldStartOnboarding } from './onboarding-tour.jsx';
+import startupLight from '../../assets/coreader-startup-light.webm?url';
+import startupDark from '../../assets/coreader-startup-dark.webm?url';
 import './reader.css';
 import './liquid-glass.css';
 import './cursors.css';
@@ -21,6 +23,35 @@ const miSans = fonts['../../assets/fonts/MiSansVF.ttf'];
 if (miSans) document.fonts.add(new FontFace('MiSans', 'url("' + miSans + '")', { weight: '100 900', display: 'swap' }));
 
 const STARTUP_HOLD_MS = 1400;
+const STARTUP_STATIC_HOLD_MS = 180;
+const STARTUP_PLAYBACK_LIMIT_MS = 4200;
+
+function playStartupClip(video) {
+  return new Promise((resolve) => {
+    const playback = new AbortController();
+    const { signal } = playback;
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    const finish = (played) => {
+      if (signal.aborted) return;
+      playback.abort();
+      clearTimeout(timeout);
+      if (!played) video.pause();
+      resolve(played);
+    };
+    const timeout = window.setTimeout(() => finish(false), STARTUP_PLAYBACK_LIMIT_MS);
+    video.addEventListener('ended', () => finish(true), { signal });
+    video.addEventListener('error', () => finish(false), { signal });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) finish(false);
+    }, { signal });
+    motion.addEventListener('change', () => {
+      if (motion.matches) finish(false);
+    }, { signal });
+    video.muted = true;
+    video.src = matchMedia('(prefers-color-scheme: dark)').matches ? startupDark : startupLight;
+    video.play().catch(() => finish(false));
+  });
+}
 
 async function finishStartup() {
   const splash = document.getElementById('startup-screen');
@@ -31,20 +62,14 @@ async function finishStartup() {
     if (root) root.inert = false;
   };
   try {
-    if (!reduceMotion() && !document.hidden) {
-      await new Promise((resolve) => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
-      if (splash.isConnected && !document.hidden) {
-        splash.classList.add('is-animating');
-        await new Promise((resolve) => window.requestAnimationFrame(resolve));
-        await Promise.allSettled(splash.getAnimations({ subtree: true }).map((animation) => animation.finished));
-      }
-    } else {
-      splash.classList.add('is-animating');
-    }
-    if (splash.isConnected && !document.hidden) {
-      await new Promise((resolve) => window.setTimeout(resolve, STARTUP_HOLD_MS));
-    }
-    if (splash.isConnected && !document.hidden) {
+    if (document.hidden) return;
+    const video = splash.querySelector('video');
+    const played = !reduceMotion() && video && await playStartupClip(video);
+    if (!splash.isConnected || document.hidden) return;
+    if (!played) splash.classList.add('is-static');
+    const hold = played ? STARTUP_HOLD_MS : STARTUP_STATIC_HOLD_MS;
+    await new Promise((resolve) => window.setTimeout(resolve, hold));
+    if (splash.isConnected && !document.hidden && !reduceMotion()) {
       splash.style.pointerEvents = 'none';
       const root = document.getElementById('root');
       if (root) root.inert = false;
@@ -237,11 +262,12 @@ function App({ issue: startupIssue }) {
     api.windowReady().catch(() => {});
     finishStartup().catch(() => {}).finally(() => {
       if (!active) return;
+      installLiquidGlass(readReaderSettings, subscribeReaderSettings);
       setStartupDone(true);
       if (shouldStartOnboarding()) setTourStage('welcome');
+      api.checkForUpdate().then((value) => { if (active) setUpdate(value); }).catch(() => {});
     });
     api.appVersion().then((value) => { if (active) setVersion(value); }).catch(() => {});
-    api.checkForUpdate().then((value) => { if (active) setUpdate(value); }).catch(() => {});
     const unsubscribeUpdate = api.onUpdateProgress((payload) => {
       if (!active || !payload) return;
       if (payload.stage === 'downloading') {
@@ -370,7 +396,6 @@ const updateScheme = () => {
 system.addEventListener('change', updateScheme);
 updateScheme();
 installCss();
-installLiquidGlass(readReaderSettings, subscribeReaderSettings);
 installCustomCursors(readReaderSettings, subscribeReaderSettings);
 installBingWallpaper(readReaderSettings, subscribeReaderSettings);
 installAuroraIdle(readReaderSettings, subscribeReaderSettings);

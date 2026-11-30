@@ -325,6 +325,10 @@
   height: 48px; opacity: 1; background: var(--dsw-alias-brand-primary);
   box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 55%, transparent);
 }
+.elr-pdf-wrap.is-resizing-compare > :is(.elr-pdf-container, .elr-pdf-translations) {
+  visibility: hidden;
+}
+.elr-pdf-wrap.is-resizing-compare > .elr-pdf-parallel-divider::after { opacity: 0; }
 .elr-pdf-translations {
   container: elr-translation / inline-size;
   position: absolute; inset: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden;
@@ -339,11 +343,15 @@
 }
 .elr-pdf-translations[data-elr-motion-copy] { pointer-events: none; }
 .elr-pdf-translations.is-parallel .elr-parallel-sheet {
+  position: relative;
+  max-width: var(--elr-translation-sheet-width, 76ch);
   box-sizing: border-box; padding: 6px clamp(5px, 2%, 16px) 10px; border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--dsw-alias-border-l1) 70%, transparent);
   background: var(--elr-parallel-paper);
 }
-.elr-pdf-translations.is-parallel .elr-paragraph { position: relative; border-bottom: 0; }
+.elr-parallel-sheet-grip:focus { outline: none; }
+.elr-parallel-sheet-grip:focus-visible::before { opacity: .88; }
+.elr-pdf-translations.is-parallel .elr-paragraph { position: relative; border-bottom: 0; max-width: none; }
 .elr-pdf-translations.is-parallel .elr-paragraph + .elr-paragraph::before {
   content: ''; position: absolute; inset: 0 10px auto; height: 1px; pointer-events: none;
   background: linear-gradient(90deg, transparent, var(--dsw-alias-border-l1) 14% 86%, transparent);
@@ -373,6 +381,7 @@
   background: color-mix(in srgb, var(--dsw-alias-brand-primary) 22%, transparent);
   color: var(--dsw-alias-brand-primary);
 }
+.elr-view .elr-parallel-actions > .elr-parallel-font-btn { flex: 0 0 auto; min-inline-size: 26px; padding-inline: 4px; }
 .elr-parallel-label { display: var(--elr-parallel-label, inline); }
 .elr-parallel-short { display: var(--elr-parallel-short, none); }
 .elr-parallel-status {
@@ -400,6 +409,7 @@
   flex: 1 1 0; position: relative; overflow: auto; overscroll-behavior: contain;
   padding: 12px clamp(12px, 4%, 40px) 18px; scroll-padding-block-start: 56px;
 }
+.elr-pdf-translations.is-parallel .elr-parallel-scroll { z-index: 0; }
 .elr-parallel-scroll[data-center-target="true"] { overflow-anchor: none; }
 .elr-parallel-scroll[data-center-target="true"]::before,
 .elr-parallel-scroll[data-center-target="true"]::after {
@@ -417,7 +427,7 @@
 .elr-paragraph-meta small { color: var(--dsw-alias-label-secondary); max-width: 48%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; margin-inline-end: auto; }
 .elr-view .elr-paragraph-meta .elr-btn { padding: 2px 5px; border-color: transparent; min-height: 24px; font-size: 11px; }
 .elr-parallel-original { margin-bottom: 5px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; line-height: 1.7; }
-.elr-paragraph-translation { white-space: pre-wrap; }
+.elr-paragraph-translation { white-space: pre-wrap; font-size: var(--elr-compare-translation-font, inherit); }
 .elr-paragraph-placeholder, .elr-parallel-empty { margin: 0; color: var(--dsw-alias-label-secondary); }
 .elr-paragraph-error { margin: 5px 0 0; color: var(--dsw-alias-state-error-primary); }
 .elr-parallel-sheet { display: flow-root; max-width: 76ch; margin: 0 auto 22px; min-width: 0; }
@@ -494,7 +504,7 @@
 .elr-pdf-translations.is-parallel article:is(:hover, :focus-within) > .elr-paragraph-meta { opacity: 1; pointer-events: auto; }
 .elr-pdf-translations.is-parallel .elr-paragraph-meta small { margin-inline: 5px; }
 .elr-pdf-translations.is-parallel .elr-paragraph-excerpt {
-  display: block; margin-top: 0; font-size: inherit; overflow: visible;
+  display: block; margin-top: 0; font-size: var(--elr-compare-translation-font, inherit); overflow: visible;
 }
 .elr-paragraph[data-hovered="true"] {
   background: color-mix(in srgb, var(--dsw-alias-brand-primary) 11%, var(--dsw-alias-bg-layer-1));

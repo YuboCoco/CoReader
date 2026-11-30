@@ -1,11 +1,4 @@
-@import './motion.css';
-
-/* The transparent gap in the existing wordmark divides Co from Reader. */
 .elr-startup {
-  --elr-startup-wordmark-width: clamp(180px, 29vw, 290px);
-  --elr-startup-split: 28.49%;
-  --elr-startup-scene: 2650ms;
-  --elr-startup-delay: 120ms;
   position: fixed;
   z-index: 500;
   inset: 0;
@@ -15,106 +8,44 @@
   background: radial-gradient(ellipse at 48% 46%, #e0eaf5, transparent 67%), #f4f6f9;
   color-scheme: light;
 }
-.elr-startup-brand {
-  display: flex;
-  align-items: center;
-  gap: clamp(10px, 1.25vw, 16px);
-  animation: elr-startup-align var(--elr-startup-scene) cubic-bezier(.77, 0, .175, 1) var(--elr-startup-delay) both;
-}
-.elr-startup-icon {
-  display: block;
-  width: clamp(44px, 6vw, 64px);
-  height: auto;
-  animation: elr-startup-icon-in 680ms cubic-bezier(.22, 1, .36, 1) var(--elr-startup-delay) both;
-}
-.elr-startup-wordmark {
+
+.elr-startup-frame {
+  /* The captured 420px frame contains the original 290px wordmark. */
+  width: calc(clamp(180px, 29vw, 290px) * 420 / 290);
+  max-width: 100%;
+  aspect-ratio: 420 / 96;
   position: relative;
-  width: var(--elr-startup-wordmark-width);
-  aspect-ratio: 2169 / 379;
 }
-.elr-startup-co, .elr-startup-reader {
-  position: absolute;
-  inset: 0;
-  mask: url('../../assets/coreader-wordmark-duo.png') center / contain no-repeat;
-  animation-duration: var(--elr-startup-scene);
-  animation-timing-function: cubic-bezier(.77, 0, .175, 1);
-  animation-delay: var(--elr-startup-delay);
-  animation-fill-mode: both;
-}
-.elr-startup:not(.is-animating) :is(.elr-startup-brand, .elr-startup-icon, .elr-startup-co-c, .elr-startup-co-o, .elr-startup-reader) {
-  animation-play-state: paused;
-}
-.elr-startup-co {
-  clip-path: inset(0 calc(100% - var(--elr-startup-split)) 0 0);
-}
-.elr-startup-co-svg {
+
+.elr-startup-video,
+.elr-startup-static,
+.elr-startup-static img {
   display: block;
   width: 100%;
   height: 100%;
-  overflow: visible;
 }
-.elr-startup-co-c, .elr-startup-co-o {
-  fill: none;
-  stroke: light-dark(#1646b5, #9db8ff);
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-dasharray: 1.02;
-  stroke-dashoffset: 1.02;
-  animation-fill-mode: both;
-  animation-timing-function: cubic-bezier(.33, 0, .18, 1);
-  animation-name: elr-startup-stroke-draw;
-  animation-duration: 1400ms;
-  animation-delay: var(--elr-startup-delay);
+
+.elr-startup-video,
+.elr-startup-static {
+  position: absolute;
+  inset: 0;
 }
-.elr-startup-co-c {
-  stroke-width: 108;
+
+.elr-startup-static,
+.elr-startup.is-static .elr-startup-video {
+  visibility: hidden;
 }
-.elr-startup-co-o {
-  stroke-width: 104;
-}
-.elr-startup-reader {
-  clip-path: inset(0 0 0 var(--elr-startup-split));
-  background: light-dark(#0b806f, #77dbc4);
-  transform-origin: var(--elr-startup-split) 63%;
-  animation: elr-startup-reader-draw var(--elr-startup-scene) cubic-bezier(.25, .8, .25, 1) var(--elr-startup-delay) both;
-}
-@keyframes elr-startup-icon-in {
-  0% { opacity: 0; transform: scale(.92); }
-  100% { opacity: 1; transform: scale(1); }
-}
-@keyframes elr-startup-align {
-  0%, 55% {
-    transform: translateX(calc(var(--elr-startup-wordmark-width) * .35755));
-    animation-timing-function: cubic-bezier(.65, 0, .22, 1);
-  }
-  96%, 100% { transform: translateX(0); }
-}
-@keyframes elr-startup-stroke-draw {
-  0% { stroke-dashoffset: 1.02; opacity: 0; }
-  6% { opacity: 1; }
-  100% { stroke-dashoffset: 0; opacity: 1; }
-}
-@keyframes elr-startup-reader-draw {
-  0%, 57% {
-    clip-path: inset(0 72% 0 var(--elr-startup-split));
-    transform: translateX(14px);
-    opacity: 0;
-    animation-timing-function: cubic-bezier(.25, .8, .25, 1);
-  }
-  62% { opacity: 1; }
-  100% {
-    clip-path: inset(0 0 0 var(--elr-startup-split));
-    transform: translateX(0);
-    opacity: 1;
-  }
-}
+
+.elr-startup.is-static .elr-startup-static { visibility: visible; }
+
 @media (prefers-color-scheme: dark) {
   .elr-startup {
     background: radial-gradient(ellipse at 48% 46%, #25364b, transparent 67%), #1b2028;
     color-scheme: dark;
   }
 }
+
 @media (prefers-reduced-motion: reduce) {
-  .elr-startup-brand, .elr-startup-icon, .elr-startup-co-c, .elr-startup-co-o, .elr-startup-reader { animation: none; }
-  .elr-startup-co-c, .elr-startup-co-o { stroke-dashoffset: 0; opacity: 1; }
+  .elr-startup-video { visibility: hidden; }
+  .elr-startup-static { visibility: visible; }
 }

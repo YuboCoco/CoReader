@@ -116,7 +116,7 @@ function AgentModelMenu({ providers, model, entry, custom, onChange, onSettings 
   </>;
 }
 
-export function AgentPanel({ active, paper, page, ready, incoming, readPages, providers, defaultModel,
+export function AgentPanel({ active, paper, page, ready, splitSideBySide, incoming, readPages, providers, defaultModel,
   modelPreference, onModelChange, onModelSettings, onJump, renderAnswer }) {
   const [turns, setTurns] = useState(null);
   const [retryLoad, setRetryLoad] = useState(0);
@@ -126,6 +126,9 @@ export function AgentPanel({ active, paper, page, ready, incoming, readPages, pr
   const [pending, setPending] = useState(null);
   const [issue, setIssue] = useState('');
   const conversation = useRef(null);
+  const splitHandle = useRef(null);
+  const splitDrag = useRef(null);
+  const feedId = useId();
   const follow = useRef(true);
   const running = useRef(null);
   const lastIncoming = useRef(null);
@@ -135,6 +138,41 @@ export function AgentPanel({ active, paper, page, ready, incoming, readPages, pr
   const model = override ? modelPreference : defaultModel;
   const modelEntry = override || findModel(defaultModel);
   const canSend = ready && turns !== null && !pending && Boolean(modelEntry);
+
+  const splitMetrics = (handle) => {
+    const dimension = splitSideBySide ? 'offsetWidth' : 'offsetHeight';
+    const compose = handle.nextElementSibling;
+    const size = compose[dimension];
+    const total = size + handle.previousElementSibling[dimension];
+    const minimum = splitSideBySide ? 180
+      : compose.querySelector('.elr-agent-actions').offsetHeight + 42 + compose.offsetHeight - compose.clientHeight
+        + parseFloat(getComputedStyle(compose).paddingBottom) + 6;
+    const max = Math.max(0, total - (splitSideBySide ? 112 : 48));
+    return { size, total, min: Math.min(minimum, max), max };
+  };
+
+  const setComposeSize = (handle, size, { min, max }) => {
+    const pixels = Math.round(Math.max(min, Math.min(max, size)));
+    handle.parentElement.style.setProperty(splitSideBySide ? '--elr-agent-compose-width' : '--elr-agent-compose-height',
+      `min(${pixels}px, max(0px, calc(100% - ${splitSideBySide ? 122 : 58}px)))`);
+  };
+
+  useEffect(() => {
+    const handle = splitHandle.current;
+    if (!handle) return;
+    const sync = () => {
+      const feed = handle.previousElementSibling;
+      const compose = handle.nextElementSibling;
+      const dimension = splitSideBySide ? 'offsetWidth' : 'offsetHeight';
+      const total = feed[dimension] + compose[dimension];
+      if (total) handle.setAttribute('aria-valuenow', String(Math.round(feed[dimension] / total * 100)));
+    };
+    const observer = new ResizeObserver(sync);
+    observer.observe(handle.previousElementSibling);
+    observer.observe(handle.nextElementSibling);
+    sync();
+    return () => { observer.disconnect(); splitDrag.current = null; };
+  }, [splitSideBySide]);
 
   useEffect(() => {
     if (!active || turns !== null) return;
@@ -223,32 +261,66 @@ export function AgentPanel({ active, paper, page, ready, incoming, readPages, pr
 
   const send = (event) => { event.preventDefault(); ask(question, scope); };
   return <section className="elr-agent-slot" hidden={!active} aria-label="阅读助手">
-    <div className="elr-agent-feed" ref={conversation}
-      onScroll={(event) => {
-        const feed = event.currentTarget;
-        follow.current = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 72;
-      }}>
-      {turns?.length === 0 && !pending &&
-        <EmptyState className="elr-agent-feed-empty" size="card" icon="chat" title="还没有对话记录" />}
-      {turns === null && !issue && <EmptySkeleton variant="chat" rows={3} label="正在读取对话…" />}
-      {turns?.map((turn) => <article className="elr-agent-turn" key={turn.id}>
-        <div className="elr-agent-question">{turn.question}</div>
-        {turn.quotes.length > 0 && <details className="elr-agent-sources elr-agent-sent-quotes">
-          <summary>提问选段 · {turn.quotes.length}</summary>
-          <QuoteList quotes={turn.quotes} onJump={onJump} />
-        </details>}
-        <Answer turn={turn} onJump={onJump} renderAnswer={renderAnswer} />
-      </article>)}
-      {pending && <article className="elr-agent-turn" aria-busy="true">
-        <div className="elr-agent-question">{pending.question}</div>
-        <div className="elr-agent-meta" role="status">{phases[pending.phase]}</div>
-        {pending.text && <div className="elr-agent-stream">{pending.text}</div>}
-      </article>}
-      {issue && (turns === null ? (
-        <EmptyState size="card" icon="alert" title="无法读取对话记录"
-          primaryAction={{ label: '重试', retry: true, onClick: () => { setIssue(''); setRetryLoad((attempt) => attempt + 1); } }} />
-      ) : <div className="elr-agent-error" role="alert">{issue}</div>)}
+    <div className="elr-agent-feed-frame">
+      <div id={feedId} className="elr-agent-feed" ref={conversation}
+        onScroll={(event) => {
+          const feed = event.currentTarget;
+          follow.current = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 72;
+        }}>
+        {turns?.length === 0 && !pending &&
+          <EmptyState className="elr-agent-feed-empty" size="card" icon="chat" title="还没有对话记录" />}
+        {turns === null && !issue && <EmptySkeleton variant="chat" rows={3} label="正在读取对话…" />}
+        {turns?.map((turn) => <article className="elr-agent-turn" key={turn.id}>
+          <div className="elr-agent-question">{turn.question}</div>
+          {turn.quotes.length > 0 && <details className="elr-agent-sources elr-agent-sent-quotes">
+            <summary>提问选段 · {turn.quotes.length}</summary>
+            <QuoteList quotes={turn.quotes} onJump={onJump} />
+          </details>}
+          <Answer turn={turn} onJump={onJump} renderAnswer={renderAnswer} />
+        </article>)}
+        {pending && <article className="elr-agent-turn" aria-busy="true">
+          <div className="elr-agent-question">{pending.question}</div>
+          <div className="elr-agent-meta" role="status">{phases[pending.phase]}</div>
+          {pending.text && <div className="elr-agent-stream">{pending.text}</div>}
+        </article>}
+        {issue && (turns === null ? (
+          <EmptyState size="card" icon="alert" title="无法读取对话记录"
+            primaryAction={{ label: '重试', retry: true, onClick: () => { setIssue(''); setRetryLoad((attempt) => attempt + 1); } }} />
+        ) : <div className="elr-agent-error" role="alert">{issue}</div>)}
+      </div>
+      {pending && pending.phase !== 'stopping' && <span className="elr-card-beam" aria-hidden="true" />}
     </div>
+    <div ref={splitHandle} className="elr-agent-split" role="separator" tabIndex={0}
+      aria-label="调整回答区和输入区大小" aria-controls={feedId}
+      aria-orientation={splitSideBySide ? 'vertical' : 'horizontal'}
+      aria-valuemin={0} aria-valuemax={100}
+      onPointerDown={(event) => {
+        if (event.button !== 0 || splitDrag.current) return;
+        const handle = event.currentTarget;
+        splitDrag.current = { ...splitMetrics(handle), id: event.pointerId,
+          origin: splitSideBySide ? event.clientX : event.clientY };
+        handle.focus({ preventScroll: true });
+        handle.setPointerCapture(event.pointerId);
+        event.preventDefault();
+      }}
+      onPointerMove={(event) => {
+        const drag = splitDrag.current;
+        if (drag?.id !== event.pointerId) return;
+        const point = splitSideBySide ? event.clientX : event.clientY;
+        setComposeSize(event.currentTarget, drag.size + drag.origin - point, drag);
+      }}
+      onLostPointerCapture={(event) => {
+        if (splitDrag.current?.id === event.pointerId) splitDrag.current = null;
+      }}
+      onKeyDown={(event) => {
+        const [back, forward] = splitSideBySide ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
+        if (splitDrag.current || ![back, forward, 'Home', 'End'].includes(event.key)) return;
+        const metrics = splitMetrics(event.currentTarget);
+        const delta = (event.key === back ? 1 : -1) * (event.shiftKey ? 32 : 12);
+        const size = event.key === 'Home' ? metrics.max : event.key === 'End' ? metrics.min : metrics.size + delta;
+        event.preventDefault();
+        setComposeSize(event.currentTarget, size, metrics);
+      }} />
     <form className="elr-agent-compose" onSubmit={send}>
       {quotes.length > 0 && <QuoteList quotes={quotes} onJump={onJump}
         onRemove={(index) => setQuotes((previous) => previous.filter((_, i) => i !== index))} />}
@@ -266,7 +338,7 @@ export function AgentPanel({ active, paper, page, ready, incoming, readPages, pr
           <button type="button" aria-pressed={scope === 'paper'} onClick={() => setScope('paper')}>全文</button>
           <button type="button" aria-pressed={scope === 'page'} onClick={() => setScope('page')}>当前页</button>
         </div>
-        <button type="button" className="elr-btn" disabled={!canSend}
+        <button type="button" className="elr-btn elr-agent-summarize" disabled={!canSend}
           onClick={() => ask('请总结当前页的主要内容，并保留关键术语和数据。', 'page')}>总结本页</button>
         <div className="elr-agent-send">
           <AgentModelMenu providers={providers} model={model} entry={modelEntry} custom={Boolean(override)}

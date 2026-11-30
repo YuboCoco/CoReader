@@ -1,0 +1,45 @@
+@supports (mask-composite: exclude) and (width: 1cqmax) {
+  .elr-card-beam {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    box-sizing: border-box;
+    overflow: hidden;
+    padding: 2px;
+    border-radius: calc(var(--elr-sec-radius, 15px) - 1px);
+    container-type: size;
+    pointer-events: none;
+    mask-image: linear-gradient(#000, #000), linear-gradient(#000, #000);
+    mask-clip: content-box, border-box;
+    mask-composite: exclude;
+  }
+
+  .elr-card-beam::before {
+    content: '';
+    position: absolute;
+    inset: 50% auto auto 50%;
+    /* A square this wide covers the diagonal at every angle. */
+    width: 144cqmax;
+    aspect-ratio: 1;
+    background: conic-gradient(transparent 0 65%,
+      color-mix(in srgb, var(--dsw-alias-brand-primary) 38%, transparent) 84%,
+      var(--dsw-alias-brand-primary) 97%,
+      color-mix(in srgb, var(--dsw-alias-brand-primary) 82%, white) 99%,
+      transparent);
+    translate: -50% -50%;
+    rotate: .125turn;
+    animation: elr-card-beam-turn 4000ms linear infinite;
+  }
+
+  .elr-sec:is(.dragging, [data-elr-lift-source]) .elr-card-beam::before {
+    animation-play-state: paused;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .elr-card-beam::before { animation: none; }
+  }
+}
+
+@keyframes elr-card-beam-turn {
+  to { rotate: 1.125turn; }
+}
