@@ -67,7 +67,20 @@ function readReleaseRedirect(request, signal) {
   });
 }
 
-export async function findAppUpdateDetails(currentVersion, { fetcher, request, signal, timeout = 6500 }) {
+export function standardReleaseAssets(version) {
+  const parts = versionParts(version);
+  if (!parts) return [];
+  const normalized = parts.join('.');
+  const base = `${downloadBase}v${normalized}/`;
+  return [
+    `CoReader-${normalized}-Setup-win-x64.exe`,
+    `CoReader-${normalized}-win-x64.zip`,
+    `CoReader-${normalized}-mac-arm64.zip`,
+    `CoReader-${normalized}-mac-x64.zip`,
+  ].map((name) => ({ name, url: base + name, size: 0 }));
+}
+
+export async function findAppUpdateDetails(currentVersion, { fetcher, request, signal, timeout = 10000 }) {
   const current = versionParts(currentVersion);
   if (!current) return null;
 
@@ -106,7 +119,8 @@ export async function findAppUpdateDetails(currentVersion, { fetcher, request, s
     const url = await updateStep(signal, timeout, (requestSignal) => readReleaseRedirect(request, requestSignal));
     const latest = typeof url === 'string' && url.startsWith(tagBase) ? versionParts(url.slice(tagBase.length)) : null;
     if (!latest) throw new Error('Unexpected GitHub release redirect');
-    return isNewerVersion(latest, current) ? { version: latest.join('.'), url, notes: '', assets: [] } : null;
+    const version = latest.join('.');
+    return isNewerVersion(latest, current) ? { version, url, notes: '', assets: standardReleaseAssets(version) } : null;
   } catch (error) {
     signal.throwIfAborted();
     throw new AggregateError([apiError, error], 'GitHub release check failed');
@@ -154,24 +168,25 @@ export function createUpdateChecker(currentVersion, { reloadProxy, fetcher, requ
   };
 }
 
-export function selectUpdateAsset(assets, { platform = process.platform, arch = process.arch, isInstaller = false } = {}) {
-  if (!Array.isArray(assets) || !assets.length) return null;
+export function selectUpdateAsset(assets, { platform = process.platform, arch = process.arch, isInstaller = false, version = '' } = {}) {
+  const list = Array.isArray(assets) && assets.length ? assets : standardReleaseAssets(version);
+  if (!list.length) return null;
   if (platform === 'win32') {
     if (isInstaller) {
-      const exe = assets.find((a) => /-Setup-win-x64\.exe$/i.test(a.name));
+      const exe = list.find((a) => /-Setup-win-x64\.exe$/i.test(a.name));
       if (exe) return { ...exe, kind: 'win-installer' };
     }
-    const zip = assets.find((a) => /-win-x64\.zip$/i.test(a.name));
+    const zip = list.find((a) => /-win-x64\.zip$/i.test(a.name));
     if (zip) return { ...zip, kind: 'win-zip' };
     if (!isInstaller) {
-      const exe = assets.find((a) => /-Setup-win-x64\.exe$/i.test(a.name));
+      const exe = list.find((a) => /-Setup-win-x64\.exe$/i.test(a.name));
       if (exe) return { ...exe, kind: 'win-installer' };
     }
     return null;
   }
   if (platform === 'darwin') {
     const pattern = arch === 'arm64' ? /-mac-arm64\.zip$/i : /-mac-x64\.zip$/i;
-    const zip = assets.find((a) => pattern.test(a.name));
+    const zip = list.find((a) => pattern.test(a.name));
     return zip ? { ...zip, kind: 'mac-zip' } : null;
   }
   return null;

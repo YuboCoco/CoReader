@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { createUpdateChecker, findAppUpdateDetails, selectUpdateAsset, updateCheckMessage } from '../src/app-updates.mjs';
+import { createUpdateChecker, findAppUpdateDetails, selectUpdateAsset, standardReleaseAssets, updateCheckMessage } from '../src/app-updates.mjs';
 
 const stableTag = 'https://github.com/YuboCoco/CoReader/releases/tag/';
 const publishedRelease = stableTag + 'v0.1.10';
@@ -28,7 +28,8 @@ test('reads the public latest redirect without following it and compares version
       return redirectTo(publishedRelease)();
     },
   });
-  assert.deepEqual(update, { version: '0.1.10', url: publishedRelease, notes: '', assets: [] });
+  assert.deepEqual(update, { version: '0.1.10', url: publishedRelease, notes: '', assets: standardReleaseAssets('0.1.10') });
+  assert.equal(selectUpdateAsset([], { platform: 'win32', isInstaller: true, version: '0.1.10' }).kind, 'win-installer');
 });
 
 test('ignores equal and older versions and rejects redirects outside this repository’s stable tags', async () => {
@@ -87,7 +88,8 @@ test('findAppUpdateDetails parses release notes and assets from GitHub API and f
   const fallback = await findAppUpdateDetails('0.1.6', {
     signal, fetcher: unavailableApi, request: redirectTo(stableTag + 'v0.1.7'),
   });
-  assert.deepEqual(fallback, { version: '0.1.7', url: stableTag + 'v0.1.7', notes: '', assets: [] });
+  assert.deepEqual(fallback, { version: '0.1.7', url: stableTag + 'v0.1.7', notes: '', assets: standardReleaseAssets('0.1.7') });
+  assert.equal(selectUpdateAsset(fallback.assets, { platform: 'darwin', arch: 'arm64' }).name, 'CoReader-0.1.7-mac-arm64.zip');
 });
 
 test('a stalled API leaves a fresh budget for the release redirect', async () => {

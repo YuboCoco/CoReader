@@ -1093,6 +1093,7 @@ function attachActions() {
       platform: process.platform,
       arch: process.arch,
       isInstaller,
+      version: updateInfo?.version,
     });
     if (!asset) {
       return { started: false, reason: 'no-asset', message: '未找到适配当前系统的安装包，请前往 Release 页面手动下载。' };
