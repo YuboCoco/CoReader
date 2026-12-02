@@ -38,6 +38,26 @@
 
 .elr-startup.is-static .elr-startup-static { visibility: visible; }
 
+.elr-startup[hidden] { display: none; }
+
+.elr-startup-message {
+  padding: 24px;
+  color: CanvasText;
+  text-align: center;
+}
+
+.elr-startup-message h1 { margin: 0; font-size: 1.25rem; }
+.elr-startup-message p { margin: 12px 0 20px; }
+.elr-startup-message button {
+  padding: 8px 16px;
+  border: 1px solid ButtonText;
+  border-radius: 8px;
+  color: ButtonText;
+  background: ButtonFace;
+  font: inherit;
+  cursor: pointer;
+}
+
 @media (prefers-color-scheme: dark) {
   .elr-startup {
     background: radial-gradient(ellipse at 48% 46%, #25364b, transparent 67%), #1b2028;

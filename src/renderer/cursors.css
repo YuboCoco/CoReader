@@ -24,6 +24,7 @@
   .elr-tab:not(:disabled),
   .elr-card-control:not(:disabled),
   .elr-card-toggle,
+  .elr-card-head-action,
   .elr-card-menu-row,
   .elr-menu-item,
   .elr-settings-row,
@@ -89,6 +90,7 @@
 
 :root[data-elr-cursors="glass"] :is(
   .card-ring-stage,
+  .elr-card-drag-grip,
   .elr-popup-head,
   .elr-note-bubble .elr-popup-head,
   .elr-clock-card.is-chrome-hidden .elr-clock-digital,
@@ -99,13 +101,13 @@
 
 :root[data-elr-cursors="glass"] :is(
   .card-ring-stage:active,
-  .elr-card-toggle:active,
+  .elr-card-drag-grip:active,
   .elr-popup-head:active,
   .elr-clock-card.is-direct-dragging .elr-clock-digital,
   .elr-clock-card.is-direct-dragging .elr-clock-analog
 ),
 :root[data-elr-cursors="glass"] body.elr-card-dragging,
-:root[data-elr-cursors="glass"] body.elr-card-dragging * {
+:root[data-elr-cursors="glass"] .elr-card-drag-shield {
   cursor: var(--elr-cur-grabbing) !important;
 }
 

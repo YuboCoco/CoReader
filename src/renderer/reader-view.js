@@ -1,7 +1,11 @@
 // The reader surface comes from the English Literature Reader plug-in.
 // Native Windows storage and model requests are provided by desktop-runtime.js.
 import React from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
+import { NotesPanel } from './notes-panel.jsx';
+import { CARD_CAPSULE_WIDTH, CARD_CAPSULE_HEIGHT, CARD_MERGE_DELAY, normalizeDockRows, placeInDock, normalizeCardGroups,
+  planDockedSplit, planFloatingSplit } from './card-workspace.mjs';
+import './card-workspace.css';
 import { getBingWallpaperState, isBingFavorited, subscribeBingWallpaper, toggleBingFavorite } from './bing-wallpaper.mjs';
 import ChevronDown from 'kubai-icons-react/icons/chevron-down';
 import ChevronLeft from 'kubai-icons-react/icons/chevron-left';
@@ -83,23 +87,27 @@ const loadPaperPlanning = () => import('../paper-planning.js');
 
 const SIDE_READER_MIN_W = 360;
 const PANE_DIVIDER_SIZE = 8;
+
 const ANALYSIS_CARD_KEYS = ['summary', 'references', 'figure', 'agent'];
-const CARD_KEYS = ['selection', 'recent', 'terms', 'marks', ...ANALYSIS_CARD_KEYS, 'album', 'ambient', 'clock'];
+const CARD_KEYS = ['selection', 'recent', 'terms', 'marks', 'notes', ...ANALYSIS_CARD_KEYS, 'album', 'ambient', 'clock'];
 const CUSTOM_CARD_LAYOUT_LIMIT = 3;
 const CARD_HEADER_HEIGHT = 54;
-const CARD_DRAG_FLOAT_SCALE = 0.92;
 const CARD_MIN_H = 272;
-const SIDE_CARD_MIN_W = 392;
+const CARD_MIN_HEIGHT_REDUCTION = 30;
+const CARD_HEIGHT_MARGIN = 24;
+const SIDE_CARD_MIN_W = 376;
 const CARD_GRID_PADDING = 10;
 const CARD_GRID_GAP = 10;
-const SIDE_MIN = SIDE_CARD_MIN_W + CARD_GRID_PADDING * 2 + 16;
-const SIDE_DEFAULT = SIDE_MIN;
-const SIDE_DUAL_MIN = SIDE_CARD_MIN_W * 2 + CARD_GRID_PADDING * 2 + CARD_GRID_GAP + 16;
+const SIDE_SCROLLBAR_RESERVE = 10;
+const SIDE_MIN = SIDE_CARD_MIN_W + CARD_GRID_PADDING * 2 + SIDE_SCROLLBAR_RESERVE;
+const SIDE_DEFAULT = 428;
+const SIDE_DUAL_MIN = SIDE_MIN + SIDE_CARD_MIN_W + CARD_GRID_GAP;
+const SIDE_DUAL_DEFAULT = 830;
 const SIDE_READER_SHARE = .3;
 const CARD_FONT_MIN = 11;
 const CARD_FONT_DEFAULT = 13;
 const CARD_FONT_MAX = 24;
-const AGENT_CARD_MIN_H = 320;
+const EDITOR_CARD_MIN_H = 320;
 const BOTTOM_COMPACT_CARD_WIDTH = 248;
 const CARD_DOCK_BOTTOM_GAP = 14;
 const BOTTOM_DOCK_HEAD_H = 38;
@@ -424,11 +432,11 @@ const DEFAULT_SHARED = {
   selectionSplit: 96 / (96 + 150),
   selectionWidthSplit: 0.5,
   selectionCardOpen: true,
-  recentOpen: true, marksOpen: true, termsOpen: true,
+  recentOpen: true, marksOpen: true, termsOpen: true, notesOpen: true,
   analysisOpen: Object.fromEntries(ANALYSIS_CARD_KEYS.map((key) => [key, true])),
   cardFont: CARD_FONT_DEFAULT,
   agentModel: null,
-  sideWidth: SIDE_DEFAULT, dualSideWidth: SIDE_DUAL_MIN, sideHeight: SIDE_H_DEFAULT, dock: 'right', sideDock: 'right',
+  sideWidth: SIDE_DEFAULT, dualSideWidth: SIDE_DUAL_DEFAULT, sideHeight: SIDE_H_DEFAULT, dock: 'right', sideDock: 'right',
   panMode: false,
   // (v19 #4) Pages across: 0 = one page, 1 = two pages, 2 = three pages. It used
   // to be a boolean; a number keeps the old value readable (see the migration
@@ -472,7 +480,7 @@ const DEFAULT_SHARED = {
   // separate list from `sectionOrder` on purpose: order must survive a card
   // being closed and reopened, otherwise reopening would silently move it to
   // the end of the column.
-  cards: ['clock', 'summary', 'album', 'agent', 'ambient'],
+  cards: ['clock', 'summary', 'album', 'agent', 'ambient', 'notes'],
   albumOpen: true,
   albumFolder: '',
   albumImages: [],
@@ -504,6 +512,8 @@ const DEFAULT_SHARED = {
   // When two columns are enabled, this records the user's chosen column for
   // each card. Missing entries use the stable alternating layout.
   featureCardColumns: { clock: 0, summary: 0, album: 0, agent: 1, ambient: 1 },
+  dockRows: null,
+  cardGroups: {},
   // (v38) Per-card heights, only meaningful in the RIGHT dock, where the cards
   // are stacked and share the column's height (v37). A missing key means "take an
   // even share", which is the v37 behaviour, so an untouched column looks exactly
@@ -511,7 +521,7 @@ const DEFAULT_SHARED = {
   cardHeights: {},
   customCardLayouts: Array(CUSTOM_CARD_LAYOUT_LIMIT).fill(null),
 };
-const CARD_OPEN_FIELDS = { selection: 'selectionCardOpen', recent: 'recentOpen', terms: 'termsOpen', marks: 'marksOpen', album: 'albumOpen', ambient: 'ambientOpen', clock: 'clockOpen' };
+const CARD_OPEN_FIELDS = { selection: 'selectionCardOpen', recent: 'recentOpen', terms: 'termsOpen', marks: 'marksOpen', notes: 'notesOpen', album: 'albumOpen', ambient: 'ambientOpen', clock: 'clockOpen' };
 function cardOpenPatch(state, keys, open) {
   const patch = {};
   for (const key of keys) {
@@ -522,9 +532,9 @@ function cardOpenPatch(state, keys, open) {
   return patch;
 }
 const CARD_LAYOUT_FIELDS = [
-  'dock', 'sideDock', 'sectionOrder', 'cards', 'floatingCards', 'cardWidths', 'cardHeights', 'featureColumns', 'featureCardColumns',
+  'dock', 'sideDock', 'sectionOrder', 'cards', 'floatingCards', 'cardWidths', 'cardHeights', 'featureColumns', 'featureCardColumns', 'dockRows', 'cardGroups',
   'sideWidth', 'dualSideWidth', 'sideHeight', 'sideTopWidth', 'sideTopHeight', 'selectionSplit', 'selectionWidthSplit',
-  'selectionCardOpen', 'recentOpen', 'termsOpen', 'marksOpen', 'albumOpen', 'ambientOpen', 'clockOpen', 'analysisOpen',
+  'selectionCardOpen', 'recentOpen', 'termsOpen', 'marksOpen', 'notesOpen', 'albumOpen', 'ambientOpen', 'clockOpen', 'analysisOpen',
 ];
 
 const snapshotCardLayout = (state) => Object.fromEntries(CARD_LAYOUT_FIELDS.map((key) => [key, state[key] ?? DEFAULT_SHARED[key]]));
@@ -683,7 +693,7 @@ if (!['summary', 'references', 'figure', 'agent'].includes(shared.analysisTab)) 
     const knownH = CARD_KEYS;
     for (let i = 0; i < knownH.length; i++) {
       const px = Number(rawH[knownH[i]]);
-      if (Number.isFinite(px) && px > 0) heights[knownH[i]] = Math.max(CARD_MIN_H, Math.round(px));
+      if (Number.isFinite(px) && px > 0) heights[knownH[i]] = Math.max(CARD_CAPSULE_HEIGHT, Math.round(px));
     }
   }
   shared.cardHeights = heights;
@@ -980,9 +990,10 @@ const CSS = [
   '.elr-card-dock-target > .elr-side-body { background-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, transparent); }',
   // (v31 #2) The floating clone that follows the pointer while reordering.
   // It is portalled to <body>, positioned fixed, and never receives events.
-  '.elr-drag-ghost { position: fixed; inset: 0 auto auto 0; z-index: 200; pointer-events: none; box-sizing: border-box; display: grid; place-items: center; padding: 6px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--radius-lg, 15px); color: var(--dsw-alias-label-primary); background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 82%, transparent); backdrop-filter: blur(16px) saturate(1.4); -webkit-backdrop-filter: blur(16px) saturate(1.4); box-shadow: 0 10px 26px rgb(10 18 30 / .20), var(--elr-frosted-rim); overflow: hidden; will-change: translate, transform, opacity; contain: layout style paint; transition: width 160ms var(--ease-out), height 160ms var(--ease-out); }',
+  '.elr-drag-ghost { position: fixed; inset: 0 auto auto 0; z-index: 200; pointer-events: none; box-sizing: border-box; display: grid; place-items: center; padding: 6px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--radius-lg, 15px); color: var(--dsw-alias-label-primary); background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 82%, transparent); backdrop-filter: blur(16px) saturate(1.4); -webkit-backdrop-filter: blur(16px) saturate(1.4); box-shadow: 0 10px 26px rgb(10 18 30 / .20), var(--elr-frosted-rim); overflow: hidden; transform: translate(-50%, -50%); will-change: translate, transform, opacity; contain: layout style paint; transition: width 160ms var(--ease-out), height 160ms var(--ease-out); }',
   '.elr-drag-ghost[data-elr-lifting] { visibility: hidden; transition: none; }',
-  '.elr-sec[data-elr-lift-source], .elr-sec[data-elr-lift-source] * { visibility: hidden !important; }',
+  '.elr-sec[data-elr-lift-source] { opacity: 0 !important; pointer-events: none; }',
+  '.elr-card-drag-shield { position: fixed; inset: 0; z-index: 198; cursor: grabbing; user-select: none; }',
   '.elr-drag-ghost-label { max-width: 100%; max-height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 650; }',
   '.elr-drag-ghost.is-vertical .elr-drag-ghost-label { writing-mode: vertical-rl; }',
   'body.elr-card-dragging, body.elr-card-dragging .elr-view { cursor: grabbing; }',
@@ -1027,7 +1038,6 @@ const CSS = [
   '.elr-card-tile-state { flex: 0 0 auto; width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700; }',
   '.elr-card-tile.is-on .elr-card-tile-state { background: var(--dsw-alias-brand-primary); color: #fff; }',
   '.elr-card-tile.is-off .elr-card-tile-state { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); border: 1px solid var(--dsw-alias-border-l2); }',
-  '.elr-card-tile-desc { font-size: 10.5px; line-height: 1.35; color: var(--dsw-alias-label-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
   '.elr-card-menu-empty { padding: 8px 10px; border-radius: 8px; border: 1px dashed var(--dsw-alias-border-l1); color: var(--dsw-alias-label-secondary); font-size: 11px; text-align: center; }',
   '.elr-card-none { padding: 14px 12px; color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 1.6; text-align: center; }',
   // A closed card's × never inherits the card header's click-to-collapse.
@@ -1497,8 +1507,6 @@ const CSS = [
   // laid out side by side.
   '.elr-body.dock-bottom .elr-side-top > .elr-col-head.elr-card-head { display: flex; flex: 0 0 auto; box-sizing: border-box; padding: 4px 10px 6px; border-bottom: none; }',
   '.elr-body.dock-bottom [data-elr-docked-card] > :first-child { flex-direction: row; min-width: 0; }',
-  '.elr-body.dock-bottom [data-elr-docked-card] .elr-function-head { flex: 0 0 ' + (CARD_HEADER_HEIGHT - 2) + 'px; height: auto; min-height: 0; padding: 6px; }',
-  '.elr-body.dock-bottom [data-elr-docked-card] .elr-card-toggle { width: 100%; height: 100%; padding: 6px; }',
   '.elr-body.dock-bottom [data-elr-docked-card] .elr-card-label { writing-mode: vertical-rl; }',
   // (v32b #2) The per-card width handles. They exist in BOTH docks — the right
   // dock treats them as "resize the card column", the bottom dock as "resize
@@ -1729,7 +1737,7 @@ const CSS = [
   '.elr-album-card.has-photos .elr-function-head { position: absolute; inset: 0 0 auto 0; background: linear-gradient(180deg, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 92%, transparent) 0%, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 62%, transparent) 72%, transparent 100%); }',
   '.elr-album-card.has-photos.is-head-hidden .elr-function-head { transform: translateY(-100%); opacity: 0; pointer-events: none; transition-timing-function: var(--ease-in); }',
   '.elr-body.dock-bottom [data-elr-docked-card="album"] > .elr-album-card { flex-direction: row; }',
-  '.elr-body.dock-bottom [data-elr-docked-card="album"] > .elr-album-card.has-photos .elr-function-head { inset: 0 auto 0 0; width: ' + (CARD_HEADER_HEIGHT - 2) + 'px; height: auto; min-height: 0; background: linear-gradient(90deg, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 88%, transparent) 0%, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 52%, transparent) 72%, transparent 100%); }',
+  '.elr-body.dock-bottom [data-elr-docked-card="album"] > .elr-album-card.has-photos .elr-function-head { inset: 0 auto 0 0; width: var(--elr-bottom-card-head-width); height: auto; min-height: 0; background: linear-gradient(90deg, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 88%, transparent) 0%, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 52%, transparent) 72%, transparent 100%); }',
   '.elr-body.dock-bottom [data-elr-docked-card="album"] > .elr-album-card.has-photos.is-head-hidden .elr-function-head { transform: translateX(-100%); }',
   '.elr-body.dock-bottom [data-elr-docked-card="album"] > .elr-album-card.has-photos:not(.is-head-hidden) .elr-album-hud { left: ' + (CARD_HEADER_HEIGHT + 4) + 'px; }',
   '.elr-settings-range { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }',
@@ -1909,6 +1917,13 @@ const CSS = [
   '.elr-clock-progress > span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, transparent), var(--dsw-alias-brand-primary)); transition: width 320ms var(--ease-out); }',
   '.elr-clock-analog { display: flex; flex-direction: column; align-items: center; gap: 6px; }',
   '.elr-clock-dial { width: 116px; height: 116px; border-radius: 50%; background: radial-gradient(circle at 30% 25%, rgb(255 255 255 / .30), transparent 64%), color-mix(in srgb, var(--dsw-alias-bg-layer-1) 44%, transparent); border: 1px solid color-mix(in srgb, var(--dsw-alias-border-l2) 55%, rgb(255 255 255 / .36)); box-shadow: inset 0 1px 0 rgb(255 255 255 / .42), inset 0 -2px 8px rgb(10 18 30 / .08), 0 6px 16px rgb(10 18 30 / .10); }',
+  '.elr-clock-card.is-chrome-hidden { --elr-clock-outline: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 92%, transparent); --elr-clock-ink: var(--dsw-alias-label-primary); --elr-clock-hand-accent: color-mix(in srgb, var(--dsw-alias-brand-primary) 66%, var(--elr-clock-ink)); }',
+  '.elr-clock-card.is-chrome-hidden .elr-clock-hhmm { color: var(--elr-clock-ink); -webkit-text-stroke: 1.6px var(--elr-clock-outline); paint-order: stroke fill; text-shadow: 0 2px 6px rgb(0 0 0 / .34); }',
+  '.elr-clock-card.is-chrome-hidden :is(.elr-clock-date, .elr-clock-sec, .elr-clock-ampm) { color: var(--elr-clock-ink); background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 76%, transparent); text-shadow: 0 1px 2px var(--elr-clock-outline); }',
+  '.elr-clock-card.is-chrome-hidden .elr-clock-ampm { padding: 3px 5px; border-radius: 999px; }',
+  '.elr-clock-card.is-chrome-hidden .elr-clock-dial { color: var(--elr-clock-ink); background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 82%, transparent); border-color: var(--dsw-alias-border-l2); box-shadow: inset 0 1px 0 rgb(255 255 255 / .36), 0 2px 8px rgb(0 0 0 / .28); }',
+  '.elr-clock-card :is(.elr-clock-digital, .elr-clock-analog):focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 3px; }',
+  '@media (forced-colors: active) { .elr-clock-card.is-chrome-hidden :is(.elr-clock-hhmm, .elr-clock-date, .elr-clock-sec, .elr-clock-ampm) { -webkit-text-stroke: 0; text-shadow: none; } .elr-clock-card.is-chrome-hidden .elr-clock-dial { --elr-clock-hand-accent: CanvasText; } }',
   '.elr-clock-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 5px; }',
   '.elr-clock-pill { padding: 3px 9px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--dsw-alias-border-l1) 75%, rgb(255 255 255 / .22)); background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 52%, transparent); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; cursor: pointer; transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out); }',
   '.elr-clock-pill:hover { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l2); }',
@@ -1957,7 +1972,6 @@ const CSS = [
   '.elr-body.dock-bottom .elr-feature-column > [data-elr-docked-card] { min-height: 0; }',
   '.elr-body.dock-bottom .elr-feature-column > .elr-sec.is-compact:not(.is-collapsed) { width: ' + BOTTOM_COMPACT_CARD_WIDTH + 'px; min-width: 0; }',
   '.elr-body:not(.dock-bottom) .elr-feature-column > .elr-sec.is-compact:not(.is-collapsed) { height: calc-size(auto, size * 1.5); }',
-  '.elr-body:not(.dock-bottom) [data-elr-docked-card="agent"]:not(.is-collapsed), [data-elr-floating-card="agent"].is-open { min-height: ' + AGENT_CARD_MIN_H + 'px; }',
   '.elr-sec.is-compact .elr-out-empty { padding: 6px var(--elr-card-content-gap); }',
   '.elr-sec.is-compact .elr-selection-panes { flex: 0 0 auto; grid-template: auto / minmax(0,1fr); min-height: 0; }',
   '.elr-sec.is-compact .elr-selection-panes > :first-child { grid-row: auto; grid-template-rows: auto max(30px, calc(var(--elr-selection-text-size, 12px) * 1.6 + 12px)); }',
@@ -2413,15 +2427,87 @@ function frameWriter(paint) {
 // hit test per frame on top of the layout the drag already forces.
 const GESTURE_CLASS = 'elr-gesturing';
 let gestureDepth = 0;
-function gestureStart() {
+function gestureStart(styleWorkspace = true) {
   gestureDepth += 1;
-  try { document.body.classList.add(GESTURE_CLASS); } catch (_) {}
+  if (styleWorkspace) document.body.classList.add(GESTURE_CLASS);
 }
 function gestureEnd() {
   gestureDepth = Math.max(0, gestureDepth - 1);
   if (gestureDepth > 0) return;
-  try { document.body.classList.remove(GESTURE_CLASS); } catch (_) {}
+  if (document.body.classList.contains(GESTURE_CLASS)) document.body.classList.remove(GESTURE_CLASS);
   try { document.dispatchEvent(new CustomEvent('reader-gesture-end')); } catch (_) {}
+}
+
+function startCardPointerGesture(host) {
+  const shield = document.createElement('div');
+  shield.id = 'elr-card-drag-shield';
+  shield.className = 'elr-card-drag-shield';
+  shield.setAttribute('aria-hidden', 'true');
+  (host || document.body).appendChild(shield);
+  gestureStart(false);
+  return () => {
+    shield.remove();
+    gestureEnd();
+  };
+}
+
+function cardPreviewMaterial(source, style = getComputedStyle(source)) {
+  const rim = getComputedStyle(source, '::after').boxShadow;
+  const shadows = [style.boxShadow, rim].filter((value) => value && value !== 'none');
+  if (!shadows.some((value) => value.includes('inset'))
+    && !matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)').matches) {
+    const light = style.getPropertyValue('--elr-glass-rim-light').trim() || 'rgb(255 255 255 / .45)';
+    const shade = style.getPropertyValue('--elr-glass-rim-shade').trim() || 'rgb(12 20 34 / .12)';
+    shadows.push('inset 0 0 0 1px color-mix(in srgb, ' + light + ' 35%, ' + shade + ')',
+      'inset 0 1px 1px color-mix(in srgb, ' + light + ' 35%, transparent)');
+  }
+  return {
+    background: style.background,
+    borderColor: style.borderColor,
+    boxShadow: shadows.join(', ') || 'none',
+    color: style.color,
+    backdropFilter: 'none',
+    WebkitBackdropFilter: 'none',
+  };
+}
+
+function createCardDragShell(host, box, radius, material, title) {
+  const shell = document.createElement('div');
+  shell.className = 'elr-card-drag-shell';
+  shell.setAttribute('aria-hidden', 'true');
+  const { '--elr-card-grip-accent': gripAccent, ...surface } = material;
+  Object.assign(shell.style, {
+    left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px',
+    borderRadius: radius, ...surface,
+  });
+  if (gripAccent) shell.style.setProperty('--elr-card-grip-accent', gripAccent);
+  const label = document.createElement('span');
+  label.className = 'elr-card-shrink-title';
+  label.textContent = title;
+  shell.appendChild(label);
+  (host || document.body).appendChild(shell);
+  return shell;
+}
+
+function cardTitlePosition(card, box) {
+  const label = card.querySelector('.elr-card-shrink-title, .elr-drag-ghost-label, .elr-card-capsule-title, .elr-card-head-name.elr-card-label, .elr-card-head-name .elr-card-label');
+  if (!label) return null;
+  const range = document.createRange();
+  range.selectNodeContents(label);
+  const text = range.getBoundingClientRect();
+  const clip = label.getBoundingClientRect();
+  return {
+    text: label.textContent,
+    x: Math.min(text.right, clip.right) / 2 + Math.max(text.left, clip.left) / 2 - box.left,
+    y: (text.top + text.bottom) / 2 - box.top,
+  };
+}
+
+function animateCardTitle(shell, from, to, timing) {
+  const label = shell.firstElementChild;
+  shell.classList.add('has-moving-title');
+  const frame = ({ x, y }) => ({ left: (x - 1) + 'px', top: (y - 1) + 'px' });
+  return label.animate([frame(from), frame(to)], timing);
 }
 
 // (v18 #3) Edge/corner resize for the floating cards. The browser's native
@@ -2464,6 +2550,23 @@ function fitPopupBox(box, viewport) {
     x: clampPopup(box.x, viewport.left, viewport.right - w),
     y: clampPopup(box.y, viewport.top, viewport.bottom - h),
   };
+}
+
+function isOverBottomDock(rect, x, y, wasVertical) {
+  if (!rect) return false;
+  const edge = wasVertical ? -4 : 4;
+  return x >= rect.left + edge && x <= rect.right - edge
+    && y >= rect.top + edge && y <= rect.bottom - edge;
+}
+
+function dragCapsuleBox(x, y, vertical, bounds, horizontalWidth = CARD_CAPSULE_WIDTH) {
+  const w = vertical ? CARD_HEADER_HEIGHT : horizontalWidth;
+  const h = vertical ? CARD_CAPSULE_WIDTH : CARD_CAPSULE_HEIGHT;
+  return fitPopupBox({ w, h, x: x - w / 2, y: y - h / 2 }, bounds);
+}
+
+function dragCapsuleTranslation({ x, y, w, h }) {
+  return (x + w / 2) + 'px ' + (y + h / 2) + 'px 0';
 }
 
 function translationPopupMinimum(font, horizontal, showOriginal = true) {
@@ -2550,8 +2653,14 @@ function selectCardWindowHost(host) {
   for (const listener of cardWindowListeners) listener();
 }
 
-function placeFunctionCard(box, open, viewport) {
-  return fitPopupBox({ ...box, h: open ? box.h : CARD_HEADER_HEIGHT }, viewport);
+function floatingCardHeightLimit(viewport, minHeight = 0) {
+  const available = viewport.bottom - viewport.top;
+  return Math.min(available, Math.max(minHeight, available - CARD_HEIGHT_MARGIN));
+}
+
+function placeFunctionCard(box, open, viewport, minHeight) {
+  const height = open ? Math.min(box.h, floatingCardHeightLimit(viewport, minHeight)) : CARD_HEADER_HEIGHT;
+  return fitPopupBox({ ...box, h: height }, viewport);
 }
 
 function termPopoverSpace(rect, bounds, card = rect, dock = 'right') {
@@ -2608,19 +2717,19 @@ function placeNoteBubble(id, text, note, rect) {
   return { id, text, note, ...box };
 }
 
-function resizePanelBox(origin, edge, dx, dy, bounds, minWidth, minHeight) {
+function resizePanelBox(origin, edge, dx, dy, bounds, minWidth, minHeight, maxHeight) {
   const right = origin.x + origin.w;
   const bottom = origin.y + origin.h;
   const width = Math.min(minWidth, bounds.right - bounds.left);
   const height = Math.min(minHeight, bounds.bottom - bounds.top);
   const x = edge.includes('w') ? clampPopup(origin.x + dx, bounds.left, right - width) : origin.x;
-  const y = edge.includes('n') ? clampPopup(origin.y + dy, bounds.top, bottom - height) : origin.y;
+  const y = edge.includes('n') ? clampPopup(origin.y + dy, Math.max(bounds.top, bottom - maxHeight), bottom - height) : origin.y;
   const endX = edge.includes('e') ? clampPopup(right + dx, x + width, bounds.right) : right;
-  const endY = edge.includes('s') ? clampPopup(bottom + dy, y + height, bounds.bottom) : bottom;
+  const endY = edge.includes('s') ? clampPopup(bottom + dy, y + height, Math.min(bounds.bottom, y + maxHeight)) : bottom;
   return { x, y, w: endX - x, h: endY - y };
 }
 
-function resizeHandles(onPatch, minWidth, minHeight, getBounds, { edges = RESIZE_EDGES, cancelRef, title } = {}) {
+function resizeHandles(onPatch, minWidth, minHeight, getBounds, { edges = RESIZE_EDGES, cancelRef, title, maxHeight = Infinity } = {}) {
   return edges.map((edge) => h('span', {
     key: edge,
     className: 'elr-rz elr-rz-' + edge,
@@ -2641,7 +2750,7 @@ function resizeHandles(onPatch, minWidth, minHeight, getBounds, { edges = RESIZE
       const insetY = inset(['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth']);
       const { clientX: startX, clientY: startY, pointerId: pointer } = event;
       let active = true;
-      const nextBox = (ev) => resizePanelBox(origin, edge, ev.clientX - startX, ev.clientY - startY, bounds, minWidth, minHeight);
+      const nextBox = (ev) => resizePanelBox(origin, edge, ev.clientX - startX, ev.clientY - startY, bounds, minWidth, minHeight, maxHeight);
       const measuredPatch = (box) => {
         const patch = {};
         if (edge.includes('w')) patch.x = box.x;
@@ -3855,6 +3964,7 @@ const ClockCard = React.memo(function ClockCard({ styleMode, use24h, showSeconds
   const [now, setNow] = React.useState(() => new Date());
   const [chromeVisible, setChromeVisible] = React.useState(false);
   const [directDragging, setDirectDragging] = React.useState(false);
+  const chromeHidden = isFloating && open && !chromeVisible;
   const hideChromeTimerRef = React.useRef(null);
   const pressingRef = React.useRef(false);
   const suppressClickRef = React.useRef(false);
@@ -4003,16 +4113,29 @@ const ClockCard = React.memo(function ClockCard({ styleMode, use24h, showSeconds
   const secAngle = seconds * 6;
   const minAngle = minutes * 6 + seconds * 0.1;
   const hourAngle = (rawHours % 12) * 30 + minutes * 0.5;
+  const displayProps = { onPointerDown: handleClockBodyPointerDown };
+  if (isFloating) {
+    Object.assign(displayProps, {
+      tabIndex: 0,
+      role: 'button',
+      'aria-label': '时钟 ' + pad2(displayHour) + ':' + pad2(minutes) + '，显示操作区',
+      onKeyDown: (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        revealChrome(event);
+      },
+    });
+  }
 
   return h('div', {
-    className: 'elr-clock-card' + (isFloating ? ' is-floating' + (!chromeVisible ? ' is-chrome-hidden' : '') + (directDragging ? ' is-direct-dragging' : '') : ''),
+    className: 'elr-clock-card' + (isFloating ? ' is-floating' : '') + (chromeHidden ? ' is-chrome-hidden' : '') + (directDragging ? ' is-direct-dragging' : ''),
     onPointerDownCapture: handlePointerDownCapture,
     onClickCapture: revealChrome,
-    onFocusCapture: revealChrome,
+    onFocusCapture: (event) => { if (!pressingRef.current) revealChrome(event); },
   },
-    header,
+    React.cloneElement(header, { inert: chromeHidden }),
     h('div', { className: 'elr-clock-stage elr-card-fold-content', inert: !open },
-      styleMode === 'analog' ? h('div', { className: 'elr-clock-analog', onPointerDown: handleClockBodyPointerDown },
+      styleMode === 'analog' ? h('div', { className: 'elr-clock-analog', ...displayProps },
         h('svg', { className: 'elr-clock-dial', viewBox: '0 0 120 120', role: 'img', 'aria-label': '模拟时钟 ' + pad2(displayHour) + ':' + pad2(minutes) },
           Array.from({ length: 12 }, (_, idx) => {
             const angle = (idx * 30 * Math.PI) / 180;
@@ -4026,30 +4149,30 @@ const ClockCard = React.memo(function ClockCard({ styleMode, use24h, showSeconds
               x2: 60 + Math.sin(angle) * r2,
               y2: 60 - Math.cos(angle) * r2,
               stroke: 'currentColor',
-              strokeOpacity: major ? 0.58 : 0.28,
-              strokeWidth: major ? 2 : 1.2,
+              strokeOpacity: major ? 0.82 : 0.52,
+              strokeWidth: major ? 2.2 : 1.4,
               strokeLinecap: 'round',
             });
           }),
           h('line', {
             x1: 60, y1: 60, x2: 60, y2: 33,
-            stroke: 'currentColor', strokeWidth: 3, strokeLinecap: 'round',
+            stroke: 'currentColor', strokeWidth: 3.2, strokeLinecap: 'round',
             transform: 'rotate(' + hourAngle + ' 60 60)',
           }),
           h('line', {
             x1: 60, y1: 60, x2: 60, y2: 20,
-            stroke: 'currentColor', strokeWidth: 2.1, strokeLinecap: 'round',
+            stroke: 'currentColor', strokeWidth: 2.4, strokeLinecap: 'round',
             transform: 'rotate(' + minAngle + ' 60 60)',
           }),
           showSeconds ? h('line', {
             x1: 60, y1: 68, x2: 60, y2: 16,
-            stroke: 'var(--dsw-alias-brand-primary)', strokeWidth: 1.4, strokeLinecap: 'round',
+            stroke: 'var(--elr-clock-hand-accent, var(--dsw-alias-brand-primary))', strokeWidth: 1.6, strokeLinecap: 'round',
             transform: 'rotate(' + secAngle + ' 60 60)',
           }) : null,
-          h('circle', { cx: 60, cy: 60, r: 3.4, fill: 'var(--dsw-alias-brand-primary)' })
+          h('circle', { cx: 60, cy: 60, r: 3.4, fill: 'var(--elr-clock-hand-accent, var(--dsw-alias-brand-primary))' })
         ),
         h('div', { className: 'elr-clock-date' }, dateText)
-      ) : h('div', { className: 'elr-clock-digital', onPointerDown: handleClockBodyPointerDown },
+      ) : h('div', { className: 'elr-clock-digital', ...displayProps },
         h('div', { className: 'elr-clock-time-row' },
           !use24h ? h('span', { className: 'elr-clock-ampm' }, ampm) : null,
           h('span', { className: 'elr-clock-hhmm' }, pad2(displayHour) + ':' + pad2(minutes)),
@@ -4060,7 +4183,7 @@ const ClockCard = React.memo(function ClockCard({ styleMode, use24h, showSeconds
           h('span', { style: { width: ((seconds / 59) * 100).toFixed(1) + '%' } })
         ) : null
       ),
-      h('div', { className: 'elr-clock-toolbar' },
+      h('div', { className: 'elr-clock-toolbar', inert: chromeHidden },
         h('button', {
           type: 'button',
           className: 'elr-clock-pill',
@@ -4235,8 +4358,16 @@ function Reader(props) {
   const cardFontMenuId = React.useId();
   const themeMenuId = React.useId();
   const [cardMaxHeight, setCardMaxHeight] = React.useState(displayCardHeightLimit);
-  const [featureColumns, setFeatureColumns] = useShared('featureColumns');
-  const dualColumns = dock === 'right' && Number(featureColumns) === 2;
+  const sideCardMaxHeight = Math.max(CARD_MIN_H - CARD_MIN_HEIGHT_REDUCTION, cardMaxHeight - CARD_HEIGHT_MARGIN);
+  const [featureColumns] = useShared('featureColumns');
+  const [dockRows] = useShared('dockRows');
+  const [savedCardGroups] = useShared('cardGroups');
+  const cardGroups = normalizeCardGroups(savedCardGroups, Array.isArray(cards) ? cards : []);
+  const stackMembers = new Set(Object.values(cardGroups).flatMap(({ members }) => members.slice(1)));
+  const sideRows = normalizeDockRows(dockRows,
+    functionCardOrder(sectionOrder).filter((key) => (cards || []).includes(key) && !floatingCards[key] && !stackMembers.has(key)),
+    featureColumns, readShared().featureCardColumns);
+  const dualColumns = dock !== 'bottom' && sideRows.some((row) => !row.wide);
   const [customCardLayouts, setCustomCardLayouts] = useShared('customCardLayouts');
   const [layoutLimitReached, setLayoutLimitReached] = React.useState(false);
   const [workspaceStowed, setWorkspaceStowed] = React.useState(false);
@@ -4295,6 +4426,7 @@ function Reader(props) {
   });
   const [recentOpen] = useShared('recentOpen');
   const [marksOpen] = useShared('marksOpen');
+  const [notesOpen] = useShared('notesOpen');
   const [analysisOpen, setAnalysisOpen] = useShared('analysisOpen');
   // (v27) Whether the card manager popover is showing. Purely local: it is a
   // transient menu, not a preference.
@@ -4400,8 +4532,33 @@ function Reader(props) {
   const popupHorizontal = popupLayout === 'side-by-side';
   const summaryInfoId = React.useId();
   const [cardDrop, setCardDrop] = React.useState(null);
+  const [mergePreview, setMergePreview] = React.useState(null);
   const [ghost, setGhost] = React.useState(null);
+  const [noteBodyDeferred, setNoteBodyDeferred] = React.useState(false);
+  const noteBodyTimer = React.useRef(0);
+  const deferNoteBody = () => {
+    clearTimeout(noteBodyTimer.current);
+    setNoteBodyDeferred(true);
+    noteBodyTimer.current = setTimeout(() => setNoteBodyDeferred(false), reduceMotion() ? 32 : 220);
+  };
+  React.useEffect(() => () => clearTimeout(noteBodyTimer.current), []);
   const cardGhostRef = React.useRef(null);
+  const liftedDockCard = React.useRef(null);
+  const cardHoldReturns = React.useRef(new Map());
+  const stackFlips = React.useRef(new Map());
+  const pendingCardSplit = React.useRef(null);
+  const stopCardSplit = React.useRef(null);
+  React.useEffect(() => {
+    const interruptSplit = () => stopCardSplit.current?.();
+    window.addEventListener('resize', interruptSplit);
+    return () => {
+      window.removeEventListener('resize', interruptSplit);
+      interruptSplit();
+      for (const flip of stackFlips.current.values()) flip.animation?.cancel();
+      stackFlips.current.clear();
+      for (const stop of cardHoldReturns.current.values()) stop();
+    };
+  }, []);
   const cardLiftHandoff = React.useRef(null);
   const cardGestureCancelRef = React.useRef(null);
   const cardPositionsBeforeMove = React.useRef(null);
@@ -4418,20 +4575,29 @@ function Reader(props) {
   const cardFoldAnimations = React.useRef(new Map());
 
   const cancelCardFolds = () => {
-    const running = cardFoldAnimations.current;
-    for (const [card, animation] of running) {
-      animation.cancel();
-      card.removeAttribute('data-elr-folding');
-    }
-    running.clear();
-    sideTopElRef.current?.querySelector('.elr-feature-grid')?.classList.remove('is-folding-cards');
+    for (const { finish } of cardFoldAnimations.current.values()) finish();
   };
 
-  const rememberCardFold = () => {
+  const rememberCardFold = (keys) => {
     const grid = !workspaceStowed ? sideTopElRef.current?.querySelector('.elr-feature-grid') : null;
     const scroll = grid && { top: grid.scrollTop, left: grid.scrollLeft };
+    const cards = new Map();
+    if (!reduceMotion()) {
+      for (const key of keys) {
+        const card = floatingHost.querySelector('[data-elr-floating-card="' + key + '"]')
+          ?? (dock === 'bottom' ? null : grid?.querySelector('[data-elr-docked-card="' + key + '"]'));
+        if (!card) continue;
+        const source = cardFoldAnimations.current.get(card)?.shell ?? card;
+        const box = source.getBoundingClientRect();
+        const title = cardTitlePosition(source, box);
+        if (!title || !box.width || !box.height) continue;
+        const style = getComputedStyle(card);
+        cards.set(card, { box, title, collapsed: card.classList.contains('is-collapsed'),
+          radius: getComputedStyle(source).borderRadius, material: cardPreviewMaterial(card, style) });
+      }
+    }
     cancelCardFolds();
-    cardsBeforeFold.current = grid ? { grid, scroll } : null;
+    cardsBeforeFold.current = { grid, scroll, cards };
   };
 
   React.useLayoutEffect(() => {
@@ -4439,7 +4605,33 @@ function Reader(props) {
     if (!before) return;
     cardsBeforeFold.current = null;
     before.grid?.scrollTo({ ...before.scroll, behavior: 'instant' });
-  }, [selectionCardOpen, recentOpen, termsOpen, marksOpen, analysisOpen]);
+    for (const [card, from] of before.cards) {
+      if (!card.isConnected || from.collapsed === card.classList.contains('is-collapsed')) continue;
+      const to = card.getBoundingClientRect();
+      const title = cardTitlePosition(card, to);
+      if (!title) continue;
+      const timing = { duration: 200, easing: 'cubic-bezier(.22, 1, .36, 1)', fill: 'both' };
+      const shell = createCardDragShell(floatingHost, from.box, from.radius, from.material, from.title.text);
+      shell.classList.add('is-fold-preview');
+      const titleMotion = animateCardTitle(shell, from.title, title, timing);
+      const outline = shell.animate([
+        { width: from.box.width + 'px', height: from.box.height + 'px', transform: 'none', borderRadius: from.radius },
+        { width: to.width + 'px', height: to.height + 'px', transform: 'translate(' + (to.left - from.box.left) + 'px,' + (to.top - from.box.top) + 'px)',
+          borderRadius: getComputedStyle(card).borderRadius },
+      ], timing);
+      card.setAttribute('data-elr-fold-preview', '');
+      const finish = () => {
+        if (cardFoldAnimations.current.get(card)?.shell !== shell) return;
+        cardFoldAnimations.current.delete(card);
+        card.removeAttribute('data-elr-fold-preview');
+        outline.cancel();
+        titleMotion.cancel();
+        shell.remove();
+      };
+      cardFoldAnimations.current.set(card, { shell, finish });
+      void outline.finished.then(finish, finish);
+    }
+  }, [selectionCardOpen, recentOpen, termsOpen, marksOpen, notesOpen, albumOpen, ambientOpen, clockOpen, analysisOpen, floatingHost]);
 
   React.useEffect(() => () => cancelCardFolds(), [dock, paperId]);
   React.useLayoutEffect(() => {
@@ -4461,6 +4653,50 @@ function Reader(props) {
   };
 
   React.useLayoutEffect(() => {
+    const split = pendingCardSplit.current;
+    if (!split) return;
+    pendingCardSplit.current = null;
+    const root = split.floating ? floatingHost : sideTopElRef.current;
+    const attribute = split.floating ? 'data-elr-floating-card' : 'data-elr-docked-card';
+    const card = root?.querySelector('[' + attribute + '="' + split.key + '"]');
+    if (!card) return;
+    if (!split.floating) card.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    const focusGrip = () => {
+      if (split.keyboard) card.querySelector('.elr-card-drag-grip')?.focus({ preventScroll: true });
+    };
+    if (reduceMotion()) { focusGrip(); return; }
+    const destination = card.getBoundingClientRect();
+    const w = Math.min(split.source.width, destination.width);
+    const h = Math.min(split.source.height, destination.height);
+    if (!w || !h) { focusGrip(); return; }
+    const right = split.direction === 'right';
+    const preview = createCardDragShell(floatingHost, {
+      left: right ? split.source.right - w : split.source.left,
+      top: split.source.top, width: w, height: h,
+    }, split.radius, split.material, split.title);
+    preview.classList.add('is-stack-split');
+    card.setAttribute('data-elr-split-target', '');
+    const from = preview.getBoundingClientRect();
+    const x = destination.left - from.left;
+    const y = destination.top - from.top;
+    const animation = preview.animate([
+      { transform: 'translate3d(0,0,0)', opacity: .26, width: w + 'px', height: h + 'px' },
+      { transform: 'translate3d(' + (right ? 14 : -14) + 'px,0,0)', opacity: .85, offset: .18 },
+      { transform: 'translate3d(' + x + 'px,' + y + 'px,0)', opacity: 1, width: destination.width + 'px', height: destination.height + 'px' },
+    ], { duration: 240, easing: 'cubic-bezier(.22, .75, .32, 1)', fill: 'both' });
+    const finish = (restoreFocus = false) => {
+      if (stopCardSplit.current !== finish) return;
+      stopCardSplit.current = null;
+      preview.remove();
+      card.removeAttribute('data-elr-split-target');
+      animation.cancel();
+      if (restoreFocus) focusGrip();
+    };
+    stopCardSplit.current = finish;
+    void animation.finished.then(() => finish(true), () => finish());
+  }, [savedCardGroups, dockRows, sectionOrder, floatingCards, floatingHost]);
+
+  React.useLayoutEffect(() => {
     const before = cardPositionsBeforeMove.current;
     if (!before) return;
     cardPositionsBeforeMove.current = null;
@@ -4479,10 +4715,11 @@ function Reader(props) {
       const prevTop = previous.top + (previous.height * (1 - scale)) / 2;
       const x = prevLeft - current.left;
       const y = prevTop - current.top;
-      const sx = before.settling && key === before.draggedKey
+      const sizeChanged = before.settling && (key === before.draggedKey || key === before.resizedKey);
+      const sx = sizeChanged
         ? (previous.width * scale) / Math.max(1, current.width)
         : 1;
-      const sy = before.settling && key === before.draggedKey
+      const sy = sizeChanged
         ? (previous.height * scale) / Math.max(1, current.height)
         : 1;
       const scaled = Math.abs(sx - 1) >= 0.02 || Math.abs(sy - 1) >= 0.02;
@@ -4508,7 +4745,7 @@ function Reader(props) {
       running.set(card, animation);
       animation.onfinish = () => running.delete(card);
     }
-  }, [ghost, cardDrop, sectionOrder, featureCardColumns]);
+  }, [ghost, cardDrop, sectionOrder, featureCardColumns, dockRows, savedCardGroups]);
 
   React.useLayoutEffect(() => {
     if (!ghost || ghost.lifting) return;
@@ -4565,7 +4802,7 @@ function Reader(props) {
     floatingSettleAnimRef.current = animation;
     animation.onfinish = () => { if (floatingSettleAnimRef.current === animation) floatingSettleAnimRef.current = null; };
     animation.oncancel = () => { if (floatingSettleAnimRef.current === animation) floatingSettleAnimRef.current = null; };
-  }, [floatingCards, ghost]);
+  }, [floatingCards, ghost, savedCardGroups]);
   // (v8 #3) Formula explanation card: { x, y, text, body, busy }.
   const [formulaCard, setFormulaCard] = React.useState(null);
   const formulaRunRef = React.useRef(null);
@@ -4707,12 +4944,12 @@ function Reader(props) {
     };
   }, [floatingHost]);
 
-  const toggleFullscreen = async () => {
+  const toggleFullscreen = async (active) => {
     const reader = readerRef.current;
     if (!reader || fullscreenPendingRef.current) return;
     fullscreenPendingRef.current = true;
     try {
-      if (window.reader?.platform === 'darwin') await window.reader.toggleFullscreen();
+      if (window.reader?.toggleFullscreen) await window.reader.toggleFullscreen(active);
       else if (document.fullscreenElement === reader) await document.exitFullscreen();
       else await reader.requestFullscreen();
     } catch (_) {
@@ -4721,6 +4958,19 @@ function Reader(props) {
       fullscreenPendingRef.current = false;
     }
   };
+
+  React.useEffect(() => {
+    if (!props.nativeFullscreen || window.reader?.platform === 'darwin') return;
+    const onEscape = (event) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat
+        || cardGestureCancelRef.current || popupDragCancelRef.current
+        || document.querySelector('dialog:modal, [popover]:popover-open, [aria-modal="true"]')) return;
+      event.preventDefault();
+      toggleFullscreen(false);
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [props.nativeFullscreen]);
 
   React.useEffect(() => {
     let alive = true;
@@ -5362,6 +5612,19 @@ function Reader(props) {
     if (!state?.viewer || !page || page > state.viewer.pagesCount) return;
     state.viewer.currentPageNumber = page;
     setPageNum(page);
+  };
+
+  const openNoteSource = async (note) => {
+    if (note.paper === readShared().paperId && pdfStateRef.current?.viewer) {
+      jumpAgentSource(note);
+      return;
+    }
+    const stored = reviveStoredFile(await getStoredFile(note.paper));
+    if (!stored || !(await fetch(stored.desktopUrl, { method: 'HEAD' })).ok) {
+      throw new Error('笔记对应的论文文件无法打开。');
+    }
+    if (note.page) stored.desktopPage = note.page;
+    handleFile(stored, note.paper);
   };
 
   const prepareAnalysisText = async (showFeedback = true) => {
@@ -6034,7 +6297,7 @@ function Reader(props) {
       const applyContainerResize = () => {
         resizeFrame = 0;
         if (!viewer.pdfDocument) return;
-        if (document.body.classList.contains(GESTURE_CLASS)) {
+        if (gestureDepth > 0) {
           state.pendingResize = true;
           return;
         }
@@ -6047,7 +6310,7 @@ function Reader(props) {
         viewer.update();
       };
       const queueContainerResize = () => {
-        if (document.body.classList.contains(GESTURE_CLASS)) {
+        if (gestureDepth > 0) {
           state.pendingResize = true;
           return;
         }
@@ -7848,23 +8111,49 @@ function Reader(props) {
     h: clampPopup(rect.height, 210, 430),
   };
 
-  const floatFunctionCard = (key, box, bounds, open, expand = false) => {
+  const floatFunctionCard = (key, box, bounds, open, expand = false, detach = false) => {
     setFloatingBounds(bounds);
     setFrontCard(key);
     const state = readShared();
-    const previous = state.floatingCards;
+    const split = detach ? splitCardGroup(state, key) : {};
+    const previous = split.floatingCards ?? state.floatingCards;
     const savedOpen = previous[key]?.dockedOpen;
     const dockedOpen = typeof savedOpen === 'boolean' ? savedOpen : open;
     writeShared({
+      ...split,
+      dockRows: split.dockRows ?? state.dockRows ?? sideRows,
       floatingCards: { ...previous, [key]: { ...box, dockedOpen } },
       ...(expand ? cardOpenPatch(state, [key], true) : {}),
     });
   };
 
-  const dockFunctionCard = (key, target = null, after = false, column = null) => {
-    const state = readShared();
+  function hasEditorCard(key, groups = cardGroups) {
+    return (groups[key]?.members ?? [key]).some((member) => member === 'notes' || member === 'agent');
+  }
+
+  function dockCardMinimum(key, groups = cardGroups) {
+    if (hasEditorCard(key, groups)) return EDITOR_CARD_MIN_H - CARD_MIN_HEIGHT_REDUCTION;
+    return !groups[key] && compactCards[key] ? CARD_CAPSULE_HEIGHT : CARD_MIN_H - CARD_MIN_HEIGHT_REDUCTION;
+  }
+
+  function matchDockedPairHeight(state, rows, incoming, existingHeight) {
+    const row = rows.find(({ left, right }) => left === incoming || right === incoming);
+    const existing = row?.left === incoming ? row.right : row?.left;
+    if (!existing) return state.cardHeights;
+    const groups = state.cardGroups ?? {};
+    const card = sideTopElRef.current?.querySelector('[data-elr-docked-card="' + existing + '"]');
+    const measured = card?.classList.contains('is-collapsed') ? 0 : card?.offsetHeight;
+    const minHeight = Math.max(dockCardMinimum(existing, groups), dockCardMinimum(incoming, groups));
+    const height = Math.max(minHeight, existingHeight || measured || state.cardHeights[existing] || 0);
+    return { ...state.cardHeights, [existing]: height, [incoming]: height };
+  }
+
+  const dockFunctionCard = (key, target = null, after = false, column = null, sideTarget = null, detach = false) => {
+    const current = readShared();
+    const split = detach ? splitCardGroup(current, key) : {};
+    const state = { ...current, ...split };
     const { floatingCards: previous, sectionOrder: saved, featureCardColumns: savedColumns } = state;
-    const patch = {};
+    const patch = { ...split };
     if (previous[key]) {
       const next = { ...previous };
       delete next[key];
@@ -7885,8 +8174,228 @@ function Reader(props) {
       order.splice(order.indexOf(target) + (after ? 1 : 0), 0, key);
       patch.sectionOrder = order;
     }
+    if (dock !== 'bottom') {
+      const anchors = new Set(Object.values(state.cardGroups ?? {}).flatMap(({ members }) => members.slice(1)));
+      const keys = functionCardOrder(state.sectionOrder).filter((card) => state.cards.includes(card)
+        && !anchors.has(card) && (!previous[card] || card === key));
+      const rows = normalizeDockRows(state.dockRows, keys, state.featureColumns, state.featureCardColumns);
+      patch.dockRows = placeInDock(rows, key, sideTarget ?? { anchor: target, after,
+        slot: column === 0 ? 'left' : column === 1 ? 'right' : 'wide' });
+      const heights = matchDockedPairHeight(state, patch.dockRows, key);
+      if (heights !== state.cardHeights) patch.cardHeights = heights;
+    }
     if (Object.keys(patch).length) writeShared(patch);
   };
+
+  function splitCardGroup(state, key) {
+    const groups = normalizeCardGroups(state.cardGroups, state.cards);
+    const entry = Object.entries(groups).find(([, group]) => group.members.includes(key));
+    if (!entry) return {};
+    const [anchor, group] = entry;
+    const members = group.members.filter((member) => member !== key);
+    const nextAnchor = members[0];
+    delete groups[anchor];
+    if (members.length > 1) groups[nextAnchor] = { members, active: members.includes(group.active) ? group.active : nextAnchor };
+    const patch = { cardGroups: groups };
+    if (anchor === key) {
+      const { [anchor]: box, ...floating } = state.floatingCards;
+      patch.floatingCards = box ? { ...floating, [nextAnchor]: box } : floating;
+      patch.dockRows = (state.dockRows ?? sideRows).map((row) =>
+        Object.fromEntries(Object.entries(row).map(([slot, member]) => [slot, member === anchor ? nextAnchor : member])));
+      patch.sectionOrder = functionCardOrder(state.sectionOrder).filter((member) => member !== nextAnchor)
+        .map((member) => member === anchor ? nextAnchor : member);
+      for (const field of ['cardWidths', 'cardHeights']) {
+        if (state[field]?.[anchor]) patch[field] = { ...state[field], [nextAnchor]: state[field][anchor] };
+      }
+      Object.assign(patch, cardOpenPatch(state, [nextAnchor], Boolean(openCards[anchor])));
+    }
+    return patch;
+  }
+
+  function splitStackWindow(anchor, button, keyboard) {
+    if (cardGestureCancelRef.current) return;
+    const card = button.closest('.elr-sec');
+    if (!card) return;
+    stopCardSplit.current?.();
+    stackFlips.current.get(anchor)?.animation?.cancel();
+    const current = readShared();
+    const group = normalizeCardGroups(current.cardGroups, current.cards)[anchor];
+    if (!group) return;
+    const key = group.active;
+    const survivor = group.members.find((member) => member !== key);
+    const changes = splitCardGroup(current, key);
+    const state = { ...current, ...changes };
+    const source = card.getBoundingClientRect();
+    const style = getComputedStyle(card);
+    const floating = Boolean(current.floatingCards[anchor]);
+    let direction = sideDock === 'left' ? 'right' : 'left';
+    if (floating) {
+      const bounds = popupViewport();
+      const min = floatingCardMinimum(key);
+      const saved = current.floatingCards[anchor];
+      const otherWindows = [...floatingHost.querySelectorAll('[data-elr-floating-card]')]
+        .filter((node) => node !== card && !node.classList.contains('is-compare-hidden'))
+        .map((node) => node.getBoundingClientRect());
+      const { direction: side, ...box } = planFloatingSplit(source, bounds, otherWindows, {
+        w: Math.max(min.w, saved.w), h: Math.min(Math.max(min.h, saved.h), floatingCardHeightLimit(bounds, min.h)),
+      });
+      direction = side;
+      changes.floatingCards = { ...state.floatingCards, [key]: { ...box, dockedOpen: true } };
+      setFloatingBounds(bounds);
+      setFrontCard(key);
+    } else {
+      if (dock === 'bottom') {
+        const strip = card.closest('.elr-feature-grid').getBoundingClientRect();
+        direction = source.left - strip.left > strip.right - source.right ? 'left' : 'right';
+      } else {
+        const rows = sideRows.map((row) => Object.fromEntries(
+          Object.entries(row).map(([slot, member]) => [slot, member === anchor ? survivor : member])));
+        const placement = planDockedSplit(rows, survivor, key, sideDockCanPair(), direction);
+        changes.dockRows = placement.rows;
+        const heights = matchDockedPairHeight(state, placement.rows, key, card.offsetHeight);
+        if (heights !== state.cardHeights) changes.cardHeights = heights;
+        direction = placement.direction;
+      }
+      const order = functionCardOrder(state.sectionOrder).filter((member) => member !== key);
+      const index = order.indexOf(survivor);
+      order.splice(index < 0 ? order.length : index + Number(direction === 'right'), 0, key);
+      changes.sectionOrder = order;
+      if (!reduceMotion()) {
+        rememberCardPositions(null, true);
+        const before = cardPositionsBeforeMove.current;
+        before.boxes.delete(anchor);
+        before.boxes.set(survivor, source);
+        before.resizedKey = survivor;
+      }
+    }
+    pendingCardSplit.current = { key, floating, direction, source, keyboard, title: cardLabel(key),
+      radius: style.borderRadius, material: cardPreviewMaterial(card, style) };
+    cardMaterialHandoff.current = { key, source: card, floating };
+    if (group.members.includes('notes')) deferNoteBody();
+    document.dispatchEvent(new Event('reader-card-drop'));
+    writeShared({ ...changes, ...cardOpenPatch(state, [key], true) });
+  }
+
+  function mergeCard(key, anchor, detach) {
+    const current = readShared();
+    const split = detach ? splitCardGroup(current, key) : {};
+    const state = { ...current, ...split };
+    const groups = normalizeCardGroups(state.cardGroups, state.cards);
+    const members = groups[anchor]?.members ?? [anchor];
+    if (anchor === key || groups[key] || members.includes(key) || members.length >= 3) return;
+    const { [key]: removed, ...floating } = state.floatingCards;
+    writeShared({
+      ...split, ...cardOpenPatch(state, [anchor, key], true),
+      dockRows: split.dockRows ?? state.dockRows ?? sideRows,
+      cardGroups: { ...groups, [anchor]: { members: [...members, key], active: key } },
+      floatingCards: floating,
+    });
+    if (floating[anchor]) setFrontCard(anchor);
+  }
+
+  const inRect = (rect, x, y) => rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+  function sideDockCanPair() {
+    const mainWidth = readerRef.current?.clientWidth ?? innerWidth;
+    return Math.min(mainWidth * .7, mainWidth - SIDE_READER_MIN_W) >= SIDE_DUAL_MIN
+      || (sideElRef.current?.clientWidth ?? 0) >= SIDE_DUAL_MIN;
+  }
+
+  function sideWorkspaceDrop(x, y, key, previous) {
+    const grid = sideTopElRef.current?.querySelector('.elr-feature-grid');
+    const bounds = grid?.getBoundingClientRect();
+    if (workspaceStowed || !inRect(bounds, x, y)) return null;
+    const fraction = (x - bounds.left) / Math.max(1, bounds.width);
+    const lane = fraction < .5 ? 'left' : 'right';
+    const splitLanes = (sideElRef.current?.clientWidth ?? 0) >= SIDE_DUAL_MIN;
+    const rows = [...grid.querySelectorAll('.elr-dock-row')].flatMap((node) => {
+      if (splitLanes && node.dataset.sideLane && node.dataset.sideLane !== lane) return [];
+      const index = Number(node.dataset.row);
+      const row = dockRowDuringDrag(sideRows[index], liftedDockCard.current);
+      const keys = Object.values(row).filter((member) => member !== key);
+      return keys.length ? [{ index, row, rect: node.getBoundingClientRect(), anchor: keys[0], splitLane: Boolean(node.dataset.sideLane) }] : [];
+    });
+    rows.sort((a, b) => a.rect.top - b.rect.top);
+    const hit = rows.find(({ rect }) => y <= rect.bottom + 5) ?? rows.at(-1);
+    const half = fraction < .32 ? 'left' : fraction > .68 ? 'right' : 'wide';
+    const canPair = sideDockCanPair();
+    let slot = canPair ? half : 'wide';
+    if (!hit) return { row: -1, slot: 'wide', after: true,
+      lineRect: { x: bounds.left + 8, y: bounds.top + 50, w: Math.max(24, bounds.width - 16), h: 2 } };
+    const { rect, row, anchor, index, splitLane } = hit;
+    const edge = Math.min(22, rect.height * .24);
+    const nearEdge = y < rect.top + edge || y > rect.bottom - edge;
+    const after = y > (rect.top + rect.bottom) / 2;
+    if (nearEdge) return { row: index, anchor, slot: 'wide', after, lineRect: {
+      x: (splitLane ? bounds.left : rect.left) + 8, y: after ? rect.bottom + 3 : rect.top - 5,
+      w: Math.max(24, (splitLane ? bounds.width : rect.width) - 16), h: 2,
+    } };
+    const continuing = previous?.split && previous.row === index && previous.anchor === anchor;
+    const entry = continuing ? previous.entry : (!dualColumns ? { left: bounds.left, width: bounds.width } : null);
+    // Widening the single-column workspace for its first pair moves the hit
+    // zones. Keep the preview active under a pointer still in its entry zone.
+    if (row.wide && continuing && entry && canPair) {
+      const entryFraction = (x - entry.left) / Math.max(1, entry.width);
+      if ((previous.slot === 'left' && entryFraction >= 0 && entryFraction < .32)
+        || (previous.slot === 'right' && entryFraction > .68 && entryFraction <= 1)) slot = previous.slot;
+    }
+    if (slot === 'wide') return null;
+    if (row.wide) return { row: index, anchor, slot, after, split: true, entry };
+    if (!row[slot]) return { row: index, anchor, slot, after, fillsSlot: true };
+    return null;
+  }
+
+  function dockRowDuringDrag(row, key) {
+    if (!row || !key || !Object.values(row).includes(key)) return row ?? {};
+    const remaining = Object.values(row).find((member) => member !== key);
+    return remaining ? { wide: remaining } : {};
+  }
+
+  function floatingCardDropBox(key, size, bounds, x, y, detach) {
+    const min = floatingCardMinimum(key);
+    const w = Math.min(bounds.right - bounds.left, Math.max(min.w, size.w));
+    const h = Math.max(min.h, size.h);
+    const gripCenter = CARD_CAPSULE_HEIGHT / 2 + (cardGroups[key] && !detach ? 0 : 1);
+    return placeFunctionCard({ ...size, w, h, x: x - w / 2, y: y - gripCenter }, true, bounds, min.h);
+  }
+
+  function mergeTargetAt(x, y, key, allowGroupSplit) {
+    const own = Object.entries(cardGroups).find(([, group]) => group.members.includes(key));
+    if (cardGroups[key] && !allowGroupSplit) return null;
+    if ((workspaceStowed || !inRect(sideTopElRef.current?.getBoundingClientRect(), x, y))
+      && !Object.keys(floatingCards).some((anchor) => anchor !== key && anchor !== own?.[0])) return null;
+    for (const node of document.elementsFromPoint(x, y)) {
+      const card = node.closest('.elr-sec:is([data-elr-docked-card], [data-elr-floating-card])');
+      const anchor = card?.dataset.elrDockedCard ?? card?.dataset.elrFloatingCard;
+      if (!anchor || anchor === key || anchor === own?.[0]) continue;
+      const rect = card.getBoundingClientRect();
+      const edge = Math.min(22, rect.height * .24);
+      if (y >= rect.top + edge && y <= rect.bottom - edge) {
+        return { anchor, full: cardGroups[anchor]?.members.length >= 3 };
+      }
+    }
+    return null;
+  }
+
+  function trackCardMerge() {
+    let candidate = null;
+    let ready = null;
+    let timer;
+    return {
+      update(next) {
+        if (candidate === next) return;
+        clearTimeout(timer);
+        candidate = next;
+        ready = null;
+        setMergePreview(null);
+        if (next) timer = setTimeout(() => {
+          ready = next;
+          setMergePreview(next);
+        }, CARD_MERGE_DELAY);
+      },
+      get ready() { return ready; },
+      clear() { clearTimeout(timer); setMergePreview(null); },
+    };
+  }
 
   const toggleFunctionCardFloat = (key, open, handle) => {
     focusCardHandleRef.current = key;
@@ -7901,22 +8410,26 @@ function Reader(props) {
     floatFunctionCard(key, { ...size, x: box.x, y: box.y }, bounds, open);
   };
 
-  const beginCardDrag = (key, open, onTap) => (event) => {
+  const beginCardDrag = (key, open, detach = false) => (event) => {
     if (event.button !== 0 || event.isPrimary === false || cardGestureCancelRef.current) return;
     const handle = event.currentTarget;
+    const head = handle.parentElement;
     const card = handle.closest('.elr-sec');
     const capture = readerRef.current;
     if (!card || !capture) return;
-    const initial = card.getBoundingClientRect();
+    stopCardSplit.current?.();
+    const stackKey = card.dataset.elrFloatingCard ?? card.dataset.elrDockedCard;
+    stackFlips.current.get(stackKey)?.animation?.cancel();
+    cardHoldReturns.current.get(card)?.();
+    const initial = (detach ? handle : card).getBoundingClientRect();
     const isFloating = card.hasAttribute('data-elr-floating-card');
     const pointer = event.pointerId;
     const startX = event.clientX;
     const startY = event.clientY;
-    const offsetX = startX - initial.left;
-    const offsetY = startY - initial.top;
     const bounds = popupViewport();
     const size = cardWindowBox(key, initial);
     const bottomDock = dockRef.current === 'bottom';
+    const bottomOrigin = bottomDock && !isFloating ? head.getBoundingClientRect() : null;
     const originColumnNode = card.closest('.elr-feature-column');
     const originColumn = originColumnNode ? Number(originColumnNode.dataset.featureColumn) : null;
     const originCards = originColumnNode
@@ -7924,18 +8437,8 @@ function Reader(props) {
       : [];
     const originGapIndex = originCards.indexOf(key);
 
-    const dockColumn = sideTopElRef.current?.querySelector('.elr-feature-column');
-    const horizontalCapsule = {
-      w: bottomDock && originColumnNode ? size.w : Math.max(170, initial.width),
-      h: CARD_HEADER_HEIGHT,
-    };
-    const verticalCapsule = {
-      w: CARD_HEADER_HEIGHT,
-      h: Math.max(CARD_HEADER_HEIGHT, originColumnNode?.getBoundingClientRect().height ?? dockColumn?.clientHeight ?? 0),
-    };
-    const sourceCapsule = bottomDock && originColumnNode ? verticalCapsule : horizontalCapsule;
-    const grabX = clampPopup(offsetX / sourceCapsule.w, 0, 1);
-    const grabY = clampPopup(offsetY / sourceCapsule.h, 0, 1);
+    const sideCapsuleWidth = !bottomDock && !isFloating && !detach ? initial.width : 0;
+    const merge = trackCardMerge();
     const containsPoint = (rect, x, y) => Boolean(rect
       && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom);
     let dragCache = null;
@@ -7965,26 +8468,18 @@ function Reader(props) {
       return dragCache;
     };
     const dragLocation = (x, y) => {
-      const { panel, panelRect, columns } = dockBounds ??= measureDock();
+      const { panel, panelRect } = dockBounds ??= measureDock();
       const inDock = containsPoint(panelRect, x, y);
-      const vertical = bottomDock && inDock;
-      let capsule = horizontalCapsule;
-      if (vertical) {
-        capsule = verticalCapsule;
-      } else if (inDock && columns.length > 0) {
-        const colInfo = columns.find((item) => x <= item.rect.right) || columns.at(-1);
-        if (colInfo?.rect?.width) capsule = { w: Math.max(170, colInfo.rect.width), h: CARD_HEADER_HEIGHT };
-      }
-      // Lift the dragged item off the list so it never hides the landing gap:
-      // above a horizontal row, pulled aside and shrunk to 90% in a vertical list,
-      // or shrunk gently when carrying a floating card over the reading page.
-      const liftX = inDock && !bottomDock ? (sideDock === 'left' ? 18 : -18) : 0;
-      const liftY = inDock && bottomDock ? -26 : 0;
-      const scale = inDock ? (bottomDock ? 1 : 0.9) : CARD_DRAG_FLOAT_SCALE;
-      const box = fitPopupBox({ ...capsule, x: x - grabX * capsule.w + liftX, y: y - grabY * capsule.h + liftY }, bounds);
-      return { panel, inDock, vertical, scale, box };
+      const atOrigin = !lifted;
+      const vertical = bottomDock && (atOrigin ? Boolean(bottomOrigin) : isOverBottomDock(panelRect, x, y, previewVertical));
+      const width = (atOrigin || inDock) && sideCapsuleWidth ? sideCapsuleWidth : CARD_CAPSULE_WIDTH;
+      const origin = bottomOrigin ?? initial;
+      const originY = bottomOrigin ? origin.top + origin.height / 2 : origin.top + CARD_CAPSULE_HEIGHT / 2;
+      const box = dragCapsuleBox(atOrigin ? origin.left + origin.width / 2 : x, atOrigin ? originY : y, vertical, bounds, width);
+      return { panel, inDock, vertical, scale: 1, box };
     };
     const dockAt = (x, y, { panel, inDock }) => {
+      if (!bottomDock) return sideWorkspaceDrop(x, y, key, hover);
       if (!panel || !inDock) return null;
       const cache = dragCache || buildDragCache();
       if (!cache) return null;
@@ -8035,6 +8530,7 @@ function Reader(props) {
     let lastPointerY = startY;
     let holdTimer = 0;
     let started = false;
+    let lifted = false;
     let hover = null;
     let previewVertical;
     let previewW;
@@ -8046,12 +8542,22 @@ function Reader(props) {
     let liftTarget = null;
     let shrinkShell = null;
     let shrinkAnim = null;
+    let shrinkTitleMotion = null;
+    let sourceTitle = null;
+    let dragTitle;
+    let liftFrame = 0;
+    let liftLayoutReady = false;
+    let dragMaterial;
+    let cardRadius;
     let handoffFrame = 0;
+    let endCardGesture;
     const stopShrink = () => {
       cardLiftHandoff.current = null;
       cancelAnimationFrame(handoffFrame);
       shrinkAnim?.cancel();
       shrinkAnim = null;
+      shrinkTitleMotion?.cancel();
+      shrinkTitleMotion = null;
       shrinkShell?.remove();
       shrinkShell = null;
     };
@@ -8062,7 +8568,6 @@ function Reader(props) {
         handoffFrame = requestAnimationFrame(handoffPreview);
         return;
       }
-      rememberCardPositions(key);
       cardLiftHandoff.current = () => {
         card.removeAttribute('data-elr-lift-source');
         dockBounds = null;
@@ -8073,26 +8578,18 @@ function Reader(props) {
     const shrinkFrames = (box, scale) => {
       const width = box.w * scale;
       const height = box.h * scale;
-      const shellWidth = Math.max(liftOrigin.width, width);
-      const shellHeight = Math.max(liftOrigin.height, height);
-      shrinkShell.style.width = shellWidth + 'px';
-      shrinkShell.style.height = shellHeight + 'px';
-      const clip = (w, h, radius) =>
-        'inset(0 ' + (shellWidth - w) + 'px ' + (shellHeight - h) + 'px 0 round ' + radius + ')';
       liftTarget = {
         x: box.x + (box.w - width) / 2,
         y: box.y + (box.h - height) / 2,
-        width,
-        height,
       };
       return [
         {
           transform: 'translate3d(0,0,0)',
-          clipPath: clip(liftOrigin.width, liftOrigin.height, shrinkShell.style.borderRadius),
+          width: liftOrigin.width + 'px', height: liftOrigin.height + 'px', borderRadius: cardRadius,
         },
         {
           transform: 'translate3d(' + (liftTarget.x - liftOrigin.left) + 'px,' + (liftTarget.y - liftOrigin.top) + 'px,0)',
-          clipPath: clip(width, height, 'calc(var(--radius-lg, 15px) * ' + scale + ')'),
+          width: width + 'px', height: height + 'px', borderRadius: 'var(--radius-lg, 15px)',
         },
       ];
     };
@@ -8100,24 +8597,21 @@ function Reader(props) {
       if (started) return;
       started = true;
       // A previous drop can still be settling while the next card is held.
-      liftOrigin = card.getBoundingClientRect();
+      liftOrigin = (detach ? handle : card).getBoundingClientRect();
+      sourceTitle = open && !detach ? cardTitlePosition(card, liftOrigin) : null;
+      dragTitle = detach ? cardLabel(key) : (sourceTitle?.text || card.querySelector('.elr-card-capsule-title')?.textContent || cardLabel(key));
       const cardStyle = getComputedStyle(card);
-      const radius = cardStyle.borderRadius || '14px';
-      const border = cardStyle.borderColor || 'var(--dsw-alias-border-l2)';
+      cardRadius = cardStyle.borderRadius || 'var(--radius-lg, 15px)';
       const liquid = card.dataset.elrLiquid || '';
       const liquidInk = card.dataset.elrLiquidInk || '';
       // Freeze the surface material across the lift and drag preview.
-      const dragMaterial = {
-        background: cardStyle.background,
-        backdropFilter: cardStyle.backdropFilter,
-        boxShadow: cardStyle.boxShadow,
+      dragMaterial = { ...cardPreviewMaterial(card, cardStyle),
+        '--elr-card-grip-accent': cardStyle.getPropertyValue('--dsw-alias-brand-primary').trim(),
       };
       const location = dragLocation(x, y);
-      const animateLift = !reduceMotion() &&
+      const animateLift = open && !reduceMotion() &&
         (liftOrigin.height > CARD_HEADER_HEIGHT + 8 || liftOrigin.width > CARD_HEADER_HEIGHT + 8);
-      if (!animateLift) rememberCardPositions(key);
-      document.body.classList.add('elr-card-dragging');
-      gestureStart();
+      endCardGesture = startCardPointerGesture(floatingHost);
       setTermBubble(null);
       lastBox = location.box;
       lastScale = location.scale;
@@ -8125,33 +8619,21 @@ function Reader(props) {
       previewW = location.box.w;
       previewH = location.box.h;
       if (animateLift) {
-        card.setAttribute('data-elr-lift-source', '');
-        const shell = document.createElement('div');
-        Object.assign(shell.style, {
-          position: 'fixed',
-          left: liftOrigin.left + 'px',
-          top: liftOrigin.top + 'px',
-          width: liftOrigin.width + 'px',
-          height: liftOrigin.height + 'px',
-          margin: '0',
-          zIndex: '199',
-          pointerEvents: 'none',
-          boxSizing: 'border-box',
-          borderRadius: radius,
-          border: '1px solid ' + border,
-          ...dragMaterial,
-          contain: 'strict',
-          willChange: 'transform, clip-path',
-        });
-        floatingHost.appendChild(shell);
-        shrinkShell = shell;
-        shrinkAnim = shell.animate(shrinkFrames(location.box, location.scale),
-          { duration: 160, easing: 'cubic-bezier(.23, 1, .32, 1)', fill: 'both' });
+        if (!detach) card.setAttribute('data-elr-lift-source', '');
+        shrinkShell = createCardDragShell(floatingHost, liftOrigin, cardRadius, dragMaterial, dragTitle);
+        shrinkShell.classList.toggle('is-vertical', location.vertical);
+        const timing = { duration: 160, easing: 'cubic-bezier(.23, 1, .32, 1)', fill: 'both' };
+        shrinkAnim = shrinkShell.animate(shrinkFrames(location.box, location.scale), timing);
+        shrinkTitleMotion = animateCardTitle(shrinkShell, !detach && sourceTitle ? sourceTitle : { x: liftOrigin.width / 2, y: liftOrigin.height / 2 },
+          { x: location.box.w / 2, y: location.box.h / 2 }, timing);
         shrinkAnim.onfinish = handoffPreview;
       }
       hover = null;
       setGhost({
         key,
+        title: dragTitle,
+        detach,
+        lifted: false,
         lifting: Boolean(shrinkShell),
         vertical: location.vertical,
         scale: location.scale,
@@ -8161,28 +8643,24 @@ function Reader(props) {
         ...location.box,
       });
     };
-    handle.classList.add('is-pressed');
+    head.classList.add('is-card-grip-active');
     holdTimer = setTimeout(() => {
       holdTimer = 0;
       if (holdCancelled) return;
       dragArmed = true;
-      handle.classList.remove('is-pressed');
       startDrag(lastPointerX, lastPointerY);
     }, LONG_PRESS_MS);
     const painter = frameWriter(({ x, y }) => {
       const location = dragLocation(x, y);
       const { vertical, scale, box } = location;
-      const next = shrinkShell ? null : dockAt(x, y, location);
-      if (next?.column !== hover?.column || next?.origin !== hover?.origin
-        || next?.gapIndex !== hover?.gapIndex || next?.target !== hover?.target || next?.after !== hover?.after) {
-        hover = next;
-        setCardDrop(next);
-      }
+      const next = liftLayoutReady ? dockAt(x, y, location) : null;
+      const mergeTarget = !liftLayoutReady || next && !bottomDock ? null : mergeTargetAt(x, y, key, detach);
       const preview = cardGhostRef.current;
       if (!preview) return;
       if (vertical !== previewVertical) {
         previewVertical = vertical;
         preview.classList.toggle('is-vertical', vertical);
+        shrinkShell?.classList.toggle('is-vertical', vertical);
       }
       if (box.w !== previewW || box.h !== previewH) {
         previewW = box.w;
@@ -8191,12 +8669,13 @@ function Reader(props) {
         preview.style.height = box.h + 'px';
         if (!shrinkShell) sizeTransitionUntil = performance.now() + 160;
       }
-      preview.style.translate = box.x + 'px ' + box.y + 'px 0';
-      preview.style.transform = 'scale(' + scale + ')';
+      preview.style.translate = dragCapsuleTranslation(box);
+      preview.style.transform = 'translate(-50%, -50%) scale(' + scale + ')';
       if (shrinkAnim) {
         if (box.w !== lastBox.w || box.h !== lastBox.h || scale !== lastScale) {
           shrinkShell.style.translate = 'none';
           shrinkAnim.effect.setKeyframes(shrinkFrames(box, scale));
+          shrinkTitleMotion.effect.setKeyframes([shrinkTitleMotion.effect.getKeyframes()[0], { left: (box.w * scale / 2 - 1) + 'px', top: (box.h * scale / 2 - 1) + 'px' }]);
         } else {
           // Pointer movement is independent of the animated outline.
           const x = box.x + box.w * (1 - scale) / 2 - liftTarget.x;
@@ -8206,32 +8685,69 @@ function Reader(props) {
       }
       lastBox = box;
       lastScale = scale;
+      if (!liftLayoutReady) return;
+      merge.update(mergeTarget?.full ? null : mergeTarget?.anchor);
+      if (next?.column !== hover?.column || next?.origin !== hover?.origin
+        || next?.row !== hover?.row || next?.slot !== hover?.slot || next?.split !== hover?.split || next?.fillsSlot !== hover?.fillsSlot
+        || next?.gapIndex !== hover?.gapIndex || next?.target !== hover?.target || next?.after !== hover?.after) {
+        if (Boolean(next?.split) !== Boolean(hover?.split)) dockBounds = null;
+        hover = next;
+        setCardDrop(next);
+      }
     });
     const cleanup = (destinationFloating = isFloating, placeCard) => {
       if (cardGestureCancelRef.current !== cleanup) return;
       cardGestureCancelRef.current = null;
       clearTimeout(holdTimer);
+      merge.clear();
+      liftedDockCard.current = null;
       holdTimer = 0;
+      cancelAnimationFrame(liftFrame);
       painter.cancel();
       if (started && !reduceMotion()) {
-        const preview = shrinkShell || (performance.now() < sizeTransitionUntil ? cardGhostRef.current : null);
+        const preview = shrinkShell || ((!lifted || performance.now() < sizeTransitionUntil) ? cardGhostRef.current : null);
         const visibleBox = preview?.getBoundingClientRect();
-        const liftProgress = shrinkAnim?.effect.getComputedTiming().progress ?? 0;
-        const visibleSize = shrinkShell ? {
-          w: liftOrigin.width + (liftTarget.width - liftOrigin.width) * liftProgress,
-          h: liftOrigin.height + (liftTarget.height - liftOrigin.height) * liftProgress,
-        } : { w: visibleBox?.width, h: visibleBox?.height };
-        const settleSource = visibleBox ? { x: visibleBox.left, y: visibleBox.top, ...visibleSize } : lastBox;
+        const settleSource = visibleBox ? { x: visibleBox.left, y: visibleBox.top, w: visibleBox.width, h: visibleBox.height } : lastBox;
         const settleScale = visibleBox ? 1 : lastScale;
-        if (destinationFloating && settleSource) {
+        const returnNeeded = settleSource && (open || Math.abs(initial.width - settleSource.w * settleScale) > 1
+          || Math.abs(initial.height - settleSource.h * settleScale) > 1
+          || Math.hypot(initial.left - settleSource.x, initial.top - settleSource.y) > 1);
+        if (!lifted && !detach && returnNeeded && card.isConnected) {
+          const from = shrinkShell ? getComputedStyle(shrinkShell).borderRadius : 'var(--radius-lg, 15px)';
+          const startBox = {
+            left: settleSource.x, top: settleSource.y, width: settleSource.w * settleScale, height: settleSource.h * settleScale,
+          };
+          const fromTitle = (preview && cardTitlePosition(preview, startBox)) ?? { x: startBox.width / 2, y: startBox.height / 2 };
+          const toTitle = cardTitlePosition(card, initial) ?? { x: initial.width / 2, y: CARD_CAPSULE_HEIGHT / 2 };
+          const shell = createCardDragShell(floatingHost, startBox, from, dragMaterial, dragTitle);
+          shell.classList.add('is-hold-return');
+          shell.classList.toggle('is-vertical', Boolean(bottomOrigin));
+          card.setAttribute('data-elr-hold-return', '');
+          const timing = { duration: 180, easing: 'cubic-bezier(.22, 1, .36, 1)', fill: 'both' };
+          const titleMotion = animateCardTitle(shell, fromTitle, toTitle, timing);
+          const animation = shell.animate([
+            { transform: 'translate3d(0,0,0)', width: shell.style.width, height: shell.style.height, borderRadius: from },
+            { transform: 'translate3d(' + (initial.left - settleSource.x) + 'px,' + (initial.top - settleSource.y) + 'px,0)',
+              width: initial.width + 'px', height: initial.height + 'px', borderRadius: cardRadius },
+          ], timing);
+          const finishReturn = () => {
+            if (cardHoldReturns.current.get(card) !== finishReturn) return;
+            cardHoldReturns.current.delete(card);
+            card.removeAttribute('data-elr-hold-return');
+            animation.cancel();
+            titleMotion.cancel();
+            shell.remove();
+          };
+          cardHoldReturns.current.set(card, finishReturn);
+          void animation.finished.then(finishReturn, finishReturn);
+        } else if (lifted && destinationFloating && settleSource && (placeCard || !detach)) {
           floatingSettleRef.current = { key, from: { ...settleSource, scale: settleScale } };
         }
-        rememberCardPositions(key, true, settleSource, settleScale);
+        if (lifted) rememberCardPositions(key, true, !detach || placeCard ? settleSource : null, settleScale);
       }
-      handle.classList.remove('is-pressed');
+      head.classList.remove('is-card-grip-active');
       stopShrink();
       card.removeAttribute('data-elr-lift-source');
-      document.body.classList.remove('elr-card-dragging');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', cancel);
@@ -8243,8 +8759,12 @@ function Reader(props) {
         if (placeCard && destinationFloating !== isFloating) {
           cardMaterialHandoff.current = { key, source: card, floating: destinationFloating };
         }
-        placeCard?.();
-        gestureEnd();
+        if (placeCard) {
+          document.dispatchEvent(new Event('reader-card-drop'));
+          if (key === 'notes' && destinationFloating !== isFloating) deferNoteBody();
+          placeCard();
+        }
+        endCardGesture?.();
         setGhost(null);
         setCardDrop(null);
       }
@@ -8259,11 +8779,29 @@ function Reader(props) {
           clearTimeout(holdTimer);
           holdTimer = 0;
           holdCancelled = true;
-          handle.classList.remove('is-pressed');
+          head.classList.remove('is-card-grip-active');
         }
         return;
       }
       if (!started) startDrag(x, y);
+      if (!lifted && Math.hypot(x - startX, y - startY) > 8) {
+        lifted = true;
+        // Paint the first pointer movement before measuring and repacking the dock.
+        liftFrame = requestAnimationFrame(() => {
+          liftFrame = requestAnimationFrame(() => {
+            if (!isFloating && !detach) {
+              rememberCardPositions(key);
+              liftedDockCard.current = key;
+            }
+            dragCache = null;
+            dockBounds = null;
+            liftLayoutReady = true;
+            setGhost((current) => current?.key === key ? { ...current, lifted: true } : current);
+            painter.push({ x: lastPointerX, y: lastPointerY });
+          });
+        });
+      }
+      if (!lifted) return;
       painter.push({ x, y });
     };
     const finish = (e) => {
@@ -8272,28 +8810,34 @@ function Reader(props) {
       const inside = x >= 0 && y >= 0 && x <= window.innerWidth && y <= window.innerHeight;
       let destinationFloating = isFloating;
       let placeCard;
-      if (started && inside) {
+      if (started && lifted && inside && Math.hypot(x - startX, y - startY) > 8) {
+        if (!isFloating && !detach) liftedDockCard.current = key;
         const location = dragLocation(x, y);
         const { box } = location;
         const target = dockAt(x, y, location);
+        const mergeTarget = target && !bottomDock ? null : mergeTargetAt(x, y, key, detach);
         const readingPane = readingSpaceRef.current ?? capture.querySelector('.elr-main');
         const expand = !location.inDock && containsPoint(readingPane?.getBoundingClientRect(), x, y);
-        if (target && !expand) {
+        if (mergeTarget && mergeTarget.anchor === merge.ready && !mergeTarget.full) {
+          destinationFloating = Boolean(readShared().floatingCards[mergeTarget.anchor]);
+          placeCard = () => mergeCard(key, mergeTarget.anchor, detach);
+        } else if (mergeTarget?.full) {
+          // A full stack is not a valid landing target.
+        } else if (target && !expand) {
           destinationFloating = false;
           if (!target.origin) {
-            placeCard = () => dockFunctionCard(key, target.target, target.after, columnCount === 2 ? target.column : null);
+            placeCard = () => dockFunctionCard(key, target.target, target.after, target.column, bottomDock ? null : target, detach);
           }
         } else if (expand) {
-          const placed = placeFunctionCard({ ...size, x: box.x, y: box.y }, (open || expand) && !compactCards[key], bounds);
+          const placed = floatingCardDropBox(key, size, bounds, x, y, detach);
           destinationFloating = true;
-          placeCard = () => floatFunctionCard(key, { ...size, x: placed.x, y: placed.y }, bounds, open, expand);
+          placeCard = () => floatFunctionCard(key, { ...size, x: placed.x, y: placed.y }, bounds, open, expand, detach);
         }
       }
+      const expandCapsule = !open && !started && !holdCancelled && Math.hypot(x - startX, y - startY) <= 8
+        && inRect(initial, x, y);
       cleanup(destinationFloating, placeCard);
-      if (!started && !dragArmed && !holdCancelled && onTap && handle.isConnected) {
-        const target = handle.getBoundingClientRect();
-        if (x >= target.left && x <= target.right && y >= target.top && y <= target.bottom) onTap();
-      }
+      if (expandCapsule) openCardCapsule(key);
     };
     const onBlur = () => cleanup();
     const cancel = (e) => { if (e.pointerId === pointer) cleanup(); };
@@ -8402,50 +8946,98 @@ function Reader(props) {
 
   // (v38 #1) Per-card BOTTOM edge drag, right dock only.
   //
-  // v37 made the stacked cards share the column height evenly
-  // (`.elr-side-body > .elr-sec { flex: 1 1 auto }`). That is the right default,
-  // but it means "this card is taller" had nowhere to live: an even split is
-  // recomputed on every layout. So a stored pixel height pins ONE card
-  // (`flex: 0 0 auto`) and lets the others divide the remainder.
-  //
-  // The gesture follows the same rule as every other resize here: paint straight
-  // onto the DOM once per frame, commit to shared state once on pointerup.
+  const dockRowKeys = (key) => {
+    const row = sideRows.find(({ left, right }) => left === key || right === key);
+    return row?.left && row.right ? [row.left, row.right] : [key];
+  };
+
+  const linkedDockRowKeys = (key) => {
+    const index = sideRows.findIndex((row) => row.left === key || row.right === key);
+    return index >= 0 && sideRows[index + 1]?.wide ? dockRowKeys(key) : [key];
+  };
+
+  const toggleCardWindowOpen = (key) => {
+    const state = readShared();
+    const openField = CARD_OPEN_FIELDS[key];
+    const currentlyOpen = openField ? state[openField] : state.analysisOpen[key];
+    const floating = state.floatingCards[key];
+    const keys = dock === 'bottom' || floating ? [key] : linkedDockRowKeys(key);
+    const patch = cardOpenPatch(state, keys, !currentlyOpen);
+    if (currentlyOpen && floating) {
+      const card = floatingHost.querySelector('[data-elr-floating-card="' + key + '"]');
+      if (card) patch.floatingCards = { ...state.floatingCards, [key]: { ...floating, y: card.getBoundingClientRect().top } };
+    }
+    rememberCardFold(keys);
+    writeShared(patch);
+  };
+
+  function openCardCapsule(key) {
+    focusCardHandleRef.current = key;
+    toggleCardWindowOpen(key);
+  }
+
+  function neighboringDockCard(card, scroller) {
+    const rect = card.getBoundingClientRect();
+    const nextTop = rect.bottom + CARD_GRID_GAP;
+    return [...scroller.querySelectorAll('.elr-dock-slot > [data-elr-docked-card]:not(.is-collapsed)')].find((candidate) => {
+      if (candidate === card) return false;
+      const next = candidate.getBoundingClientRect();
+      return Math.abs(next.top - nextTop) < 2 && Math.abs(next.left - rect.left) < 2 && Math.abs(next.width - rect.width) < 2;
+    });
+  }
+
   const beginCardHeightResize = (key) => (event) => {
     if (event.button !== 0 || event.isPrimary === false || cardGestureCancelRef.current) return;
     const grip = event.currentTarget;
     const card = grip.closest('.elr-sec');
-    const scroller = card?.closest('.elr-feature-grid');
+    const row = card?.closest('.elr-dock-row');
+    const scroller = row?.closest('.elr-feature-grid');
     if (!scroller) return;
     event.preventDefault();
     event.stopPropagation();
     const { pointerId, clientY: startY } = event;
-    const minHeight = parseFloat(window.getComputedStyle(card).minHeight) || CARD_MIN_H;
-    const maxHeight = displayCardHeightLimit();
-    setCardMaxHeight(maxHeight);
-    const startHeight = card.getBoundingClientRect().height;
+    const members = linkedDockRowKeys(key);
+    const targets = [];
+    const addTarget = (surface, keys, property, sign = 1, height = surface.offsetHeight) => {
+      const min = Math.max(...keys.map((member) => dockCardMinimum(member)));
+      const max = Math.max(sideCardMaxHeight, min);
+      targets.push({ surface, keys, property, sign, height, min, max, previous: surface.style.getPropertyValue(property) });
+    };
+    if (members.length > 1 && !row.dataset.sideLane) {
+      addTarget(row, members, '--elr-dock-row-height', 1, card.offsetHeight);
+    } else {
+      for (const member of members) {
+        const surface = scroller.querySelector('[data-elr-docked-card="' + member + '"]:not(.is-collapsed)');
+        if (surface) addTarget(surface, [member], '--elr-dock-card-height');
+      }
+    }
+    const lower = members.length === 1 ? neighboringDockCard(card, scroller) : null;
+    if (lower) addTarget(lower, [lower.dataset.elrDockedCard], '--elr-dock-card-height', -1);
+    const minDelta = Math.min(0, Math.max(...targets.map(({ sign, height, min, max }) => sign > 0 ? min - height : height - max)));
+    const maxDelta = Math.max(0, Math.min(...targets.map(({ sign, height, min, max }) => sign > 0 ? max - height : height - min)));
     const startScroll = scroller.scrollTop;
     const edge = scroller.getBoundingClientRect().bottom - CARD_DOCK_BOTTOM_GAP;
-    const previousHeight = card.style.height;
-    const previousFlex = card.style.flex;
     let pointerY = startY;
-    let pending = startHeight;
-    let edgeGrowth = 0;
+    let pending = 0;
     let frame = 0;
     let moved = false;
+    const deltaAt = (scroll) => Math.round(clampPopup(pointerY - startY + scroll - startScroll, minDelta, maxDelta));
+    const apply = (delta) => {
+      for (const { surface, property, height, sign } of targets) surface.style.setProperty(property, (height + sign * delta) + 'px');
+    };
     const paint = (extend) => {
-      const target = clampPopup(startHeight + Math.min(pointerY, edge) - startY + edgeGrowth, minHeight, maxHeight);
-      const edgeSpeed = extend && pointerY > startY ? clampPopup((pointerY - edge + 24) / 32, 0, 1) : 0;
-      pending = Math.min(maxHeight, target + Math.ceil(edgeSpeed * 16));
-      card.style.height = pending + 'px';
-      card.style.flex = '0 0 auto';
-      if (pending > target) {
-        // Grow the card first so there is room to scroll, even if the column
-        // had no overflow when the pointer reached the bottom edge.
-        const growth = pending - target;
-        edgeGrowth += growth;
-        scroller.scrollTop += growth;
-      }
-      return edgeSpeed > 0 && pending < maxHeight;
+      const scroll = scroller.scrollTop;
+      pending = deltaAt(scroll);
+      const speed = extend && !lower && pointerY > startY ? clampPopup((pointerY - edge + 24) / 32, 0, 1) : 0;
+      const step = Math.min(maxDelta - pending, Math.ceil(speed * 16));
+      // Make room to scroll even when the last card is flush with the bottom.
+      apply(pending + step);
+      if (!step) return false;
+      scroller.scrollTop = scroll + step;
+      const nextScroll = scroller.scrollTop;
+      pending = deltaAt(nextScroll);
+      apply(pending);
+      return nextScroll > scroll && pending < maxDelta;
     };
     const tick = () => {
       frame = paint(true) ? window.requestAnimationFrame(tick) : 0;
@@ -8463,6 +9055,7 @@ function Reader(props) {
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', interrupt);
       window.removeEventListener('blur', cancel);
+      window.removeEventListener('keydown', escape);
       grip.removeEventListener('lostpointercapture', interrupt);
       if (frame) window.cancelAnimationFrame(frame);
       grip.classList.remove('is-resizing');
@@ -8473,17 +9066,21 @@ function Reader(props) {
     };
     const cancel = () => {
       if (!cleanup() || !moved) return;
-      card.style.height = previousHeight;
-      card.style.flex = previousFlex;
+      for (const { surface, property, previous } of targets) {
+        if (previous) surface.style.setProperty(property, previous);
+        else surface.style.removeProperty(property);
+      }
       scroller.scrollTop = startScroll;
     };
     const interrupt = (e) => { if (e.pointerId === pointerId) cancel(); };
+    const escape = (e) => { if (e.key === 'Escape') cancel(); };
     const up = (e) => {
       if (e.pointerId !== pointerId || cardGestureCancelRef.current !== cancel) return;
       if (moved) {
         pointerY = e.clientY;
         paint(false);
-        setCardHeights((prev) => ({ ...prev, [key]: Math.round(pending) }));
+        const heights = targets.flatMap(({ keys, height, sign }) => keys.map((member) => [member, height + sign * pending]));
+        setCardHeights((prev) => ({ ...prev, ...Object.fromEntries(heights) }));
       }
       cleanup();
     };
@@ -8497,13 +9094,14 @@ function Reader(props) {
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', interrupt);
     window.addEventListener('blur', cancel);
+    window.addEventListener('keydown', escape);
     grip.addEventListener('lostpointercapture', interrupt);
   };
 
   // (v32 #1) Below this the card content (a textarea, a filename, a URL) is
   // unreadable, so the per-card width drag refuses to go narrower.
   const CARD_MIN_W = 140;
-  const cardLabel = (key) => (
+  const cardLabel = (key) => key === 'notes' ? t('notes.title') : (
     key === 'selection' ? t('selection.title')
       : key === 'recent' ? t('recent.title')
         : key === 'terms' ? t('term.cardTitle')
@@ -8516,7 +9114,7 @@ function Reader(props) {
                       : key === 'clock' ? '时钟'
                         : '阅读助手'
   );
-  const cardDesc = (key) => (
+  const cardDesc = (key) => key === 'notes' ? t('notes.description') : (
     key === 'selection' ? '划词即时译文与编辑'
       : key === 'recent' ? '快速切换最近打开的文献'
         : key === 'terms' ? '文内专业术语解释记录'
@@ -8538,13 +9136,27 @@ function Reader(props) {
     const next = on ? CARD_KEYS.filter((k) => k === key || current.indexOf(k) !== -1)
       : current.filter((k) => k !== key);
     if (on) { writeShared({ cards: next }); return; }
-    const detached = { ...readShared().floatingCards };
+    const state = readShared();
+    const split = splitCardGroup(state, key);
+    const detached = { ...(split.floatingCards ?? state.floatingCards) };
     delete detached[key];
-    writeShared({ cards: next, floatingCards: detached });
+    writeShared({ ...split, cards: next, floatingCards: detached, dockRows: split.dockRows ?? state.dockRows ?? sideRows });
   };
   const closeCardMenu = (restoreFocus = false) => {
-    setCardMenuOpen(false);
-    if (restoreFocus) cardMenuButtonRef.current?.focus({ preventScroll: true });
+    const panel = cardMenuRef.current;
+    if (!panel) { setCardMenuOpen(false); return; }
+    if (panel.classList.contains('is-closing')) return;
+    const finish = () => {
+      if (cardMenuRef.current !== panel) return;
+      setCardMenuOpen(false);
+      if (restoreFocus) cardMenuButtonRef.current?.focus({ preventScroll: true });
+    };
+    if (reduceMotion()) finish();
+    else {
+      panel.classList.add('is-closing');
+      panel.addEventListener('animationend', finish, { once: true });
+      setTimeout(finish, 220);
+    }
   };
   const beginMenuCardDrag = (key) => (event) => {
     if (event.button !== 0 || event.isPrimary === false) return;
@@ -8553,22 +9165,21 @@ function Reader(props) {
     const pointer = event.pointerId;
     const startX = event.clientX;
     const startY = event.clientY;
-    const tileRect = tile.getBoundingClientRect();
     const menu = cardMenuRef.current;
     const menuRect = menu?.getBoundingClientRect();
     const viewport = popupViewport();
-    const grabX = clampPopup((startX - tileRect.left) / Math.max(1, tileRect.width), 0, 1);
-    const grabY = clampPopup((startY - tileRect.top) / Math.max(1, tileRect.height), 0, 1);
-    const capsule = {
-      w: Math.min(Math.max(170, tileRect.width), viewport.right - viewport.left),
-      h: Math.min(CARD_HEADER_HEIGHT, viewport.bottom - viewport.top),
-    };
+    const bottomRect = dock === 'bottom' && !workspaceStowed ? sideTopElRef.current?.getBoundingClientRect() : null;
+    const detach = stackMembers.has(key) || Boolean(cardGroups[key]);
+    const merge = trackCardMerge();
     let dragging = false;
     let ended = false;
     let ghostEl = null;
+    let endCardGesture;
     let rafId = 0;
     let latestX = startX;
     let latestY = startY;
+    let vertical = false;
+    let previewTarget;
 
     const isOutsideMenu = (clientX, clientY) => {
       if (!menuRect) return true;
@@ -8581,16 +9192,14 @@ function Reader(props) {
       const el = document.createElement('div');
       el.className = 'elr-drag-ghost' + toneCls;
       el.setAttribute('aria-hidden', 'true');
-      el.style.width = capsule.w + 'px';
-      el.style.height = capsule.h + 'px';
-      el.style.transform = 'scale(' + CARD_DRAG_FLOAT_SCALE + ')';
       if (menu) {
-        const style = getComputedStyle(menu);
         for (const name of ['elrLiquid', 'elrLiquidInk']) {
           if (menu.dataset[name]) el.dataset[name] = menu.dataset[name];
         }
-        Object.assign(el.style, { background: style.background, backdropFilter: style.backdropFilter, boxShadow: style.boxShadow });
+        Object.assign(el.style, cardPreviewMaterial(menu));
       }
+      el.style.backdropFilter = 'none';
+      el.style.webkitBackdropFilter = 'none';
 
       const name = document.createElement('span');
       name.className = 'elr-drag-ghost-label';
@@ -8604,10 +9213,20 @@ function Reader(props) {
     const paintGhost = () => {
       rafId = 0;
       if (!ghostEl) return;
-      const box = fitPopupBox({
-        ...capsule, x: latestX - grabX * capsule.w, y: latestY - grabY * capsule.h,
-      }, viewport);
-      ghostEl.style.translate = box.x + 'px ' + box.y + 'px 0';
+      vertical = isOverBottomDock(bottomRect, latestX, latestY, vertical);
+      const box = dragCapsuleBox(latestX, latestY, vertical, viewport);
+      ghostEl.classList.toggle('is-vertical', vertical);
+      ghostEl.style.width = box.w + 'px';
+      ghostEl.style.height = box.h + 'px';
+      ghostEl.style.translate = dragCapsuleTranslation(box);
+      const target = drawerDockTarget(latestX, latestY, key, previewTarget);
+      previewTarget = target;
+      setCardDrop((previous) => previous?.row === target?.row && previous?.slot === target?.slot
+        && previous?.anchor === target?.anchor && previous?.after === target?.after && previous?.split === target?.split
+        && previous?.fillsSlot === target?.fillsSlot ? previous : target);
+      const merged = !isOutsideMenu(latestX, latestY) || target && dock !== 'bottom'
+        ? null : mergeTargetAt(latestX, latestY, key, detach);
+      merge.update(merged?.full ? null : merged?.anchor);
     };
 
     const onMove = (ev) => {
@@ -8619,9 +9238,7 @@ function Reader(props) {
         const dy = latestY - startY;
         if (dx * dx + dy * dy < 36) return;
         dragging = true;
-        document.body.classList.add('elr-card-dragging');
-        try { document.body.style.userSelect = 'none'; } catch (_) {}
-        gestureStart();
+        endCardGesture = startCardPointerGesture(floatingHost);
         try { capture.setPointerCapture(pointer); } catch (_) {}
         ensureGhost();
         return;
@@ -8637,9 +9254,9 @@ function Reader(props) {
       window.removeEventListener('pointerup', onUp, true);
       window.removeEventListener('pointercancel', onCancel, true);
       window.removeEventListener('blur', onCancel);
+      window.removeEventListener('keydown', onKey, true);
       capture.removeEventListener('lostpointercapture', onCancel);
       try { if (capture.hasPointerCapture?.(pointer)) capture.releasePointerCapture(pointer); } catch (_) {}
-      try { document.body.style.userSelect = ''; } catch (_) {}
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -8647,49 +9264,73 @@ function Reader(props) {
       ghostEl?.remove();
       ghostEl = null;
       if (!dragging) return;
-      document.body.classList.remove('elr-card-dragging');
-      gestureEnd();
+      const mergeReady = merge.ready;
+      merge.clear();
+      setCardDrop(null);
+      endCardGesture?.();
       menuDragJustEndedRef.current = true;
       setTimeout(() => { menuDragJustEndedRef.current = false; }, 0);
       const dropX = ev?.clientX ?? latestX;
       const dropY = ev?.clientY ?? latestY;
       if (cancelled || !isOutsideMenu(dropX, dropY)) return;
+      const target = drawerDockTarget(dropX, dropY, key, previewTarget);
+      const mergeTarget = target && dock !== 'bottom' ? null : mergeTargetAt(dropX, dropY, key, detach);
+      if (mergeTarget?.full) return;
+      const canMerge = mergeTarget && mergeReady === mergeTarget.anchor;
+      if (!target && !canMerge && !inRect(readingSpaceRef.current?.getBoundingClientRect(), dropX, dropY)) return;
+      document.dispatchEvent(new Event('reader-card-drop'));
+      if (key === 'notes') deferNoteBody();
+      setCardEnabled(key, true);
+      if (canMerge) {
+        mergeCard(key, mergeTarget.anchor, detach);
+        closeCardMenu();
+        return;
+      }
+      if (target) {
+        dockFunctionCard(key, target.anchor, target.after, null, dock === 'bottom' ? null : target, detach);
+        closeCardMenu();
+        return;
+      }
 
       const bounds = popupViewport();
       const size = cardWindowBox(key, { left: dropX - 150, top: dropY - 24, width: 320, height: 260 });
-      const box = placeFunctionCard({
-        ...size,
-        x: dropX - Math.round(size.w / 2),
-        y: dropY - 24,
-      }, true, bounds);
+      const box = floatingCardDropBox(key, size, bounds, dropX, dropY, detach);
 
-      const state = readShared();
-      const currentCards = Array.isArray(state.cards) ? state.cards : [];
-      const nextCards = currentCards.indexOf(key) !== -1
-        ? currentCards
-        : CARD_KEYS.filter((k) => k === key || currentCards.indexOf(k) !== -1);
-      setFloatingBounds(bounds);
-      setFrontCard(key);
-      const previous = state.floatingCards || {};
-      const savedOpen = previous[key]?.dockedOpen;
-      const dockedOpen = typeof savedOpen === 'boolean' ? savedOpen : true;
       if (menu) cardMaterialHandoff.current = { key, source: menu, floating: true };
-      writeShared({
-        cards: nextCards,
-        floatingCards: { ...previous, [key]: { ...box, dockedOpen } },
-        ...cardOpenPatch(state, [key], true),
-      });
+      floatFunctionCard(key, box, bounds, openCards[key], true, detach);
       closeCardMenu();
     };
 
     const onUp = (ev) => finish(ev, false);
     const onCancel = (ev) => finish(ev, true);
+    const onKey = (event) => {
+      if (!dragging || event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      finish(null, true);
+    };
     window.addEventListener('pointermove', onMove, { passive: true, capture: true });
     window.addEventListener('pointerup', onUp, true);
     window.addEventListener('pointercancel', onCancel, true);
     window.addEventListener('blur', onCancel);
+    window.addEventListener('keydown', onKey, true);
     capture.addEventListener('lostpointercapture', onCancel);
   };
+  function drawerDockTarget(x, y, key, previous) {
+    if (dock !== 'bottom') return sideWorkspaceDrop(x, y, key, previous);
+    const grid = sideTopElRef.current?.querySelector('.elr-feature-grid');
+    if (workspaceStowed || !inRect(grid?.getBoundingClientRect(), x, y)) return null;
+    const entries = [...grid.querySelectorAll('[data-elr-docked-card]')].filter((card) => card.dataset.elrDockedCard !== key);
+    const next = entries.find((card) => {
+      const rect = card.getBoundingClientRect();
+      return x < rect.left + rect.width / 2;
+    });
+    const anchor = next ?? entries.at(-1);
+    const rect = anchor?.getBoundingClientRect() ?? grid.getBoundingClientRect();
+    return { anchor: anchor?.dataset.elrDockedCard, after: !next, slot: 'wide', column: 0,
+      gapIndex: next ? entries.indexOf(next) : entries.length,
+      lineRect: { x: !next && anchor ? rect.right + 2 : rect.left, y: rect.top + 4, w: 2, h: Math.max(12, rect.height - 8), vertical: true } };
+  }
   const applyCardLayout = (preset) => {
     cardGestureCancelRef.current?.();
     cancelCardFolds();
@@ -8720,7 +9361,7 @@ function Reader(props) {
     layoutMenuRef.current?.querySelector('.elr-save-layout')?.focus();
   };
   const setDockedCardsOpen = (open) => {
-    rememberCardFold();
+    rememberCardFold(dockedCards);
     setTermBubble(null);
     writeShared(cardOpenPatch(readShared(), dockedCards, open));
   };
@@ -8817,11 +9458,12 @@ function Reader(props) {
     const isFloating = Boolean(floatingCards[key]);
     const root = isFloating ? floatingHost : sideTopElRef.current;
     const card = root?.querySelector((isFloating ? '[data-elr-floating-card="' : '[data-elr-docked-card="') + key + '"]');
-    const handle = card?.querySelector('.elr-card-toggle');
+    const handle = card?.querySelector('.elr-card-drag-grip');
     if (!handle) return;
     focusCardHandleRef.current = null;
     handle.focus({ preventScroll: true });
-  }, [floatingCards, floatingHost, ownsCardWindows]);
+  }, [floatingCards, floatingHost, ownsCardWindows, selectionCardOpen, recentOpen, marksOpen, termsOpen,
+    notesOpen, analysisOpen, albumOpen, ambientOpen, clockOpen]);
 
   React.useLayoutEffect(() => {
     if (!cardContext) return;
@@ -8962,7 +9604,7 @@ function Reader(props) {
     const scrollAcross = (event) => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.deltaX || !event.deltaY) return;
       const target = event.target;
-      if (target.closest?.('input, select, textarea, [contenteditable="true"], .elr-detail-navigation, .elr-detail-content')) return;
+      if (target.closest?.('input, select, textarea, [contenteditable="true"], .elr-detail-navigation, .elr-detail-content, .elr-notes')) return;
       const body = target.closest?.('.elr-out, .elr-agent-feed, .elr-agent-compose > .elr-agent-quotes, .elr-sel-text, .elr-selection-content, .elr-recent-list, .elr-terms-list, .elr-recent-empty');
       if (body && body.scrollHeight > body.clientHeight + 1) return;
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1;
@@ -8986,20 +9628,23 @@ function Reader(props) {
     if (!cardMenuOpen) return;
     const menu = cardMenuRef.current;
     const trigger = cardMenuButtonRef.current;
-    if (!hasPaper || !menu || !trigger) { closeCardMenu(); return; }
+    const workspace = sideTopElRef.current;
+    if (!hasPaper || !menu || !trigger || !workspace) { closeCardMenu(); return; }
     const updatePosition = () => {
       const bounds = popupViewport();
-      const anchor = trigger.getBoundingClientRect();
-      const width = Math.min(412, bounds.right - bounds.left);
-      const belowY = clampPopup(anchor.bottom + 6, bounds.top, bounds.bottom);
-      const aboveY = clampPopup(anchor.top - 6, bounds.top, bounds.bottom);
+      const panel = workspace.getBoundingClientRect();
+      const bottomDock = dock === 'bottom';
+      const opensRight = isLeftSide;
+      const edge = clampPopup(bottomDock ? panel.right : opensRight ? panel.right - 1 : panel.left + 1, bounds.left, bounds.right);
+      const availableWidth = opensRight ? bounds.right - edge : edge - bounds.left;
+      const width = Math.min(336, Math.max(1, availableWidth));
+      const top = bottomDock ? bounds.top : Math.max(bounds.top, panel.top);
+      const bottom = bottomDock ? Math.min(bounds.bottom, panel.top + 1) : bounds.bottom;
       menu.style.width = width + 'px';
-      const spaceBelow = bounds.bottom - belowY;
-      const spaceAbove = aboveY - bounds.top;
-      const opensUp = menu.scrollHeight + 2 > spaceBelow && spaceAbove > spaceBelow;
-      menu.style.maxHeight = (opensUp ? spaceAbove : spaceBelow) + 'px';
-      menu.style.left = clampPopup(anchor.right - width, bounds.left, bounds.right - width) + 'px';
-      menu.style.top = (opensUp ? aboveY - menu.offsetHeight : belowY) + 'px';
+      menu.style.maxHeight = Math.max(1, bottom - top) + 'px';
+      menu.style.left = (opensRight ? edge : edge - width) + 'px';
+      menu.style.top = bottomDock ? 'auto' : top + 'px';
+      menu.style.bottom = bottomDock ? Math.max(0, window.innerHeight - bottom) + 'px' : 'auto';
     };
     const dismissOutside = (event) => {
       if (!menu.contains(event.target) && !trigger.contains(event.target)) closeCardMenu();
@@ -9010,7 +9655,7 @@ function Reader(props) {
       closeCardMenu(true);
     };
     updatePosition();
-    menu.querySelector('input')?.focus({ preventScroll: true });
+    menu.querySelector('button')?.focus({ preventScroll: true });
     document.addEventListener('pointerdown', dismissOutside, true);
     document.addEventListener('focusin', dismissOutside);
     document.addEventListener('keydown', dismissOnEscape);
@@ -9021,7 +9666,8 @@ function Reader(props) {
     viewport?.addEventListener('resize', updatePosition);
     viewport?.addEventListener('scroll', updatePosition);
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(updatePosition) : null;
-    if (sideTopElRef.current) observer?.observe(sideTopElRef.current);
+    observer?.observe(workspace);
+    if (readingSpaceRef.current) observer?.observe(readingSpaceRef.current);
     return () => {
       document.removeEventListener('pointerdown', dismissOutside, true);
       document.removeEventListener('focusin', dismissOutside);
@@ -9033,7 +9679,7 @@ function Reader(props) {
       viewport?.removeEventListener('scroll', updatePosition);
       observer?.disconnect();
     };
-  }, [cardMenuOpen, hasPaper]);
+  }, [cardMenuOpen, hasPaper, dock, isLeftSide]);
 
   // Resize both panes together. Keep pointer updates local to the layout and
   // save the user's preferred size once, when they release the divider.
@@ -9498,19 +10144,20 @@ function Reader(props) {
     observer.observe(capsule);
     return () => { observer.disconnect(); space.style.removeProperty('--elr-capsule-space'); };
   }, [hasPdf, capsulePosition]);
+  const capsuleGlyph = (kind) => h('span', { className: 'elr-reader-glyph is-' + kind, 'aria-hidden': true });
   const readingCapsule = hasPdf ? h('div', {
     ref: readingCapsuleRef, className: 'elr-reader-capsule', role: 'group', 'aria-label': 'PDF 阅读工具',
   },
       h('div', { className: 'elr-reader-cluster' },
-        h('button', { type: 'button', className: 'elr-btn elr-reader-symbol', title: t('page.prev'),
-          'aria-label': t('page.prev'), onClick: () => goPage(-1) }, readerIcon('previous', 16)),
+        h('button', { type: 'button', className: 'elr-btn elr-reader-control elr-reader-symbol', title: t('page.prev'),
+          'aria-label': t('page.prev'), onClick: () => goPage(-1) }, capsuleGlyph('prev')),
         h('span', { className: 'elr-reader-page' }, pageNum + ' / ' + pageCount),
-        h('button', { type: 'button', className: 'elr-btn elr-reader-symbol', title: t('page.next'),
-          'aria-label': t('page.next'), onClick: () => goPage(1) }, readerIcon('next', 16))
+        h('button', { type: 'button', className: 'elr-btn elr-reader-control elr-reader-symbol', title: t('page.next'),
+          'aria-label': t('page.next'), onClick: () => goPage(1) }, capsuleGlyph('next'))
       ),
       h('div', { className: 'elr-reader-cluster' },
-        h('button', { type: 'button', className: 'elr-btn elr-reader-symbol', disabled: !showOriginalPdf,
-          title: t('zoom.out'), 'aria-label': t('zoom.out'), onClick: () => zoom(-1) }, readerIcon('zoomOut', 16)),
+        h('button', { type: 'button', className: 'elr-btn elr-reader-control elr-reader-symbol', disabled: !showOriginalPdf,
+          title: t('zoom.out'), 'aria-label': t('zoom.out'), onClick: () => zoom(-1) }, capsuleGlyph('zoom-out')),
         // (v28 #3, revised) One merged control: type any percentage, or open the
         // caret for the presets. The native spinner stays suppressed because it
         // duplicated the 缩小 / 放大 buttons beside it.
@@ -9535,12 +10182,12 @@ function Reader(props) {
           }),
           h('span', { className: 'elr-zoom-suffix' }, '%'),
           h('button', {
-            ref: zoomCaretRef, className: 'elr-zoom-caret',
+            ref: zoomCaretRef, className: 'elr-zoom-caret elr-reader-control',
             disabled: !showOriginalPdf,
             'aria-label': t('zoom.label'), title: t('zoom.label'),
             'aria-expanded': zoomMenuOpen,
             onClick: (e) => { e.preventDefault(); setMenuMotionInput(zoomPopupRef.current, !e.detail); setZoomMenuOpen((v) => !v); },
-          }, readerIcon(zoomMenuOpen ? 'up' : 'down', '.84em')),
+          }, capsuleGlyph(zoomMenuOpen ? 'up' : 'down')),
           h('div', { ref: zoomPopupRef, className: 'elr-zoom-menu elr-capsule-popover', popover: 'manual', inert: !zoomMenuOpen,
             onToggle: (e) => setCapsuleMenuOrigin(e, zoomCaretRef.current) },
                 h('button', { type: 'button', className: 'elr-zoom-item', onClick: () => {
@@ -9556,21 +10203,21 @@ function Reader(props) {
                 }, p + '%'))
               )
         ),
-        h('button', { type: 'button', className: 'elr-btn elr-reader-symbol', disabled: !showOriginalPdf,
-          title: t('zoom.in'), 'aria-label': t('zoom.in'), onClick: () => zoom(1) }, readerIcon('zoomIn', 16))
+        h('button', { type: 'button', className: 'elr-btn elr-reader-control elr-reader-symbol', disabled: !showOriginalPdf,
+          title: t('zoom.in'), 'aria-label': t('zoom.in'), onClick: () => zoom(1) }, capsuleGlyph('zoom-in'))
       ),
       h('div', { className: 'elr-reader-cluster' },
-        pdfAnalysisReady ? h('button', { type: 'button', className: 'elr-btn elr-reader-compare',
+        pdfAnalysisReady ? h('button', { type: 'button', className: 'elr-btn elr-reader-control elr-reader-compare',
           'data-tour': 'compare',
           'aria-pressed': comparison,
           onClick: (event) => switchPdfMode(comparison ? 'pdf' : 'compare', event) }, comparison ? '原文阅读' : '对照翻译') : null,
-        h('button', { type: 'button', className: 'elr-btn elr-reader-symbol elr-reader-capture',
+        h('button', { type: 'button', className: 'elr-btn elr-reader-control elr-reader-symbol elr-reader-capture',
           disabled: !pdfAnalysisReady || !showOriginalPdf || Boolean(figureActivity?.busy),
           title: t('figure.screenshot'), 'aria-label': t('figure.screenshot'), 'aria-pressed': figurePicking,
-          onClick: toggleFigurePicker }, readerIcon('capture')),
-        h('button', { ref: pdfOptionsButton, type: 'button', className: 'elr-btn elr-reader-more', popoverTarget: pdfOptionsId,
+          onClick: toggleFigurePicker }, capsuleGlyph('capture')),
+        h('button', { ref: pdfOptionsButton, type: 'button', className: 'elr-btn elr-reader-control elr-reader-more', popoverTarget: pdfOptionsId,
           onClick: (e) => setMenuMotionInput(pdfOptionsRef.current, !e.detail),
-          'aria-haspopup': 'dialog', 'aria-label': '更多阅读选项', title: '更多阅读选项' }, readerIcon('down', '.87em')),
+          'aria-haspopup': 'dialog', 'aria-label': '更多阅读选项', title: '更多阅读选项' }, capsuleGlyph('down')),
         h('div', { ref: pdfOptionsRef, id: pdfOptionsId, className: 'elr-reader-options elr-capsule-popover', role: 'dialog',
           'aria-label': '更多阅读选项', popover: 'auto',
           onBeforeToggle: (e) => { e.currentTarget.inert = e.newState === 'closed'; },
@@ -9657,7 +10304,7 @@ function Reader(props) {
     h('div', { className: 'elr-head-actions' },
       h('button', {
         type: 'button', className: 'elr-icon-btn elr-fullscreen-btn',
-        'aria-label': fullscreenLabel, title: fullscreenLabel, onClick: toggleFullscreen,
+        'aria-label': fullscreenLabel, title: fullscreenLabel, onClick: () => toggleFullscreen(),
       }, h('span', { className: 'elr-fullscreen-icon' + (fullscreenActive ? ' is-active' : ''), 'aria-hidden': true },
         h('span'), h('span'), h('span'), h('span')
       )),
@@ -9707,6 +10354,7 @@ function Reader(props) {
       }) : null,
       showPdfStart ? h(PaperLibrary, {
         onOpen: openRecent,
+        onNoteSource: openNoteSource,
         onOpenFile: openPdfPicker, onSettings: openModelSettings,
         version: props.version, availableUpdate: props.availableUpdate, updateState: props.updateState, onOpenUpdate: props.onOpenUpdate, readerError: pdfError, tone: toneCls,
       }) : null,
@@ -9830,22 +10478,22 @@ function Reader(props) {
     ) : mainContent
   );
 
+  const cardDragGrip = (label, props) => h('button', {
+    ...props, type: 'button', className: 'elr-card-drag-grip', 'aria-label': label, title: label,
+  }, h('span', { className: 'elr-card-grip-dots', 'aria-hidden': true }, h('i'), h('i'), h('i')));
+  const cardCapsuleHeader = (key, label, props = {}) => h('div', { className: 'elr-function-head elr-card-capsule-head' },
+    h('button', { ...props, type: 'button', className: 'elr-card-capsule-trigger',
+      'aria-expanded': false, 'aria-label': '展开' + label,
+      onPointerDown: beginCardDrag(key, false),
+      onClick: (event) => { if (event.detail === 0 && !event.altKey) openCardCapsule(key); },
+    }, h('span', { className: 'elr-card-capsule-title elr-card-label' }, label))
+  );
+  const cardFoldControl = (key, label, open) => h('button', {
+    type: 'button', className: 'elr-card-toggle elr-card-head-action', 'aria-expanded': open,
+    'aria-label': (open ? '收起' : '展开') + label,
+    title: (open ? '收起' : '展开') + label, onClick: () => toggleCardWindowOpen(key),
+  }, h('span', { 'aria-hidden': true }, open ? '−' : '+'));
   const cardHeader = (key, open) => {
-    const toggleOpen = () => {
-      const state = readShared();
-      const openField = CARD_OPEN_FIELDS[key];
-      const currentlyOpen = openField ? state[openField] : state.analysisOpen[key];
-      const patch = cardOpenPatch(state, [key], !currentlyOpen);
-      const saved = state.floatingCards[key];
-      if (currentlyOpen && saved) {
-        // Expanded cards may have been clamped upwards by the viewport.
-        // Keep their visible top when the smaller collapsed layout fits.
-        const card = floatingHost.querySelector('[data-elr-floating-card="' + key + '"]');
-        if (card) patch.floatingCards = { ...state.floatingCards, [key]: { ...saved, y: card.getBoundingClientRect().top } };
-      }
-      rememberCardFold();
-      writeShared(patch);
-    };
     const openContext = (event, keyboard = false) => {
       event.preventDefault();
       event.stopPropagation();
@@ -9857,6 +10505,27 @@ function Reader(props) {
     const reorderByKeyboard = (delta, columnShift = 0) => {
       const state = readShared();
       if (state.floatingCards?.[key]) return;
+      if (dock !== 'bottom') {
+        const index = sideRows.findIndex((row) => Object.values(row).includes(key));
+        const row = sideRows[index];
+        if (!row) return;
+        const slot = Object.keys(row).find((name) => row[name] === key);
+        const nextRow = sideRows[index + delta];
+        if (!columnShift && !nextRow) return;
+        rememberCardPositions(null, true);
+        focusCardHandleRef.current = key;
+        if (columnShift) {
+          const side = columnShift < 0 ? 'left' : 'right';
+          if (slot === side || slot === 'wide') return;
+          const reordered = sideRows.slice();
+          reordered[index] = { [slot]: row[side], [side]: key };
+          writeShared({ dockRows: reordered });
+        } else {
+          const anchor = Object.values(nextRow)[0];
+          dockFunctionCard(key, anchor, delta > 0, null, { anchor, slot, after: delta > 0 });
+        }
+        return;
+      }
       const currentEntry = workspaceCards.find((item) => item.key === key);
       if (!currentEntry) return;
       const col = currentEntry.column;
@@ -9876,32 +10545,30 @@ function Reader(props) {
       focusCardHandleRef.current = key;
       dockFunctionCard(key, colCards[nextPos], delta > 0, columnCount === 2 ? col : null);
     };
+    const keyShortcuts = 'Alt+Enter Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight Shift+F10';
+    const onKeyDown = (event) => {
+      if (event.repeat) return;
+      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) openContext(event, true);
+      if (event.altKey && event.key === 'Enter') {
+        event.preventDefault();
+        toggleFunctionCardFloat(key, open, event.currentTarget);
+      } else if (event.altKey && dock !== 'bottom' && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+        event.preventDefault();
+        reorderByKeyboard(event.key === 'ArrowUp' ? -1 : 1);
+      } else if (event.altKey && dock === 'bottom' && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        event.preventDefault();
+        reorderByKeyboard(event.key === 'ArrowLeft' ? -1 : 1);
+      } else if (event.altKey && dock !== 'bottom' && columnCount === 2 && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        event.preventDefault();
+        reorderByKeyboard(0, event.key === 'ArrowLeft' ? -1 : 1);
+      }
+    };
+    const headerActions = { onKeyDown, onContextMenu: openContext, 'aria-keyshortcuts': keyShortcuts };
+    if (!open) return cardCapsuleHeader(key, cardLabel(key), headerActions);
     return h('div', { className: 'elr-function-head' },
-      h('button', {
-        type: 'button', className: 'elr-card-toggle', 'aria-expanded': open,
-        'aria-keyshortcuts': 'Alt+Enter Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight Shift+F10',
-        onPointerDown: beginCardDrag(key, open, toggleOpen),
-        onContextMenu: openContext,
-        // Pointer capture resolves taps and drags. Native keyboard activation still produces a click.
-        onClick: (event) => { if (event.detail === 0) toggleOpen(); },
-        onKeyDown: (event) => {
-          if (event.repeat) return;
-          if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) openContext(event, true);
-          if (event.altKey && event.key === 'Enter') {
-            event.preventDefault();
-            toggleFunctionCardFloat(key, open, event.currentTarget);
-          } else if (event.altKey && dock !== 'bottom' && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
-            event.preventDefault();
-            reorderByKeyboard(event.key === 'ArrowUp' ? -1 : 1);
-          } else if (event.altKey && dock === 'bottom' && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
-            event.preventDefault();
-            reorderByKeyboard(event.key === 'ArrowLeft' ? -1 : 1);
-          } else if (event.altKey && dock !== 'bottom' && columnCount === 2 && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
-            event.preventDefault();
-            reorderByKeyboard(0, event.key === 'ArrowLeft' ? -1 : 1);
-          }
-        },
-      }, h('span', { className: 'elr-card-label' }, cardLabel(key)))
+      h('span', { className: 'elr-card-head-name elr-card-label', title: cardLabel(key) }, cardLabel(key)),
+      cardDragGrip('拖动' + cardLabel(key), { ...headerActions, onPointerDown: beginCardDrag(key, open) }),
+      h('div', { className: 'elr-card-head-actions' }, cardFoldControl(key, cardLabel(key), open))
     );
   };
 
@@ -10484,7 +11151,8 @@ function Reader(props) {
     type: 'button',
     className: 'elr-card-tile ' + (on ? 'is-on' : 'is-off'),
     'aria-pressed': on,
-    onPointerDown: !on ? beginMenuCardDrag(key) : undefined,
+    title: cardDesc(key),
+    onPointerDown: beginMenuCardDrag(key),
     onClick: (e) => {
       e.stopPropagation();
       if (menuDragJustEndedRef.current) return;
@@ -10496,11 +11164,12 @@ function Reader(props) {
       on && floatingCards[key] ? h('span', { className: 'elr-card-tile-float' }, '悬浮中') : null,
       h('span', { className: 'elr-card-tile-state', 'aria-hidden': true }, on ? '✓' : '+')
     ),
-    h('span', { className: 'elr-card-tile-desc' }, cardDesc(key))
+    h('span', { className: 'elr-card-sample', 'data-sample': key, 'aria-hidden': true },
+      h('span'), h('span'), h('span'), h('span'))
   );
   const cardMenu = cardMenuOpen && hasPaper
     ? createPortal(h('div', {
-      ref: cardMenuRef, className: 'elr-card-menu' + toneCls,
+      ref: cardMenuRef, className: 'elr-card-menu elr-card-drawer is-' + (dock === 'bottom' ? 'bottom' : isLeftSide ? 'left' : 'right') + toneCls,
       role: 'dialog', 'aria-label': t('card.manage'),
     },
       h('div', { className: 'elr-card-menu-head' },
@@ -10510,7 +11179,7 @@ function Reader(props) {
         ),
         h('button', { type: 'button', className: 'elr-btn elr-card-menu-reset', onClick: resetCardLayout }, t('card.resetLayout'))
       ),
-      h('div', { className: 'elr-card-menu-section' },
+      h('div', { className: 'elr-card-menu-section elr-card-drawer-active' },
         h('div', { className: 'elr-card-menu-section-head' },
           h('span', null, '已启用的卡片'),
           h('span', { className: 'elr-card-menu-section-badge' }, String(activeCardKeys.length))
@@ -10519,7 +11188,7 @@ function Reader(props) {
           ? h('div', { className: 'elr-card-menu-grid' }, activeCardKeys.map((key) => renderCardTile(key, true)))
           : h('div', { className: 'elr-card-menu-empty' }, '暂无已启用的卡片，点击下方卡片即可添加。')
       ),
-      h('div', { className: 'elr-card-menu-section' },
+      h('div', { className: 'elr-card-menu-section elr-card-drawer-inactive' },
         h('div', { className: 'elr-card-menu-section-head' },
           h('span', null, '未启用的卡片'),
           h('span', { className: 'elr-card-menu-section-badge' }, String(inactiveCardKeys.length))
@@ -10592,7 +11261,15 @@ function Reader(props) {
     onUpdate: saveAmbientConfig,
     onMoveFloating: moveFloatingClock,
   });
+  const notesCard = enabledCards.includes('notes') && hasPaper
+    ? h('div', { className: 'elr-notes-card' },
+      cardHeader('notes', notesOpen),
+      h('div', { className: 'elr-card-fold-content elr-notes-body', inert: !notesOpen || noteBodyDeferred },
+        noteBodyDeferred ? null : h(NotesPanel, { key: paperId, paper: mode === 'pdf' ? paperId || null : null,
+          page: pdfAnalysisReady ? pageNum : null, visible: notesOpen, onSource: openNoteSource })))
+    : null;
   const cardNodes = {
+    notes: notesCard,
     selection: selCard, recent: recentSection, terms: termsSection, marks: marksSection,
     summary: analysisCard('summary', summaryPanel, summaryActions),
     references: analysisCard('references', referencesPanel, referencesActions),
@@ -10603,7 +11280,7 @@ function Reader(props) {
     clock: clockCard,
   };
   const openCards = {
-    selection: selectionCardOpen, recent: recentOpen, marks: marksOpen, terms: termsOpen,
+    selection: selectionCardOpen, recent: recentOpen, marks: marksOpen, terms: termsOpen, notes: notesOpen,
     summary: analysisOpen.summary, references: analysisOpen.references,
     figure: analysisOpen.figure, agent: analysisOpen.agent,
     album: albumOpen,
@@ -10627,17 +11304,109 @@ function Reader(props) {
     const running = (key === 'summary' && summaryBusy) || (key === 'references' && referencesBusy);
     return running ? h('span', { className: 'elr-card-beam', 'aria-hidden': true }) : null;
   };
-  const dockedCards = functionCardOrder(sectionOrder).filter((key) => enabledCards.includes(key) && !floatingCards[key]);
-  const floatingCardNodes = hasPaper && ownsCardWindows ? enabledCards.filter((key) => floatingCards[key]).map((key) => {
+  const dockedCards = functionCardOrder(sectionOrder).filter((key) => enabledCards.includes(key) && !floatingCards[key] && !stackMembers.has(key));
+  const advanceStack = (key, card) => {
+    const advance = () => {
+      const state = readShared();
+      const group = normalizeCardGroups(state.cardGroups, state.cards)[key];
+      if (!group || group.members.length < 2) return false;
+      const next = group.members[(group.members.indexOf(group.active) + 1) % group.members.length];
+      writeShared({ ...(next === key ? {} : cardOpenPatch(state, [next], true)), cardGroups: {
+        ...state.cardGroups, [key]: { ...group, active: next },
+      } });
+      return true;
+    };
+    if (reduceMotion() || !card?.animate) { advance(); return; }
+    const current = stackFlips.current.get(key);
+    if (current) { current.queued += 1; return; }
+    const flip = { queued: 1, animation: null };
+    stackFlips.current.set(key, flip);
+    const run = async () => {
+      while (flip.queued && card.isConnected) {
+        flip.queued -= 1;
+        const turn = (start, end, easing) => card.animate([
+          { transform: 'perspective(1000px) rotateY(' + start + 'deg)' },
+          { transform: 'perspective(1000px) rotateY(' + end + 'deg)' },
+        ], { duration: 140, easing, fill: 'both' });
+        const outgoing = flip.animation = turn(0, 90, 'cubic-bezier(.55, .1, .8, .65)');
+        await outgoing.finished;
+        let advanced;
+        flushSync(() => { advanced = advance(); });
+        if (!advanced) break;
+        const incoming = flip.animation = turn(-90, 0, 'cubic-bezier(.2, .35, .45, 1)');
+        outgoing.cancel();
+        await incoming.finished;
+        incoming.cancel();
+      }
+    };
+    void run().catch(() => {}).finally(() => {
+      flip.animation?.cancel();
+      if (stackFlips.current.get(key) === flip) stackFlips.current.delete(key);
+    });
+  };
+  const renderCardContent = (key) => {
+    const group = cardGroups[key];
+    if (!group) return cardNodes[key];
+    const open = openCards[key];
+    const current = group.active;
+    const next = group.members[(group.members.indexOf(current) + 1) % group.members.length];
+    return h('div', { className: 'elr-card-stack' },
+      !open ? cardCapsuleHeader(key, cardLabel(current), {
+        'aria-keyshortcuts': 'Alt+Enter',
+        onKeyDown: (event) => {
+          if (!event.altKey || event.key !== 'Enter') return;
+          event.preventDefault();
+          toggleFunctionCardFloat(key, false, event.currentTarget);
+        },
+      }) : h('div', { className: 'elr-card-stack-head' },
+        h('button', { type: 'button', className: 'elr-card-head-name elr-card-stack-current elr-card-toggle',
+          'aria-label': cardLabel(current) + '，切换卡片', title: '切换到' + cardLabel(next),
+          onClick: (event) => advanceStack(key, event.currentTarget.closest('.elr-sec')),
+        }, h('span', { className: 'elr-card-label' }, cardLabel(current)),
+        h('span', { className: 'elr-card-switch-symbol', 'aria-hidden': true }, '⇄')),
+        cardDragGrip('拖动卡片组，按 Alt 拖出当前卡片', {
+          'aria-keyshortcuts': 'Alt+Enter',
+          onPointerDown: (event) => {
+            const detach = event.altKey;
+            beginCardDrag(detach ? current : key, true, detach)(event);
+          },
+          onKeyDown: (event) => {
+            if (!event.altKey || event.key !== 'Enter') return;
+            event.preventDefault();
+            const rect = event.currentTarget.getBoundingClientRect();
+            const bounds = popupViewport();
+            focusCardHandleRef.current = current;
+            floatFunctionCard(current, cardWindowBox(current, rect), bounds, true, true, true);
+          },
+        }),
+        h('div', { className: 'elr-card-head-actions' },
+          cardFoldControl(key, cardLabel(current), open),
+          h('button', { type: 'button', className: 'elr-card-head-action elr-card-stack-split', 'aria-label': '拆分卡片',
+            title: '拆出' + cardLabel(current), onClick: (event) => splitStackWindow(key, event.currentTarget, event.detail === 0),
+          }, h('span', { className: 'elr-card-split-symbol', 'aria-hidden': true }))
+        )
+      ),
+      group.members.map((member) => h('div', { key: member, role: 'region', 'aria-label': cardLabel(member),
+        className: 'elr-card-stack-pane', hidden: !open || group.active !== member, inert: !open || group.active !== member },
+      cardNodes[member], member !== key ? cardBeam(member) : null))
+    );
+  };
+  function floatingCardMinimum(key) {
+    const minWidth = key === 'clock' ? 248 : 208;
+    let minHeight = 130;
+    if (hasEditorCard(key)) minHeight = EDITOR_CARD_MIN_H;
+    else if (key === 'selection') minHeight = CARD_MIN_H;
+    else if (key === 'marks') minHeight = MARKS_CARD_MIN_H;
+    else if (key === 'clock') minHeight = clockStyle === 'analog' ? 276 : 228;
+    return { w: minWidth, h: minHeight - CARD_MIN_HEIGHT_REDUCTION };
+  }
+  const floatingCardNodes = hasPaper && ownsCardWindows ? enabledCards.filter((key) => floatingCards[key] && !stackMembers.has(key)).map((key) => {
     const open = openCards[key];
     const savedBox = floatingCards[key];
-    const minWidth = key === 'clock' ? 248 : 220;
-    let minHeight = 130;
-    if (key === 'selection') minHeight = CARD_MIN_H;
-    else if (key === 'marks') minHeight = MARKS_CARD_MIN_H;
-    else if (key === 'agent') minHeight = AGENT_CARD_MIN_H;
-    else if (key === 'clock') minHeight = clockStyle === 'analog' ? 276 : 228;
-    const box = placeFunctionCard({ ...savedBox, w: Math.max(minWidth, savedBox.w), h: Math.max(minHeight, savedBox.h) }, open, floatingBounds);
+    const { w: minWidth, h: minHeight } = floatingCardMinimum(key);
+    const expandedBox = placeFunctionCard({ ...savedBox, w: Math.max(minWidth, savedBox.w), h: Math.max(minHeight, savedBox.h) }, true, floatingBounds, minHeight);
+    const box = open ? expandedBox : fitPopupBox({ ...savedBox, x: expandedBox.x + (expandedBox.w - CARD_CAPSULE_WIDTH) / 2,
+      w: CARD_CAPSULE_WIDTH, h: CARD_CAPSULE_HEIGHT }, floatingBounds);
     const saveSize = (patch, edge) => setFloatingCards((previous) => {
       const saved = previous[key];
       if (!saved) return previous;
@@ -10649,7 +11418,8 @@ function Reader(props) {
     return createPortal(h('div', {
       className: 'elr-sec elr-floating-card' + toneCls + (frontCard === key ? ' is-front' : '')
         + (open ? ' is-open' : ' is-collapsed')
-        + (ghost?.key === key ? ' dragging' : '')
+        + (mergePreview === key ? ' is-merge-target' : '')
+        + (ghost?.key === key && !ghost.detach ? (ghost.lifted ? ' dragging' : ' is-held-card') : '')
         + (comparison ? ' is-compare-hidden' : ''),
       'data-elr-floating-card': key,
       'aria-hidden': comparison || undefined,
@@ -10657,18 +11427,24 @@ function Reader(props) {
       style: { left: box.x, top: box.y, width: box.w, height: box.h, '--elr-card-font-adjust': cardFontAdjust },
       onPointerDownCapture: () => setFrontCard(key),
       onFocus: () => setFrontCard(key),
-    }, cardNodes[key], cardBeam(key), resizeHandles(saveSize, minWidth, minHeight, popupViewport, {
-      edges: open ? RESIZE_EDGES : ['e', 'w'], cancelRef: cardGestureCancelRef, title: t('card.floatResize'),
-    })), floatingHost, key);
+    }, renderCardContent(key), cardBeam(key), mergePreview === key ? h('span', { className: 'elr-card-merge-label' }, '合并卡片') : null,
+    open ? resizeHandles(saveSize, minWidth, minHeight, popupViewport, {
+      edges: RESIZE_EDGES, cancelRef: cardGestureCancelRef, title: t('card.floatResize'),
+      maxHeight: floatingCardHeightLimit(floatingBounds, minHeight),
+    }) : null), floatingHost, key);
   }) : [];
 
   const renderDockCard = (key, column, ripple = null) => {
         const collapsed = !openCards[key];
-        const compact = Boolean(compactCards[key]);
-        const dragging = ghost?.key === key && !ghost.lifting;
+        const compact = !cardGroups[key] && Boolean(compactCards[key]);
+        const held = ghost?.key === key && !ghost.detach;
+        const dragging = held && ghost.lifted;
+        const minHeight = dockCardMinimum(key);
+        const savedHeight = !collapsed ? cardHeights[key] : null;
         const baseStyle = dock === 'bottom'
           ? ((!collapsed && !compact && cardWidths[key]) ? { width: cardWidths[key] } : {})
-          : ((!collapsed && !compact && cardHeights[key]) ? { height: Math.min(cardHeights[key], cardMaxHeight), flex: '0 0 auto' } : {});
+          : { '--elr-dock-card-min-height': minHeight + 'px',
+            '--elr-dock-card-height': savedHeight ? Math.max(minHeight, Math.min(savedHeight, sideCardMaxHeight)) + 'px' : undefined };
         const rippleStyle = ripple ? {
           '--elr-ripple-x': (dock === 'bottom' ? ripple.shift : 0) + 'px',
           '--elr-ripple-y': (dock === 'bottom' ? 0 : ripple.shift) + 'px',
@@ -10682,9 +11458,11 @@ function Reader(props) {
           className: 'elr-sec'
             + (collapsed ? ' is-collapsed' : '')
             + (compact ? ' is-compact' : '')
+            + (mergePreview === key ? ' is-merge-target' : '')
+            + (held && !dragging ? ' is-held-card' : '')
             + (dragging ? ' dragging' : ''),
           style: combinedStyle,
-        }, cardNodes[key], cardBeam(key),
+        }, renderCardContent(key), cardBeam(key), mergePreview === key ? h('span', { className: 'elr-card-merge-label' }, '合并卡片') : null,
           // Bottom-docked cards with content can be resized horizontally.
           (dock === 'bottom' && !collapsed && !compact) ? h('div', {
             className: 'elr-card-rz is-right',
@@ -10700,31 +11478,72 @@ function Reader(props) {
             onPointerDown: beginCardResize(key, -1),
             onDragStart: (e) => { e.preventDefault(); e.stopPropagation(); },
           }) : null,
-          // (v38 #1) The BOTTOM edge, only where stacking makes a per-card
-          // height meaningful (the right dock). In the bottom dock the cards sit
-          // in a row whose height is the row's, so a per-card height there would
-          // just be a taller box with the same content — hence no grip.
-          //
-          // A COLLAPSED card gets no grip either: it is header-only, and the
-          // stored height is deliberately not applied to it, so dragging here
-          // would move a handle that visibly changes nothing.
-          (dock !== 'bottom' && !collapsed && !compact) ? h('div', {
+          (dock !== 'bottom' && !collapsed && (!compact || dockRowKeys(key).length > 1)) ? h('div', {
             className: 'elr-card-rz is-bottom',
             draggable: false,
             title: t('card.resizeH'),
             onPointerDown: beginCardHeightResize(key),
-            // Double-click drops the pin, so the card returns to the even share
-            // instead of keeping a stale pixel height forever.
             onDoubleClick: () => {
               setCardHeights((prev) => {
                 const next = Object.assign({}, prev);
-                delete next[key];
+                for (const member of linkedDockRowKeys(key)) delete next[member];
                 return next;
               });
             },
             onDragStart: (e) => { e.preventDefault(); e.stopPropagation(); },
           }) : null
         );
+  };
+
+  const renderSideDockRows = () => {
+    const blocks = [];
+    let independent = [];
+    const renderRow = ({ display, index, linked }, lane) => {
+      const slots = lane ? [lane] : ['wide', 'left', 'right'];
+      const members = Object.values(display);
+      const pinned = linked && !lane ? Math.max(0, ...members.filter((key) => openCards[key]).map((key) => cardHeights[key] ?? 0)) : 0;
+      const height = pinned ? Math.max(Math.min(pinned, sideCardMaxHeight), ...members.map((key) => dockCardMinimum(key))) : null;
+      const isSideInsert = cardDrop?.row === index && (cardDrop.split || cardDrop.fillsSlot);
+      const edge = cardDrop?.row + Number(cardDrop?.after);
+      const direction = index < edge ? -1 : 1;
+      const distance = index < edge ? edge - index - 1 : index - edge;
+      const ripple = cardDrop?.lineRect && cardDrop.row >= 0
+        ? { shift: direction * 8 * Math.pow(.7, distance), delay: 24 * distance } : null;
+      return h('div', { className: 'elr-dock-row' + (linked ? ' is-linked' : ''), key: display.wide ?? display[lane || 'left'] ?? display.right,
+        'data-row': index, 'data-side-lane': lane,
+        'data-drop-slot': isSideInsert ? cardDrop.slot : undefined,
+        'data-drop-mode': isSideInsert ? (cardDrop.split ? 'split' : 'fill') : undefined,
+        style: {
+          '--elr-dock-row-height': height ? height + 'px' : undefined,
+          order: lane ? index * 2 + Number(lane === 'right') : undefined,
+        },
+      }, slots.map((slot) => display[slot] ? h('div', { className: 'elr-dock-slot is-' + slot, key: display[slot] },
+        renderDockCard(display[slot], slot === 'right' ? 1 : 0, ripple)) : null));
+    };
+    const flushColumns = () => {
+      if (independent.length === 1) blocks.push(renderRow(independent[0]));
+      else if (independent.length > 1) {
+        blocks.push(h('div', { className: 'elr-dock-columns', key: 'lanes-' + independent[0].display.left },
+          ['left', 'right'].map((lane) => h('div', { className: 'elr-dock-lane', key: lane }, independent.map((row) => renderRow(row, lane))))));
+      }
+      independent = [];
+    };
+    sideRows.forEach((row, index) => {
+      const display = dockRowDuringDrag(row, ghost?.lifted && !ghost.detach ? ghost.key : null);
+      if (!Object.keys(display).length) return;
+      const pair = Boolean(display.left && display.right);
+      const linked = pair && Boolean(sideRows[index + 1]?.wide);
+      const entry = { display, index, linked };
+      if (pair) {
+        independent.push(entry);
+        if (linked) flushColumns();
+      } else {
+        flushColumns();
+        blocks.push(renderRow(entry));
+      }
+    });
+    flushColumns();
+    return blocks;
   };
 
   const allDockedCardsCollapsed = dockedCards.length > 0 && dockedCards.every((key) => !openCards[key]);
@@ -10739,9 +11558,9 @@ function Reader(props) {
     return { key, column };
   });
   const visibleIndexByCol = Array.from({ length: columnCount }, () => 0);
-  workspaceCards.forEach(({ column, key }) => {
+  if (dock === 'bottom') workspaceCards.forEach(({ column, key }) => {
     const list = cardColumns[column];
-    const isDragging = ghost?.key === key && !ghost.lifting;
+    const isDragging = ghost?.key === key && ghost.lifted && !ghost.detach;
     let ripple = null;
     if (!isDragging) {
       const idx = visibleIndexByCol[column];
@@ -10757,12 +11576,11 @@ function Reader(props) {
   });
   const sideTop = h('div', {
     ref: sideTopElRef,
-    className: 'elr-side-top elr-feature-workspace' + (ghost && !ghost.lifting ? ' drag-active' : '') + (cardDrop ? ' elr-card-dock-target' : ''),
+    className: 'elr-side-top elr-feature-workspace' + (ghost?.lifted || cardDrop ? ' drag-active' : '') + (cardDrop ? ' elr-card-dock-target' : ''),
   },
     h('div', { className: 'elr-col-head elr-card-head elr-workspace-head' },
       h('span', null, t('cards.title')),
       h('button', { type: 'button', className: 'elr-card-control', 'data-tour': 'dock', title: switchDockLabel, 'aria-label': switchDockLabel, onClick: () => setDock(otherDock) }, readerIcon(otherDock === 'right' ? 'dockRight' : 'dockBottom', 20, sideDock === 'left')),
-      dock === 'right' ? h('button', { type: 'button', className: 'elr-card-control', 'data-tour': 'columns', title: columnCount === 1 ? '切换为两列' : '切换为一列', 'aria-label': columnCount === 1 ? '切换为两列' : '切换为一列', onClick: () => setFeatureColumns(columnCount === 1 ? 2 : 1) }, h(LayoutIcon, { name: columnCount === 1 ? 'workspaceTwoColumns' : 'workspaceOneColumn' })) : null,
       h('button', { type: 'button', className: 'elr-card-control', 'data-tour': 'font', title: '卡片字号', 'aria-label': '卡片字号',
         'aria-haspopup': 'dialog', popoverTarget: cardFontMenuId }, readerIcon('font')),
       h('div', { id: cardFontMenuId, className: 'elr-reader-options elr-card-font-menu', role: 'dialog', 'aria-label': '卡片字号', popover: 'auto' },
@@ -10870,16 +11688,18 @@ function Reader(props) {
       h('button', { type: 'button', className: 'elr-btn elr-save-layout', onClick: saveCardLayout }, '保存布局'),
       layoutLimitReached ? h('div', { className: 'elr-card-layout-limit', role: 'status' }, '自定义布局已达上限（3 个）。') : null
       ),
-      h('button', { type: 'button', ref: cardMenuButtonRef, className: 'elr-card-control' + (cardMenuOpen ? ' active' : ''), 'data-tour': 'manage', title: t('card.manage'), 'aria-label': t('card.manage'), 'aria-haspopup': 'dialog', 'aria-expanded': cardMenuOpen, onClick: (e) => { e.stopPropagation(); setCardMenuOpen((v) => !v); } }, readerIcon('settings')),
+      h('button', { type: 'button', ref: cardMenuButtonRef, className: 'elr-card-control' + (cardMenuOpen ? ' active' : ''), 'data-tour': 'manage', title: t('card.manage'), 'aria-label': t('card.manage'), 'aria-haspopup': 'dialog', 'aria-expanded': cardMenuOpen, onClick: (e) => { e.stopPropagation(); if (cardMenuOpen) closeCardMenu(); else setCardMenuOpen(true); } }, readerIcon('settings')),
       h('button', { type: 'button', ref: workspaceCloseRef, className: 'elr-card-control', 'data-tour': 'stow',
         title: t('cards.stow'), 'aria-label': t('cards.stow'), 'aria-controls': workspaceId, onClick: toggleWorkspace,
       }, readerIcon(dock === 'bottom' ? 'stowBottom' : 'stowRight', 20, isLeftSide))
     ),
-    h('div', { className: 'elr-side-body elr-feature-grid', 'data-columns': String(columnCount),
-      style: { '--elr-card-max-height': cardMaxHeight + 'px', '--elr-card-font-adjust': cardFontAdjust },
+    h('div', { className: 'elr-side-body elr-feature-grid' + (dock !== 'bottom' ? ' elr-dock-rows' : ''), 'data-columns': String(columnCount),
+      style: { '--elr-card-max-height': (dock === 'bottom' ? cardMaxHeight : sideCardMaxHeight) + 'px', '--elr-card-font-adjust': cardFontAdjust },
     },
-      cardColumns.map((items, index) => h('div', { className: 'elr-feature-column', key: index, 'data-feature-column': String(index) }, items)),
-      !dockedCards.length ? h('div', { className: 'elr-card-none' }, h(EmptyState, {
+      dock === 'bottom'
+        ? cardColumns.map((items, index) => h('div', { className: 'elr-feature-column', key: index, 'data-feature-column': String(index) }, items))
+        : renderSideDockRows(),
+      !dockedCards.some((key) => key !== liftedDockCard.current) ? h('div', { className: 'elr-card-none' }, h(EmptyState, {
         size: 'page',
         wireframe: 'workspace',
         title: enabledCards.length ? '停靠区暂无卡片' : '没有显示的功能卡片',
@@ -10889,12 +11709,13 @@ function Reader(props) {
     )
   );
 
+  const previewDualColumns = dualColumns || (dock !== 'bottom' && Boolean(cardDrop?.split));
   const side = h('div', {
     ref: sideElRef, id: workspaceId,
     className: 'elr-side' + (workspaceStowed ? ' is-stowed' : ''),
     inert: workspaceStowed,
-    'data-dual-columns': dualColumns || undefined,
-    style: dock === 'bottom' ? { height: sideHeight } : { width: dualColumns ? dualSideWidth : sideWidth },
+    'data-dual-columns': previewDualColumns || undefined,
+    style: dock === 'bottom' ? { height: sideHeight } : { width: previewDualColumns ? dualSideWidth : sideWidth },
   }, sideTop);
 
   const resizer = h('div', {
@@ -11482,18 +12303,19 @@ function Reader(props) {
       className: 'elr-drag-ghost' + (ghost.vertical ? ' is-vertical' : '') + toneCls,
       'aria-hidden': true,
       'data-elr-lifting': ghost.lifting || undefined,
+      'data-elr-card-head-drag': '',
       'data-elr-liquid': ghost.liquid || undefined,
       'data-elr-liquid-ink': ghost.liquidInk || undefined,
       style: {
         ...ghost.dragMaterial,
-        translate: ghost.x + 'px ' + ghost.y + 'px 0',
-        transform: 'scale(' + (ghost.scale ?? 1) + ')',
+        translate: dragCapsuleTranslation(ghost),
+        transform: 'translate(-50%, -50%) scale(' + (ghost.scale ?? 1) + ')',
         width: ghost.w,
         height: ghost.h,
         '--elr-card-font-adjust': cardFontAdjust,
       },
     },
-      h('span', { className: 'elr-drag-ghost-label' }, cardLabel(ghost.key))
+      h('span', { className: 'elr-drag-ghost-label' }, ghost.title)
     ),
     floatingHost,
     ghost.key
@@ -11709,6 +12531,7 @@ const dictionaries = {
     'recent.open': 'Open', 'recent.missing': 'This PDF must be re-opened — pick the file again.',
     'formula.explain': 'Explain formula', 'formula.title': 'Formula explanation',
     // (v35 #1) 术语解释 card.
+    'notes.title': 'Notes', 'notes.description': 'Paper notes and global notes',
     'term.cardTitle': 'Terms', 'term.explain': 'Explain this term',
     'term.running': 'Explaining this term from the paper\'s context…',
     'term.runningShort': 'Explaining…', 'term.failed': 'Could not explain this term.',
@@ -11889,6 +12712,7 @@ const dictionaries = {
     'recent.open': '打开', 'recent.missing': '该 PDF 需要重新选择文件才能打开。',
     'formula.explain': '解释公式', 'formula.title': '公式详解',
     // (v35 #1) 术语解释卡片。
+    'notes.title': '笔记', 'notes.description': '记录本文笔记并汇总到全局',
     'term.cardTitle': '术语解释', 'term.explain': '解释术语',
     'term.running': '正在结合论文内容与专业领域解释该名词…',
     'term.runningShort': '解释中…', 'term.failed': '无法解释该名词。',

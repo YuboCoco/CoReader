@@ -47,6 +47,13 @@ contextBridge.exposeInMainWorld('reader', {
     ipcRenderer.on('agent:progress', listener);
     return () => ipcRenderer.removeListener('agent:progress', listener);
   },
+  listNotes: (paper) => call('note:list', paper),
+  getNote: (id) => call('note:get', id),
+  createNote: (paper) => call('note:create', paper),
+  saveNote: (id, input) => call('note:save', id, input),
+  exportNote: (title, markdown) => call('note:export', title, markdown),
+  setNoteGlobal: (id, enabled) => call('note:global', id, enabled),
+  deleteNote: (id) => call('note:delete', id),
   addMark: (id, mark) => call('mark:add', id, mark),
   editMark: (id, key, body) => call('mark:edit', id, key, body),
   deleteMark: (id, key) => call('mark:delete', id, key),
@@ -61,6 +68,8 @@ contextBridge.exposeInMainWorld('reader', {
   startJob: (job) => call('job:start', job),
   cancelJob: (id) => call('job:cancel', id),
   appVersion: () => call('app:version'),
+  softwareRendering: () => call('app:software-rendering'),
+  onSoftwareRendering: (callback) => subscribe('app:software-rendering', callback),
   checkForUpdate: (force = false) => call('app:check-update', Boolean(force)),
   installUpdate: (update) => call('app:install-update', update),
   cancelUpdateDownload: () => call('app:cancel-update'),
@@ -91,7 +100,8 @@ contextBridge.exposeInMainWorld('reader', {
     ipcRenderer.on('research:progress', listener);
     return () => ipcRenderer.removeListener('research:progress', listener);
   },
-  toggleFullscreen: () => call('window:fullscreen'),
+  windowFullscreen: () => call('window:fullscreen-state'),
+  toggleFullscreen: (active) => call('window:fullscreen', active),
   onProgress: (listener) => {
     const onMessage = (_event, delta) => listener(delta);
     ipcRenderer.on('job:progress', onMessage);

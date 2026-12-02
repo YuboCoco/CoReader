@@ -237,24 +237,24 @@ html:root .elr-pdf-outline.is-closed[data-elr-liquid] {
   transition-delay: 0s, 0s, 210ms, 0s, 0s, 0s, 0s, 0s, 0s, 0s, 0s;
 }
 
-[data-elr-liquid] :where(.elr-reader-page, .elr-find-count, .elr-popup-title, .desktop-update > strong) {
+[data-elr-liquid] :where(.elr-find-count, .elr-popup-title, .desktop-update > strong) {
   mix-blend-mode: var(--elr-liquid-ink-blend);
 }
 
-:where(.elr-reader-capsule, .elr-selection-tools, .elr-reading-round, .elr-find, .elr-popup, .elr-note-bubble)[data-elr-liquid]
+:where(.elr-selection-tools, .elr-reading-round, .elr-find, .elr-popup, .elr-note-bubble)[data-elr-liquid]
   :where(button:not(:disabled, :focus-visible, [aria-pressed="true"], .elr-selection-swatch, .is-destructive) svg) {
   color: var(--elr-liquid-icon);
   opacity: var(--elr-liquid-icon-opacity);
   mix-blend-mode: var(--elr-liquid-ink-blend);
 }
 
-html:root :is(.elr-reader-capsule, .elr-selection-tools, .elr-pdf-outline, .elr-reader-options, .elr-zoom-menu,
+html:root :is(.elr-selection-tools, .elr-pdf-outline, .elr-reader-options, .elr-zoom-menu,
     .elr-card-menu, .elr-menu, .elr-agent-model-menu, .elr-parallel-actions)[data-elr-liquid]
   :is(button, .elr-card-menu-row):hover:not(:disabled, [aria-pressed="true"], [aria-selected="true"], .elr-selection-swatch) {
   background-color: var(--elr-liquid-row-hover);
   box-shadow: inset 0 0 0 .5px var(--elr-liquid-row-outline);
 }
-html:root :is(.elr-reader-capsule, .elr-selection-tools, .elr-pdf-outline, .elr-reader-options, .elr-zoom-menu,
+html:root :is(.elr-selection-tools, .elr-pdf-outline, .elr-reader-options, .elr-zoom-menu,
     .elr-card-menu, .elr-menu, .elr-agent-model-menu, .elr-parallel-actions)[data-elr-liquid]
   :is(button[aria-pressed="true"], button[aria-selected="true"], button[aria-current="location"]):not(:disabled) {
   background-color: var(--elr-liquid-row-selected);

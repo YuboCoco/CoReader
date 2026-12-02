@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Files from 'kubai-icons-react/icons/files';
 import TagPlus from 'kubai-icons-react/icons/tag-plus';
 import FileText from 'kubai-icons-react/duotone/icons/file-text';
@@ -16,11 +16,12 @@ import appIcon from '../../assets/coreader-cr.png';
 import wordmark from '../../assets/coreader-wordmark-duo.png';
 import { ensurePdfJs, indexPaper, postReader, readStore, renderPaperCover, writeStore } from './desktop-runtime.js';
 import { EmptySkeleton, EmptyState } from './empty-state.jsx';
+import { NotesPanel } from './notes-panel.jsx';
 import './paper-library.css';
 
 const api = window.reader;
 const statuses = { unread: '未读', reading: '在读', read: '已读' };
-const scopes = { all: '全部论文', recent: '最近阅读', uncategorized: '未分类' };
+const scopes = { notes: '全局笔记', all: '全部论文', recent: '最近阅读', uncategorized: '未分类' };
 const paperMime = 'application/x-elr-paper';
 const skipCategoryRemovalKey = 'skip-category-removal-confirmation';
 const empty = { papers: [], categories: [], tags: [] };
@@ -202,7 +203,8 @@ function PaperAbstract({ paper, onSaved, editable = false }) {
 
 function PaperInformation({ paper, status, onAbstractSaved }) {
   const fields = [['作者', paper.authors], ['出处', paper.venue], ['年份', paper.year],
-    ['阅读状态', status], ['DOI', paper.doi], ['arXiv', paper.arxiv]];
+    ['阅读状态', status], ['笔记', paper.noteCount ? `已创建 ${paper.noteCount} 条笔记` : '暂无笔记'],
+    ['DOI', paper.doi], ['arXiv', paper.arxiv]];
   return <div className="pl-paper-information">
     <dl className="pl-paper-metadata">
       {fields.filter(([, value]) => value).map(([label, value]) => <div key={label}>
@@ -478,7 +480,7 @@ function LibraryDialog({ title, cancel, submit, busy, issue, children, action = 
   </dialog>;
 }
 
-export function PaperLibrary({ onOpen, onOpenFile, onSettings, version, availableUpdate, updateState, onOpenUpdate, readerError, tone }) {
+export function PaperLibrary({ onOpen, onNoteSource, onOpenFile, onSettings, version, availableUpdate, updateState, onOpenUpdate, readerError, tone }) {
   const [data, setData] = useState(empty);
   const [indexedPages, setIndexedPages] = useState(() => new Map());
   const indexedPapers = useRef(new Set());
@@ -492,7 +494,6 @@ export function PaperLibrary({ onOpen, onOpenFile, onSettings, version, availabl
     const saved = Number(localStorage.getItem('elr.library-cover-width'));
     return saved >= 128 && saved <= 340 ? saved : 176;
   });
-  const resultsRef = useRef(null);
   const [collapsed, setCollapsed] = useState(new Set());
   const [query, setQuery] = useState('');
   const [tag, setTag] = useState('');
@@ -555,9 +556,8 @@ export function PaperLibrary({ onOpen, onOpenFile, onSettings, version, availabl
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [data.papers]);
-  useEffect(() => {
-    if (!gallery) return;
-    const results = resultsRef.current;
+  const bindGalleryZoom = useCallback((results) => {
+    if (!gallery || !results) return;
     const zoom = (event) => {
       if ((!event.ctrlKey && !event.metaKey) || !event.deltaY) return;
       event.preventDefault();
@@ -871,6 +871,10 @@ export function PaperLibrary({ onOpen, onOpenFile, onSettings, version, availabl
       <nav aria-label="论文视图">
         {link('all', scopes.all, 'all', data.papers.length)}
         {link('recent', scopes.recent, 'recent', recentCount)}
+        <div className="pl-nav-row"><button type="button" className="pl-nav-button"
+          aria-current={current === 'notes' ? 'page' : undefined} onClick={() => navigate('notes')}>
+          <Icon name="paper" /><span>全局笔记</span>
+        </button></div>
         {link('uncategorized', scopes.uncategorized, 'uncategorized', data.papers.filter((paper) => !paper.category).length)}
       </nav>
       <div className="pl-section-heading"><span>分类</span><button type="button" className="pl-icon" title="新建分类"
@@ -904,7 +908,10 @@ export function PaperLibrary({ onOpen, onOpenFile, onSettings, version, availabl
         </div>
       </footer>
     </aside>
-    <section className="pl-main" aria-label={title}>
+    {current === 'notes' ? <section className="pl-main pl-notes-main" aria-label="全局笔记">
+      <header className="pl-masthead"><div className="pl-title"><h1>全局笔记</h1></div></header>
+      <NotesPanel globalOnly onSource={onNoteSource} />
+    </section> : <section className="pl-main" aria-label={title}>
       <header className="pl-masthead">
         <div className="pl-title"><h1 title={active?.path}>{title}</h1><span>{active ? categoryCount(active) : rootCount} 篇</span></div>
         <div className="pl-head-actions">
@@ -956,7 +963,7 @@ export function PaperLibrary({ onOpen, onOpenFile, onSettings, version, availabl
           <button type="button" disabled={Boolean(busy)} onClick={() => showEditor({ kind: 'move', ids: picked })}>分类到…</button>
           {active && <button type="button" disabled={Boolean(busy)} onClick={removeFromCategory}>移出分类</button>}</>}
       </div>}
-      <div className="pl-results" ref={resultsRef} tabIndex={-1} data-pl-selecting={selecting ? '' : undefined}>
+      <div className="pl-results" ref={bindGalleryZoom} tabIndex={-1} data-pl-selecting={selecting ? '' : undefined}>
         {busy === 'loading' && visible.length === 0 ? (
           <EmptySkeleton variant="library" rows={5} label="正在读取论文库…" />
         ) : loadFailed && visible.length === 0 ? (
@@ -1009,7 +1016,7 @@ export function PaperLibrary({ onOpen, onOpenFile, onSettings, version, availabl
             <div className="pl-paper-copy">
               {openTitle(paper)}
               <div className="pl-meta">{[paper.year, paper.venue, categoryById.get(paper.category)?.path]
-                .filter(Boolean).join(' · ') || paper.name}</div>
+                .filter(Boolean).join(' · ') || paper.name}<span className="pl-note-count"> · {paper.noteCount ?? 0} 条笔记</span></div>
               {paper.tags?.length > 0 && <div className="pl-tags">{tagButtons(paper)}</div>}
               <ReadingProgress paper={paper} indexedPages={indexedPages} />
             </div>
@@ -1022,11 +1029,11 @@ export function PaperLibrary({ onOpen, onOpenFile, onSettings, version, availabl
           <colgroup>
             {selecting && <col className="pl-col-select" />}<col className="pl-col-title" /><col className="pl-col-authors" />
             <col className="pl-col-year" /><col className="pl-col-category" /><col className="pl-col-tags" />
-            <col className="pl-col-status" /><col className="pl-col-progress" /><col className="pl-col-actions" />
+            <col className="pl-col-status" /><col className="pl-col-progress" /><col className="pl-col-notes" /><col className="pl-col-actions" />
           </colgroup>
           <thead><tr>{selecting && <th aria-label="选择" />}<th><button type="button" onClick={() => setSort('title')}>标题</button></th>
             <th>作者</th><th><button type="button" onClick={() => setSort('year')}>年份</button></th>
-            <th>分类</th><th>标签</th><th>状态</th><th>进度</th><th aria-label="操作" /></tr></thead>
+            <th>分类</th><th>标签</th><th>状态</th><th>进度</th><th className="pl-note-count">笔记</th><th aria-label="操作" /></tr></thead>
           <tbody>{visible.map((paper) => <tr key={paper.id} {...paperSelection(paper)}>
             {selecting && <td>{selectPaper(paper)}</td>}<td>{openTitle(paper)}</td>
             <td><span className="pl-table-authors" title={paper.authors || undefined}>{paper.authors || '—'}</span></td>
@@ -1035,11 +1042,12 @@ export function PaperLibrary({ onOpen, onOpenFile, onSettings, version, availabl
             <td>{paper.tags?.length ? paper.tags.join('；') : '—'}</td>
             <td className="pl-paper-status">{statuses[paperStatus(paper)]}</td>
             <td><ReadingProgress paper={paper} indexedPages={indexedPages} compact /></td>
+            <td className="pl-note-count">{paper.noteCount ?? 0}</td>
             <td>{details(paper)}</td>
           </tr>)}</tbody>
         </table>}
       </div>
-    </section>
+    </section>}
     {categoryMenu && <CategoryMenu entry={categoryMenu}
       dismiss={(entry) => setCategoryMenu((open) => open === entry ? null : open)}
       create={(category) => showEditor({ kind: 'category', parent: category.id })} remove={requestCategoryRemoval} />}

@@ -1,0 +1,41 @@
+const splash = document.getElementById('startup-screen');
+const root = document.getElementById('root');
+const loading = document.getElementById('startup-loading');
+const failure = document.getElementById('startup-failure');
+const retry = document.getElementById('startup-retry');
+const startup = new AbortController();
+
+if (performance.getEntriesByType('navigation')[0]?.type === 'reload') {
+  splash.remove();
+  root.inert = false;
+}
+
+const loadingDelay = window.setTimeout(() => { loading.hidden = false; }, 500);
+const deadline = window.setTimeout(() => {
+  showFailure(new Error('Timed out waiting for the CoReader interface'));
+}, 12000);
+
+function finishLoading() {
+  clearTimeout(loadingDelay);
+  clearTimeout(deadline);
+  loading.hidden = true;
+}
+
+function showFailure(error) {
+  if (startup.signal.aborted) return;
+  startup.abort();
+  finishLoading();
+  console.error('CoReader interface failed to load:', error);
+  splash.remove();
+  root.inert = true;
+  failure.hidden = false;
+  retry.focus();
+}
+
+retry.addEventListener('click', () => location.reload());
+import('./main.jsx').then(({ mountApp }) => mountApp({
+  root,
+  signal: startup.signal,
+  onReady: finishLoading,
+  onError: showFailure,
+})).catch(showFailure);

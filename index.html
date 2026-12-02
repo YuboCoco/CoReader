@@ -19,6 +19,16 @@
       </div>
     </div>
     <div id="root" inert></div>
-    <script type="module" src="/src/renderer/main.jsx"></script>
+    <div id="startup-loading" class="elr-startup" role="status" hidden>
+      <p class="elr-startup-message">正在加载 CoReader…</p>
+    </div>
+    <section id="startup-failure" class="elr-startup" hidden aria-labelledby="startup-failure-title">
+      <div class="elr-startup-message">
+        <h1 id="startup-failure-title">CoReader 未能加载界面</h1>
+        <p>请重新加载界面。</p>
+        <button type="button" id="startup-retry">重新加载</button>
+      </div>
+    </section>
+    <script type="module" src="/src/renderer/startup.js"></script>
   </body>
 </html>

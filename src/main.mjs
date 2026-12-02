@@ -118,6 +118,11 @@ function registerHandler(name, action) {
   });
 }
 
+function softwareRendering() {
+  return app.commandLine.hasSwitch('disable-gpu')
+    || /software/.test(app.getGPUFeatureStatus().gpu_compositing ?? '');
+}
+
 function currentConfig() {
   const config = library.getSetting('model', defaultModel);
   return connectionProviders.includes(config.provider) ? config : defaultModel;
@@ -962,6 +967,29 @@ function attachActions() {
   registerHandler('parallel:page', (_event, paper, page) => library.parallelPage(paper, page));
   registerHandler('parallel:save', (_event, paper, page, entry) => library.saveParallelBlock(paper, page, entry));
   registerHandler('agent:history', (_event, paper) => library.agentHistory(paper));
+  registerHandler('note:list', (_event, paper) => library.listNotes(paper));
+  registerHandler('note:get', (_event, id) => library.getNote(id));
+  registerHandler('note:create', (_event, paper) => library.createNote(paper));
+  registerHandler('note:save', (_event, id, input) => library.saveNote(id, input));
+  registerHandler('note:export', async (_event, title, markdown) => {
+    if (typeof title !== 'string' || title.length > 200
+      || typeof markdown !== 'string' || !markdown || Buffer.byteLength(markdown) > 8_000_000) {
+      throw new Error('无法导出这条笔记。');
+    }
+    const cleanedName = title.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '').trim().replace(/[. ]+$/, '');
+    const safeName = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(cleanedName) ? '' : cleanedName;
+    const name = Array.from(safeName).slice(0, 60).join('').replace(/[. ]+$/, '') || '未命名笔记';
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: '导出 Markdown',
+      defaultPath: /\.md$/i.test(name) ? name : name + '.md',
+      filters: [{ name: 'Markdown', extensions: ['md'] }],
+    });
+    if (result.canceled || !result.filePath) return false;
+    await writeFile(result.filePath, markdown, 'utf8');
+    return true;
+  });
+  registerHandler('note:global', (_event, id, enabled) => library.setNoteGlobal(id, enabled));
+  registerHandler('note:delete', (_event, id) => library.deleteNote(id));
   registerHandler('mark:add', (_event, id, record) => library.addMark(id, record));
   registerHandler('mark:edit', (_event, id, key, body) => library.updateMark(id, key, body));
   registerHandler('mark:delete', (_event, id, key) => library.deleteMark(id, key));
@@ -1063,6 +1091,7 @@ function attachActions() {
   });
   registerHandler('job:cancel', (_event, request) => jobs.get(request)?.abort());
   registerHandler('app:version', () => app.getVersion());
+  registerHandler('app:software-rendering', () => softwareRendering());
   const updateSession = session.fromPartition('coreader-update-check');
   const checkUpdate = createUpdateChecker(app.getVersion(), {
     signal: appLifetime.signal,
@@ -1354,8 +1383,9 @@ function attachActions() {
       favorites: res.favorites.map((item) => decorateBingItem(item, item.market)),
     };
   });
-  registerHandler('window:fullscreen', () => {
-    const next = !mainWindow.isFullScreen();
+  registerHandler('window:fullscreen-state', () => mainWindow.isFullScreen());
+  registerHandler('window:fullscreen', (_event, active) => {
+    const next = typeof active === 'boolean' ? active : !mainWindow.isFullScreen();
     mainWindow.setFullScreen(next);
     return next;
   });
@@ -1369,13 +1399,10 @@ function createWindow() {
     show: process.env.ENGLISH_LIT_READER_HIDDEN !== '1',
     webPreferences: { preload, nodeIntegration: false, contextIsolation: true, sandbox: true },
   });
-  if (isMac) {
-    const window = mainWindow;
-    window.on('enter-full-screen', () => window.webContents.send('window:fullscreen-changed', true));
-    window.on('leave-full-screen', () => window.webContents.send('window:fullscreen-changed', false));
-  } else {
-    mainWindow.removeMenu();
-  }
+  const window = mainWindow;
+  window.on('enter-full-screen', () => window.webContents.send('window:fullscreen-changed', true));
+  window.on('leave-full-screen', () => window.webContents.send('window:fullscreen-changed', false));
+  if (!isMac) window.removeMenu();
   if (!app.isPackaged) {
     const { webContents } = mainWindow;
     webContents.on('before-input-event', (event, input) => {
@@ -1431,6 +1458,10 @@ async function ensureSamplePaper() {
 }
 
 if (ownsApp) {
+  app.on('gpu-info-update', () => {
+    const web = mainWindow?.webContents;
+    if (web && !web.isDestroyed()) web.send('app:software-rendering', softwareRendering());
+  });
   app.on('second-instance', () => {
     if (!mainWindow) return;
     if (mainWindow.isMinimized()) mainWindow.restore();

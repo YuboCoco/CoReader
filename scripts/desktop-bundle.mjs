@@ -7,7 +7,7 @@ export const translationFiles = Object.values(localTranslationModels).flatMap(({
 
 export function stageDesktopApp(staging, distDir, manifest) {
   mkdirSync(join(staging, 'src'));
-  for (const file of ['main.mjs', 'preload.cjs', 'library.mjs', 'album.mjs', 'ambient.mjs', 'ambient-shared.mjs', 'bing-wallpaper.mjs', 'model.mjs', 'model-capabilities.mjs', 'model-directory.mjs', 'chatgpt.mjs', 'kimi-code.mjs', 'codebuddy.mjs', 'provider-usage.mjs', 'local-translation.mjs', 'layout-model.mjs', 'layout-spec.mjs', 'reading-agent.mjs', 'research.mjs', 'paper-analysis.js', 'paper-planning.js', 'reader-requests.mjs', 'app-updates.mjs']) {
+  for (const file of ['main.mjs', 'preload.cjs', 'library.mjs', 'note-content.mjs', 'album.mjs', 'ambient.mjs', 'ambient-shared.mjs', 'bing-wallpaper.mjs', 'model.mjs', 'model-capabilities.mjs', 'model-directory.mjs', 'chatgpt.mjs', 'kimi-code.mjs', 'codebuddy.mjs', 'provider-usage.mjs', 'local-translation.mjs', 'layout-model.mjs', 'layout-spec.mjs', 'reading-agent.mjs', 'research.mjs', 'paper-analysis.js', 'paper-planning.js', 'reader-requests.mjs', 'app-updates.mjs']) {
     cpSync(join('src', file), join(staging, 'src', file));
   }
   cpSync(distDir, join(staging, 'dist'), { recursive: true });
@@ -17,11 +17,11 @@ export function stageDesktopApp(staging, distDir, manifest) {
 
   const licenses = join(staging, 'licenses');
   mkdirSync(licenses);
-  for (const dependency of ['pdfjs-dist', 'react', 'react-dom', 'scheduler', 'react-markdown', 'remark-gfm', 'katex']) {
+  for (const dependency of ['pdfjs-dist', 'react', 'react-dom', 'scheduler', 'react-markdown', 'remark-gfm', 'katex', '@tiptap/core', 'prosemirror-view']) {
     const directory = join('node_modules', dependency);
     const license = readdirSync(directory).find((file) => /^licen[cs]e(?:\.(?:md|txt))?$/i.test(file));
     if (!license) throw new Error('Missing license for ' + dependency);
-    cpSync(join(directory, license), join(licenses, dependency + '.txt'));
+    cpSync(join(directory, license), join(licenses, dependency.replace(/[\\/@]/g, '-') + '.txt'));
   }
   cpSync('assets/remark-math.LICENSE', join(licenses, 'remark-math-and-rehype-katex.txt'));
   mkdirSync(join(staging, 'assets', 'samples'), { recursive: true });

@@ -227,7 +227,7 @@ function UpdateDialog({ update, currentVersion, state, onStart, onCancelDownload
   </dialog>;
 }
 
-function App({ issue: startupIssue }) {
+function App({ issue: startupIssue, onReady }) {
   const [modelCenter, setModelCenter] = useState(null);
   const [tourStage, setTourStage] = useState(''); // '' | 'welcome' | 'tour'
   const [password, setPassword] = useState(null);
@@ -250,15 +250,33 @@ function App({ issue: startupIssue }) {
   };
 
   useEffect(() => {
-    if (!isMac) return;
-    return api.onWindowFullscreen((active) => {
+    let mounted = true;
+    let receivedEvent = false;
+    const applyFullscreen = (active) => {
       document.documentElement.toggleAttribute('data-native-fullscreen', active);
       setNativeFullscreen(active);
+    };
+    const unsubscribe = api.onWindowFullscreen((active) => {
+      receivedEvent = true;
+      applyFullscreen(active);
     });
+    api.windowFullscreen?.().then((active) => {
+      if (mounted && !receivedEvent) applyFullscreen(active);
+    }).catch(() => {});
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
     let active = true;
+    const applyRenderingMode = (software) => {
+      if (active) document.documentElement.toggleAttribute('data-elr-software-rendering', software === true);
+    };
+    const unsubscribeRendering = api.onSoftwareRendering?.(applyRenderingMode);
+    api.softwareRendering?.().then(applyRenderingMode).catch(() => {});
+    onReady();
     api.windowReady().catch(() => {});
     finishStartup().catch(() => {}).finally(() => {
       if (!active) return;
@@ -299,11 +317,12 @@ function App({ issue: startupIssue }) {
     document.addEventListener('click', linkClick, true);
     return () => {
       active = false;
+      unsubscribeRendering?.();
       unsubscribeUpdate();
       window.removeEventListener('reader-storage-error', showError);
       document.removeEventListener('click', linkClick, true);
     };
-  }, []);
+  }, [onReady]);
 
   async function startUpdateDownload() {
     if (!update || updateState.stage === 'downloading' || updateState.stage === 'installing') return;
@@ -387,19 +406,22 @@ function App({ issue: startupIssue }) {
   </div>;
 }
 
-const system = matchMedia('(prefers-color-scheme: dark)');
-const updateScheme = () => {
-  const scheme = system.matches ? 'dark' : 'light';
-  document.documentElement.dataset.desktopScheme = scheme;
-  setHostScheme(scheme);
-};
-system.addEventListener('change', updateScheme);
-updateScheme();
-installCss();
-installCustomCursors(readReaderSettings, subscribeReaderSettings);
-installBingWallpaper(readReaderSettings, subscribeReaderSettings);
-installAuroraIdle(readReaderSettings, subscribeReaderSettings);
+export async function mountApp({ root, signal, onReady, onError }) {
+  if (signal.aborted) return;
+  const system = matchMedia('(prefers-color-scheme: dark)');
+  const updateScheme = () => {
+    const scheme = system.matches ? 'dark' : 'light';
+    document.documentElement.dataset.desktopScheme = scheme;
+    setHostScheme(scheme);
+  };
+  system.addEventListener('change', updateScheme, { signal });
+  updateScheme();
+  installCss();
+  installCustomCursors(readReaderSettings, subscribeReaderSettings);
+  installBingWallpaper(readReaderSettings, subscribeReaderSettings);
+  installAuroraIdle(readReaderSettings, subscribeReaderSettings);
 
-loadLibrary().then(() => '', (error) => error.message).then((issue) => {
-  createRoot(document.getElementById('root')).render(<App issue={issue} />);
-});
+  const issue = await loadLibrary().then(() => '', (error) => error?.message || '无法读取最近阅读记录。');
+  if (signal.aborted) return;
+  createRoot(root, { onUncaughtError: onError }).render(<App issue={issue} onReady={onReady} />);
+}

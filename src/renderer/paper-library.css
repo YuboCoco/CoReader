@@ -377,14 +377,17 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"] .pl-sidebar {
 .pl-home .pl-row-actions .pl-plain { min-width: 52px; min-height: 28px; padding-block: 3px; white-space: nowrap; }
 .pl-table { width: 100%; min-width: 780px; table-layout: fixed; border-collapse: collapse; text-align: start; }
 .pl-table .pl-col-select { width: 4%; }
-.pl-table .pl-col-title { width: 29%; }
-.pl-results:not([data-pl-selecting]) .pl-table .pl-col-title { width: 33%; }
+.pl-table .pl-col-title { width: 26%; }
+.pl-results:not([data-pl-selecting]) .pl-table .pl-col-title { width: 30%; }
 .pl-table .pl-col-authors { width: 15%; }
 .pl-table .pl-col-year { width: 7%; }
 .pl-table .pl-col-category { width: 10%; }
-.pl-table .pl-col-tags { width: 17%; }
+.pl-table .pl-col-tags { width: 15%; }
 .pl-table .pl-col-status { width: 6%; }
 .pl-table .pl-col-progress { width: 5%; }
+.pl-table .pl-col-notes { width: 5%; }
+.pl-table .pl-note-count { text-align: center; }
+.pl-note-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pl-table .pl-col-actions { width: 7%; }
 .pl-table th, .pl-table td { padding: 7px; text-align: start; border-bottom: 1px solid var(--dsw-alias-border-l1); }
 .pl-table th { white-space: nowrap; color: var(--dsw-alias-label-secondary); }

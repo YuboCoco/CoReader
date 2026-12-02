@@ -5,6 +5,7 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { emptyNote, validateNoteContent } from './note-content.mjs';
 
 export const documentIdPattern = /^[a-f0-9]{64}$/;
 export const defaultModel = { provider: 'deepseek', endpoint: 'https://api.deepseek.com', model: '', effort: 'default' };
@@ -78,6 +79,24 @@ export function openLibrary(root) {
     if (!item) throw new Error('请先打开论文。');
     return item;
   };
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS notes (
+      id TEXT PRIMARY KEY, paper TEXT REFERENCES documents(id), paper_title TEXT NOT NULL,
+      page INTEGER, in_global INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+      preview TEXT NOT NULL, format_version INTEGER NOT NULL DEFAULT 1,
+      revision INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+      CHECK (in_global IN (0, 1) AND (paper IS NOT NULL OR in_global = 1))
+    );
+    CREATE INDEX IF NOT EXISTS notes_paper_updated ON notes(paper, updated DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS notes_global_updated ON notes(updated DESC, id DESC) WHERE in_global = 1;
+  `);
+  const noteFields = 'id, paper, paper_title AS paperTitle, page, in_global AS inGlobal, title, preview, updated, revision, format_version AS formatVersion';
+  const noteRow = db.prepare('SELECT ' + noteFields + ', body FROM notes WHERE id = ?');
+  function getNote(id) {
+    const row = typeof id === 'string' && noteRow.get(id);
+    if (!row) throw new Error('这条笔记已不存在。');
+    return { ...row, body: JSON.parse(row.body) };
+  }
   const termList = (id) => db.prepare(
     'SELECT key, term, context, body, status, error FROM terms WHERE paper = ? ORDER BY touched DESC'
   ).all(id);
@@ -118,21 +137,65 @@ export function openLibrary(root) {
 
   return {
     find,
+    listNotes(paper = null) {
+      if (paper !== null) requirePaper(paper);
+      const fields = 'SELECT ' + noteFields + ' FROM notes WHERE ';
+      const order = ' ORDER BY updated DESC, id DESC';
+      return paper === null
+        ? db.prepare(fields + 'in_global = 1' + order).all()
+        : db.prepare(fields + 'paper = ?' + order).all(paper);
+    },
+    getNote,
+    createNote(paper = null) {
+      const source = paper === null ? null : requirePaper(paper);
+      const catalog = source ? catalogById.get(paper) : null;
+      const title = catalog ? JSON.parse(catalog.metadata).title : '';
+      const id = randomUUID();
+      const now = Date.now();
+      db.prepare(`INSERT INTO notes (id, paper, paper_title, in_global, title, body, preview, created, updated)
+        VALUES (?, ?, ?, ?, '', ?, '', ?, ?)`)
+        .run(id, paper, title || source?.name || '', source ? 0 : 1, JSON.stringify(emptyNote), now, now);
+      return getNote(id);
+    },
+    saveNote(id, input) {
+      const current = getNote(id);
+      if (input?.revision !== current.revision) throw new Error('笔记已有更新，请保留草稿后重新打开。');
+      const { body, preview } = validateNoteContent(input.body);
+      const page = input.page ?? null;
+      if (page !== null && (!current.paper || !Number.isSafeInteger(page) || page < 1 || page > 20000)) {
+        throw new Error('无效的论文页码。');
+      }
+      db.prepare('UPDATE notes SET title=?, body=?, preview=?, page=?, updated=?, revision=revision+1 WHERE id=?')
+        .run(text(input.title, 200), JSON.stringify(body), preview, page, Date.now(), id);
+      return getNote(id);
+    },
+    setNoteGlobal(id, enabled) {
+      const current = getNote(id);
+      if (!current.paper || typeof enabled !== 'boolean') throw new Error('只有本文笔记可以加入或移出全局。');
+      db.prepare('UPDATE notes SET in_global=? WHERE id=?').run(Number(enabled), id);
+      return getNote(id);
+    },
+    deleteNote(id) {
+      getNote(id);
+      db.prepare('DELETE FROM notes WHERE id=?').run(id);
+    },
     pathFor: (id) => join(files, id + '.pdf'),
     recent: () => db.prepare('SELECT id, name, size, page, zoom FROM documents WHERE opened IS NOT NULL ORDER BY opened DESC').all(),
     paperLibrary() {
       const categories = db.prepare("SELECT id, name, parent FROM paper_categories WHERE tags = '[]' ORDER BY name COLLATE NOCASE, id").all();
       const papers = db.prepare(`
-        SELECT d.id, d.name, d.page, d.page_count AS pageCount, d.furthest_page AS furthestPage, d.read_pages AS readPages, d.touched, d.opened, c.category, c.metadata
+        SELECT d.id, d.name, d.page, d.page_count AS pageCount, d.furthest_page AS furthestPage, d.read_pages AS readPages,
+          d.touched, d.opened, c.category, c.metadata, COALESCE(n.total, 0) AS noteCount
         FROM documents d LEFT JOIN paper_catalog c ON c.paper=d.id
+        LEFT JOIN (SELECT paper, COUNT(*) AS total FROM notes WHERE paper IS NOT NULL GROUP BY paper) n ON n.paper=d.id
         ORDER BY d.touched DESC, d.id
-      `).all().map(({ metadata, readPages, ...row }) => {
+      `).all().map(({ metadata, readPages, noteCount, ...row }) => {
         let pages = [];
         try {
           const parsed = JSON.parse(readPages || '[]');
           if (Array.isArray(parsed)) pages = parsed.filter((p) => Number.isSafeInteger(p) && p >= 1);
         } catch (_) {}
-        return { ...row, readPages: pages, ...JSON.parse(metadata || '{}') };
+        return { ...row, readPages: pages, ...JSON.parse(metadata || '{}'), noteCount };
       });
       const tags = db.prepare('SELECT name FROM paper_tags ORDER BY name COLLATE NOCASE').all().map(({ name }) => name);
       return { categories, papers, tags };
