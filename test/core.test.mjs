@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { openLibrary } from '../src/library.mjs';
+import { openLibrary, readerSnapshot } from '../src/library.mjs';
 import { complete, makeMessages, modelSelection } from '../src/model.mjs';
-import { selectionTranslationModel } from '../src/reader-requests.mjs';
+import { runReaderRequest, selectionTranslationModel } from '../src/reader-requests.mjs';
 
 test('only explicit selection translation requests can override the translation model', () => {
   const translationModel = { provider: 'deepseek', model: 'test-model', reasoningEffort: 'high' };
@@ -27,6 +27,67 @@ test('selection translation accepts only known offline models for the local prov
   }
   assert.throws(() => selectionTranslationModel('/translate', { full: false,
     translationModel: { provider: 'local', model: 'constructor' } }), /请选择可用的离线翻译模型/);
+});
+
+test('cross-page translation uses one request and requires two mappable results', async () => {
+  const body = { parallelParts: ['The model learns [[CR_MATH_00]] by', 'combining the input signals.'] };
+  const signal = new AbortController().signal;
+  let calls = 0;
+  const result = await runReaderRequest('/translate', body, signal, {
+    modelCall: async (instruction, text, options) => {
+      calls++;
+      assert.match(instruction, /同一个连续段落/);
+      assert.equal(text, body.parallelParts.join('\n[[COREADER_PAGE_BREAK]]\n'));
+      assert.equal(options.signal, signal);
+      return '模型通过 [[CR_MATH_00]]\n[[COREADER_PAGE_BREAK]]\n组合输入信号来学习。';
+    },
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(result.parts, ['模型通过 [[CR_MATH_00]]', '组合输入信号来学习。']);
+  await assert.rejects(runReaderRequest('/translate', body, signal, {
+    modelCall: async () => '缺少分页标记的译文。',
+  }), /已保留原译文/);
+  await assert.rejects(runReaderRequest('/translate', body, signal, {
+    modelCall: async () => '所有译文挤在前一段[[COREADER_PAGE_BREAK]]。',
+  }), /已保留原译文/);
+  await assert.rejects(runReaderRequest('/translate', { parallelParts: ['only one'] }, signal, {
+    modelCall: () => assert.fail('invalid selections must fail before calling the model'),
+  }), /两个正文片段/);
+});
+
+test('paragraph removals and cross-page translations persist without replacing existing translations', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'elr-parallel-edits-'));
+  let library;
+  try {
+    const file = join(directory, 'paper.pdf');
+    await writeFile(file, '%PDF-1.7 cross-page paragraphs');
+    library = openLibrary(directory);
+    const { id } = await library.importFile(file);
+    const left = { page: 1, index: 30017, source: 'The representation depends on' };
+    const right = { page: 2, index: 30001, source: 'the number of samples.' };
+    library.saveParallelBlock(id, left.page, { ...left, text: '原译文一' });
+    library.saveParallelBlock(id, right.page, { ...right, text: '原译文二' });
+    const pair = [{ ...left, text: '表示结果取决于' }, { ...right, text: '样本数量。' }];
+    library.editParallel(id, 'hide', right);
+    assert.throws(() => library.editParallel(id, 'merge', pair), /已删除或已合并/);
+    assert.deepEqual(structuredClone(library.parallelEdits(id)), { hidden: [right], merged: [] });
+    library.editParallel(id, 'restore', right);
+    library.editParallel(id, 'merge', pair);
+    library.editParallel(id, 'hide', left);
+    library.close();
+    library = openLibrary(directory);
+    const saved = structuredClone(library.parallelEdits(id));
+    assert.deepEqual(saved.hidden, [left]);
+    assert.deepEqual(saved.merged.map(({ page, index, source, text }) => ({ page, index, source, text })), pair);
+    assert.equal(new Set(saved.merged.map(({ batch }) => batch)).size, 1);
+    assert.equal(library.parallelPage(id, left.page)[0].text, '原译文一');
+    assert.equal(library.parallelPage(id, right.page)[0].text, '原译文二');
+    assert.deepEqual(structuredClone(library.editParallel(id, 'unmerge', right)), { hidden: [left], merged: [] });
+    assert.deepEqual(library.editParallel(id, 'restore', left), { hidden: [], merged: [] });
+  } finally {
+    library?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('the library deduplicates a PDF and persists page position, notes and term requests', async () => {
@@ -59,6 +120,12 @@ test('the library deduplicates a PDF and persists page position, notes and term 
     assert.equal(library.records(id).marks[0].note, '我的批注');
     assert.equal(library.records(id).terms.find((item) => item.key === 'paper').context, 'new context');
     assert.equal(library.records(id).terms.find((item) => item.key === 'second term').status, 'error');
+    const legacy = readerSnapshot(library, id);
+    assert.equal(legacy.marks[0].text, 'paper');
+    assert.equal(legacy.terms.find(({ id }) => id === 'paper').body, '术语解释');
+    library.saveReaderData(id, 'marks', []);
+    assert.deepEqual(readerSnapshot(library, id).marks, []);
+    assert.equal(library.records(id).marks[0].note, '我的批注');
   } finally {
     library?.close();
     await rm(directory, { recursive: true, force: true });

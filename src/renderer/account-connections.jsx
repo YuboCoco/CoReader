@@ -17,7 +17,7 @@ const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-dig
 const chatgptUsageUrl = 'https://chatgpt.com/settings/usage';
 const claudeKeysUrl = 'https://platform.claude.com/settings/keys';
 
-function useUsage(provider, connection, active) {
+function useUsage(provider, connection, active, api = window.reader) {
   const [revision, setRevision] = useState(0);
   const [snapshot, setSnapshot] = useState(null);
   const requested = useRef(false);
@@ -31,7 +31,7 @@ function useUsage(provider, connection, active) {
     }));
     const force = requested.current;
     requested.current = false;
-    window.reader.modelUsage(provider, force).then((data) => {
+    api.modelUsage(provider, force).then((data) => {
       if (current) setSnapshot({ connection, data });
     }, (error) => {
       if (current) setSnapshot({ connection, problem: error.message });
@@ -100,12 +100,11 @@ function ChatGPTDetails({ account, pending, problem, onLogin, onCancel, onSelect
   </>;
 }
 
-function KimiCodeDetails({ connection, onUpdate, onRefresh }) {
+function KimiCodeDetails({ connection, onUpdate, onRefresh, api = window.reader }) {
   const authorizing = useRef(false);
   const [flow, setFlow] = useState(null);
   const [pending, setPending] = useState('');
   const [problem, setProblem] = useState('');
-  const api = window.reader;
 
   useEffect(() => () => {
     if (authorizing.current) {
@@ -310,7 +309,7 @@ function ProviderDetails({ provider, connection, onUpdate, onRefresh }) {
   </>;
 }
 
-function KimiDetails({ connection, codeConnection, usage, onRefresh, onUpdate }) {
+function KimiDetails({ connection, codeConnection, usage, onRefresh, onUpdate, api }) {
   const [mode, setMode] = useState(() => codeConnection?.connected && !connection?.connected ? 'kimi-code' : 'kimi');
   const modes = [
     { id: 'kimi', label: 'Kimi API', panelId: 'kimi-api-panel' },
@@ -345,7 +344,7 @@ function KimiDetails({ connection, codeConnection, usage, onRefresh, onUpdate })
       {connection?.problem && <p className="form-error" role="alert">{connection.problem}</p>}
     </div>
     <div id="kimi-code-panel" role="tabpanel" aria-labelledby="kimi-tab-kimi-code" className="kimi-connection-panel" hidden={mode !== 'kimi-code'}>
-      <KimiCodeDetails connection={codeConnection} onUpdate={onUpdate} onRefresh={onRefresh} />
+      <KimiCodeDetails connection={codeConnection} onUpdate={onUpdate} onRefresh={onRefresh} api={api} />
       {codeConnection?.problem && <p className="form-error" role="alert">{codeConnection.problem}</p>}
     </div>
   </>;
@@ -356,7 +355,7 @@ function ConnectionIcon({ provider }) {
   return <img className="connection-icon" src={icons[provider]} alt="" draggable={false} />;
 }
 
-function AccountDetails({ provider, connection, codeConnection, usage, chatgpt, onRefresh, onUpdate, onClose, origin }) {
+function AccountDetails({ provider, connection, codeConnection, usage, chatgpt, onRefresh, onUpdate, onClose, origin, api }) {
   const modal = useRef(null);
   const name = connectionNames[provider];
 
@@ -400,7 +399,7 @@ function AccountDetails({ provider, connection, codeConnection, usage, chatgpt, 
     </header>
     <div className="connection-detail-body">
       {provider === 'kimi' ? <KimiDetails connection={connection} codeConnection={codeConnection} usage={usage}
-        onUpdate={onUpdate} onRefresh={onRefresh} /> : <>
+        onUpdate={onUpdate} onRefresh={onRefresh} api={api} /> : <>
         {provider === 'chatgpt' ? <ChatGPTDetails {...chatgpt} onRefresh={() => onRefresh(provider)} />
           : <ProviderDetails provider={provider} connection={connection} onUpdate={onUpdate} onRefresh={onRefresh} />}
         <UsageDetails usage={usage} provider={provider} />
@@ -410,14 +409,14 @@ function AccountDetails({ provider, connection, codeConnection, usage, chatgpt, 
   </dialog>;
 }
 
-function ActiveAccountDetails({ provider, connection, codeConnection, chatgpt, onClose, onUpdate, onRefresh }) {
-  const usage = useUsage(provider, connection, true);
+function ActiveAccountDetails({ provider, connection, codeConnection, chatgpt, onClose, onUpdate, onRefresh, api }) {
+  const usage = useUsage(provider, connection, true, api);
   const origin = useRef(null);
   return <AccountDetails provider={provider} connection={connection} codeConnection={codeConnection} usage={usage}
-    chatgpt={chatgpt} origin={origin} onRefresh={onRefresh} onUpdate={onUpdate} onClose={onClose} />;
+    chatgpt={chatgpt} origin={origin} onRefresh={onRefresh} onUpdate={onUpdate} onClose={onClose} api={api} />;
 }
 
-export function AccountConnections({ connections, chatgpt, onUpdate, onRefresh }) {
+export function AccountConnections({ connections, chatgpt, onUpdate, onRefresh, api = window.reader }) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [details, setDetails] = useState('');
   const ringRef = useRef(null);
@@ -467,6 +466,7 @@ export function AccountConnections({ connections, chatgpt, onUpdate, onRefresh }
       onClose={() => setDetails('')}
       onUpdate={onUpdate}
       onRefresh={onRefresh}
+      api={api}
     />}
   </section>;
 }

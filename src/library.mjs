@@ -5,7 +5,7 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { emptyNote, validateNoteContent } from './note-content.mjs';
+import { emptyNote, noteImageId, noteImageIds, validateNoteContent } from './note-content.mjs';
 
 export const documentIdPattern = /^[a-f0-9]{64}$/;
 export const defaultModel = { provider: 'deepseek', endpoint: 'https://api.deepseek.com', model: '', effort: 'default' };
@@ -20,6 +20,12 @@ function rectangles(value) {
     && [rect.x, rect.y, rect.w, rect.h].every(Number.isFinite)
     && rect.x >= 0 && rect.y >= 0 && rect.w > 0 && rect.h > 0
     && rect.x + rect.w <= 1.001 && rect.y + rect.h <= 1.001);
+}
+
+function validParallelLocation(entry) {
+  return Number.isSafeInteger(entry?.page) && entry.page >= 1 && entry.page <= 20000
+    && Number.isSafeInteger(entry.index) && entry.index >= 0 && entry.index <= 40001
+    && typeof entry.source === 'string' && Boolean(entry.source.trim()) && entry.source.length <= 6000;
 }
 
 export function openLibrary(root) {
@@ -51,6 +57,17 @@ export function openLibrary(root) {
   }
   const seedTags = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='paper_tags'").get() === undefined;
   db.exec(`
+    CREATE TABLE IF NOT EXISTS parallel_hidden (
+      paper TEXT NOT NULL REFERENCES documents(id), page INTEGER NOT NULL,
+      paragraph INTEGER NOT NULL, source TEXT NOT NULL,
+      PRIMARY KEY(paper, page, paragraph, source)
+    );
+    CREATE TABLE IF NOT EXISTS parallel_merges (
+      paper TEXT NOT NULL REFERENCES documents(id), page INTEGER NOT NULL,
+      paragraph INTEGER NOT NULL, source TEXT NOT NULL, batch TEXT NOT NULL, text TEXT NOT NULL, model TEXT NOT NULL,
+      PRIMARY KEY(paper, page, paragraph, source)
+    );
+    CREATE INDEX IF NOT EXISTS parallel_merges_batch ON parallel_merges(paper, batch);
     CREATE TABLE IF NOT EXISTS paper_categories (
       id TEXT PRIMARY KEY, name TEXT NOT NULL,
       parent TEXT REFERENCES paper_categories(id) ON DELETE CASCADE,
@@ -89,6 +106,10 @@ export function openLibrary(root) {
     );
     CREATE INDEX IF NOT EXISTS notes_paper_updated ON notes(paper, updated DESC, id DESC);
     CREATE INDEX IF NOT EXISTS notes_global_updated ON notes(updated DESC, id DESC) WHERE in_global = 1;
+    CREATE TABLE IF NOT EXISTS note_images (
+      note TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, id TEXT NOT NULL,
+      mime TEXT NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(note, id)
+    );
   `);
   const noteFields = 'id, paper, paper_title AS paperTitle, page, in_global AS inGlobal, title, preview, updated, revision, format_version AS formatVersion';
   const noteRow = db.prepare('SELECT ' + noteFields + ', body FROM notes WHERE id = ?');
@@ -97,12 +118,23 @@ export function openLibrary(root) {
     if (!row) throw new Error('这条笔记已不存在。');
     return { ...row, body: JSON.parse(row.body) };
   }
+  function noteImage(note, id) {
+    if (typeof id !== 'string' || !noteImageId.test(id)) throw new Error('无效的笔记图片。');
+    const image = db.prepare('SELECT mime, bytes FROM note_images WHERE note=? AND id=?').get(note, id);
+    if (!image) throw new Error('找不到笔记图片。');
+    return { ...image, bytes: Buffer.from(image.bytes) };
+  }
   const termList = (id) => db.prepare(
     'SELECT key, term, context, body, status, error FROM terms WHERE paper = ? ORDER BY touched DESC'
   ).all(id);
   const marks = (id) => db.prepare(
     'SELECT id, page, kind, quote, note, rects FROM marks WHERE paper = ? ORDER BY page, created'
   ).all(id).map((record) => ({ ...record, rects: JSON.parse(record.rects) }));
+  const parallelHidden = db.prepare('SELECT page, paragraph AS "index", source FROM parallel_hidden WHERE paper=? ORDER BY page, paragraph');
+  const parallelMerges = db.prepare('SELECT page, paragraph AS "index", source, batch, text, model FROM parallel_merges WHERE paper=? ORDER BY page, paragraph');
+  const hiddenParagraph = db.prepare('SELECT 1 FROM parallel_hidden WHERE paper=? AND page=? AND paragraph=? AND source=?');
+  const mergedParagraph = db.prepare('SELECT batch FROM parallel_merges WHERE paper=? AND page=? AND paragraph=? AND source=?');
+  const readParallelEdits = (paper) => ({ hidden: parallelHidden.all(paper), merged: parallelMerges.all(paper) });
   const categoryById = db.prepare("SELECT id, name, parent FROM paper_categories WHERE id = ? AND tags = '[]'");
   const catalogById = db.prepare('SELECT category, metadata FROM paper_catalog WHERE paper = ?');
   const saveCatalog = db.prepare(`
@@ -146,6 +178,29 @@ export function openLibrary(root) {
         : db.prepare(fields + 'paper = ?' + order).all(paper);
     },
     getNote,
+    addNoteImage(note, encoded) {
+      getNote(note);
+      if (typeof encoded !== 'string' || encoded.length > 11_184_812 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) throw new Error('图片无效或超过 8 MiB。');
+      const bytes = Buffer.from(encoded, 'base64');
+      if (!bytes.length || bytes.length > 8 * 1024 * 1024) throw new Error('图片无效或超过 8 MiB。');
+      const header = bytes.subarray(0, 12);
+      const extension = header.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' ? 'png'
+        : header.subarray(0, 3).toString('hex') === 'ffd8ff' ? 'jpg'
+          : /^GIF8[79]a/.test(header.toString('ascii')) ? 'gif'
+            : header.subarray(0, 4).toString() === 'RIFF' && header.subarray(8).toString() === 'WEBP' ? 'webp' : null;
+      if (!extension) throw new Error('请选择 PNG、JPEG、GIF 或 WebP 图片。');
+      const id = createHash('sha256').update(bytes).digest('hex') + '.' + extension;
+      db.prepare('INSERT OR IGNORE INTO note_images VALUES (?,?,?,?)')
+        .run(note, id, 'image/' + (extension === 'jpg' ? 'jpeg' : extension), bytes);
+      return id;
+    },
+    noteImageData(note, id) {
+      const { mime, bytes } = noteImage(note, id);
+      return 'data:' + mime + ';base64,' + bytes.toString('base64');
+    },
+    noteExportImages(note) {
+      return noteImageIds(getNote(note).body).map(id => ({ id, bytes: noteImage(note, id).bytes }));
+    },
     createNote(paper = null) {
       const source = paper === null ? null : requirePaper(paper);
       const catalog = source ? catalogById.get(paper) : null;
@@ -161,6 +216,7 @@ export function openLibrary(root) {
       const current = getNote(id);
       if (input?.revision !== current.revision) throw new Error('笔记已有更新，请保留草稿后重新打开。');
       const { body, preview } = validateNoteContent(input.body);
+      for (const image of noteImageIds(body)) noteImage(id, image);
       const page = input.page ?? null;
       if (page !== null && (!current.paper || !Number.isSafeInteger(page) || page < 1 || page > 20000)) {
         throw new Error('无效的论文页码。');
@@ -495,6 +551,41 @@ export function openLibrary(root) {
       if (!Number.isSafeInteger(page) || page < 1 || page > 20000) throw new Error('无效的 PDF 页码。');
       return db.prepare('SELECT paragraph AS "index", source, text, model, translated FROM parallel_translations WHERE paper=? AND page=? ORDER BY paragraph').all(id, page);
     },
+    parallelEdits(id) {
+      requirePaper(id);
+      return readParallelEdits(id);
+    },
+    editParallel(id, action, entry) {
+      requirePaper(id);
+      if (action === 'merge') {
+        if (!Array.isArray(entry) || entry.length !== 2 || entry.some((part) => !validParallelLocation(part)
+          || typeof part.text !== 'string' || !part.text.trim() || part.text.length > 100000)
+          || Math.abs(entry[0].page - entry[1].page) !== 1) {
+          throw new Error('请选择相邻两页中的正文片段。');
+        }
+        transaction(() => {
+          const batch = randomUUID();
+          const insert = db.prepare('INSERT INTO parallel_merges VALUES (?, ?, ?, ?, ?, ?, ?)');
+          for (const part of entry) {
+            const key = [id, part.page, part.index, part.source];
+            if (hiddenParagraph.get(...key) || mergedParagraph.get(...key)) {
+              throw new Error('选中段落已删除或已合并。请先恢复该段或取消原有合并。');
+            }
+            insert.run(...key, batch, part.text, text(part.model, 200));
+          }
+        });
+      } else {
+        if (!validParallelLocation(entry)) throw new Error('无效的译文段落。');
+        const key = [id, entry.page, entry.index, entry.source];
+        if (action === 'hide') db.prepare('INSERT OR IGNORE INTO parallel_hidden VALUES (?, ?, ?, ?)').run(...key);
+        else if (action === 'restore') db.prepare('DELETE FROM parallel_hidden WHERE paper=? AND page=? AND paragraph=? AND source=?').run(...key);
+        else if (action === 'unmerge') {
+          const match = mergedParagraph.get(...key);
+          if (match) db.prepare('DELETE FROM parallel_merges WHERE paper=? AND batch=?').run(id, match.batch);
+        } else throw new Error('无效的译文操作。');
+      }
+      return readParallelEdits(id);
+    },
     saveParallelBlock(id, page, entry) {
       requirePaper(id);
       if (!Number.isSafeInteger(page) || page < 1 || page > 20000 || !Number.isSafeInteger(entry?.index)
@@ -558,5 +649,34 @@ export function openLibrary(root) {
       }
     },
     close: () => db.close(),
+  };
+}
+
+function legacyMetadata(value) {
+  if (!value) return null;
+  const model = value.actualModel || value.modelId || value.model;
+  return { provider: value.provider, model, modelName: value.model || model,
+    reasoningEffort: value.effort === 'default' ? '' : value.effort, followDefault: value.effort === 'default',
+    generatedAt: value.finishedAt };
+}
+
+export function readerSnapshot(library, id) {
+  const records = library.records(id);
+  const research = library.research(id);
+  const summary = research.summary;
+  return {
+    marks: records.marks.map((item) => ({ ...item, text: item.quote, hl: item.kind === 'highlight',
+      kind: item.kind === 'highlight' ? 'hl' : 'note' })),
+    terms: records.terms.map((item) => ({ id: item.key, term: item.term, body: item.body, error: item.error, surrounding: item.context })),
+    result: {
+      ...(summary ? {
+        summary: summary.text, summaryCoverage: { ...summary.coverage, failedChunks: summary.failedChunks, notes: summary.mode === 'notes' },
+        summaryMeta: legacyMetadata(summary.metadata),
+        summaryDetail: { format: 'detailed-markdown', mode: summary.mode, draft: summary.summaryDraft, error: summary.synthesisError },
+      } : {}),
+      references: research.references?.entries || [],
+    },
+    figures: research.figures.map((item) => ({ ...item, ...legacyMetadata(item.metadata) })),
+    ...library.readerData(id),
   };
 }

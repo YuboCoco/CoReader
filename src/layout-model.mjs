@@ -22,6 +22,10 @@ function stop(active) {
   active.terminate().catch(() => {});
 }
 
+export function closePdfLayoutWorker() {
+  if (worker) stop(worker);
+}
+
 export async function detectPdfLayout(bytes, packaged) {
   if (!(bytes instanceof ArrayBuffer) || bytes.byteLength !== inputSize ** 2 * 4 || pending.size >= 8) return null;
   if (!worker) {

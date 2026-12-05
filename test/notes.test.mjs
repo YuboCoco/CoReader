@@ -33,6 +33,35 @@ test('Markdown export preserves structure, escapes literal syntax and includes t
   assert.equal(noteMarkdown({ title: '', body: emptyNote }), '# 未命名笔记\n');
 });
 
+test('note images are scoped to their record and exported alongside safe hyperlinks', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'coreader-note-media-'));
+  const library = openLibrary(root);
+  try {
+    const note = library.createNote();
+    const unrelated = library.createNote();
+    const encoded = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jz1sAAAAASUVORK5CYII=';
+    const id = library.addNoteImage(note.id, encoded);
+    const body = { type: 'doc', content: [
+      { type: 'paragraph', content: [{ type: 'text', text: '来源', marks: [{ type: 'link', attrs: { href: 'https://example.com/paper' } }] }] },
+      { type: 'noteImage', attrs: { id, alt: '图一' } },
+    ] };
+    const saved = library.saveNote(note.id, { title: '带附件的笔记', revision: 0, body });
+    assert.throws(() => library.saveNote(unrelated.id, { revision: 0, body }), /找不到笔记图片/);
+    assert.throws(() => library.noteImageData(unrelated.id, id), /找不到笔记图片/);
+    assert.equal(library.noteImageData(note.id, id), 'data:image/png;base64,' + encoded);
+    const markdown = noteMarkdown(saved);
+    assert.ok(markdown.includes('[来源](https://example.com/paper)'));
+    assert.ok(markdown.includes('![图一](note-assets/' + id + ')'));
+    assert.deepEqual(library.noteExportImages(note.id), [{ id, bytes: Buffer.from(encoded, 'base64') }]);
+    const unsafe = structuredClone(body);
+    unsafe.content[0].content[0].marks[0].attrs.href = 'javascript:alert(1)';
+    assert.throws(() => validateNoteContent(unsafe), /格式无效/);
+  } finally {
+    library.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('paper and global notes share one persistent editable record', async () => {
   const root = await mkdtemp(join(tmpdir(), 'coreader-notes-'));
   let library = openLibrary(root);

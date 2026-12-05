@@ -27,9 +27,7 @@ import {
 } from './reader-view.js';
 import { reduceMotion } from './surface-motion.js';
 
-const api = window.reader;
-
-export function ModelCenter({ version, availableUpdate, initialTab = 'models', initialSection = '', navigationKey = 0, onUpdateFound, onClose, onSave, onConnectionsChange, onReplayTour }) {
+export function ModelCenter({ api = window.reader, version, availableUpdate, initialTab = 'models', initialSection = '', navigationKey = 0, onUpdateFound, onClose, onSave, onConnectionsChange, onReplayTour }) {
   const dialog = useRef(null);
   const mounted = useRef(false);
   const connectionUpdates = useRef({});
@@ -189,19 +187,20 @@ export function ModelCenter({ version, availableUpdate, initialTab = 'models', i
 
   const tone = display.uiTone === 'default' || !display.uiTone ? '' : ' elr-tone-' + display.uiTone;
   return <dialog className={'settings model-center' + tone} ref={dialog} aria-labelledby="model-center-title"
+    data-settings-glass={display.glassEnabled !== false ? '' : undefined}
     onCancel={(event) => { event.preventDefault(); close(); }}>
     <div className="model-center-chrome">
       <header className="model-center-header">
         <h2 id="model-center-title">模型设置</h2>
         <div className="model-center-version">
           {version && <span>CoReader {version}</span>}
-          {availableUpdate ? (
+          {api?.checkForUpdate && (availableUpdate ? (
             <a href={availableUpdate.url}>查看新版 {availableUpdate.version}</a>
           ) : (
             <button type="button" className="model-center-update-check" disabled={checkingUpdate} onClick={checkUpdateNow}>
               {checkingUpdate ? '检查中…' : '检查更新'}
             </button>
-          )}
+          ))}
           {!availableUpdate && updateMessage && (
             <span className="model-center-update-status" role="status">{updateMessage}</span>
           )}
@@ -219,18 +218,19 @@ export function ModelCenter({ version, availableUpdate, initialTab = 'models', i
     </div>
     <section id="model-center-panel-models" role="tabpanel" aria-labelledby="model-center-tab-models" className="model-center-pane" hidden={tab !== 'models'}>
       {problem && <p className="model-center-error" role="alert">{problem}</p>}
-      <AccountConnections connections={connections} onUpdate={update} onRefresh={(provider, force) => provider === 'chatgpt'
+      <AccountConnections api={api} connections={connections} onUpdate={update} onRefresh={(provider, force) => provider === 'chatgpt'
         ? useAccount(() => api.chatgptStatus(), 'refresh') : refresh(provider, force)}
         chatgpt={{ account, pending: accountPending, problem: accountProblem,
           onLogin: (id) => useAccount(() => api.chatgptLogin(id), 'login'),
           onCancel: () => api.chatgptCancel().catch(() => {}),
           onSelect: (id) => useAccount(() => api.chatgptSelect(id), 'select'),
           onSignOut: () => useAccount(() => api.chatgptLogout(), 'logout') }} />
-      {value ? <ModelSettings value={value} connections={connections} updating={Boolean(updating || accountPending)} onSave={onSave} />
+      {value ? <ModelSettings api={api} value={value} connections={connections} updating={Boolean(updating || accountPending)} onSave={onSave} />
         : !problem && <p className="model-center-loading" role="status">正在读取模型配置…</p>}
+      {api?.offlineModels && <OfflineModelDownloads service={api.offlineModels} />}
     </section>
     <section id="model-center-panel-display" role="tabpanel" aria-labelledby="model-center-tab-display" className="model-center-pane" hidden={tab !== 'display'}>
-      <DisplaySettings value={display} onChange={updateDisplay} highlightedSection={highlightedSection} />
+      <DisplaySettings api={api} value={display} onChange={updateDisplay} highlightedSection={highlightedSection} />
     </section>
     <section id="model-center-panel-reading" role="tabpanel" aria-labelledby="model-center-tab-reading" className="model-center-pane" hidden={tab !== 'reading'}>
       <ReadingSettings value={display} onChange={updateDisplay} onReplayTour={onReplayTour} />
@@ -238,7 +238,52 @@ export function ModelCenter({ version, availableUpdate, initialTab = 'models', i
   </dialog>;
 }
 
-function DisplaySettings({ value, onChange, highlightedSection = '' }) {
+function OfflineModelDownloads({ service }) {
+  const [data, setData] = useState({ models: [], active: null });
+  const [progress, setProgress] = useState(null);
+  const [problem, setProblem] = useState('');
+  useEffect(() => {
+    let active = true;
+    const stop = service.subscribe((event) => {
+      if (!active) return;
+      if (event.done) service.list().then((value) => { if (active) setData(value); }).catch(() => {});
+      else setProgress(event);
+    });
+    service.list().then((value) => { if (active) setData(value); },
+      (error) => { if (active) setProblem(error?.message || String(error)); });
+    return () => { active = false; stop(); };
+  }, [service]);
+  async function download(id) {
+    setProblem('');
+    setProgress(null);
+    setData((previous) => ({ ...previous, active: id }));
+    try { await service.download(id); }
+    catch (error) {
+      const message = error?.message || String(error);
+      if (message !== 'CANCELED') setProblem(message);
+    } finally {
+      try { setData(await service.list()); }
+      catch { setData((previous) => ({ ...previous, active: null })); }
+    }
+  }
+  return <div className="display-setting-group offline-model-downloads">
+    <h3>离线翻译模型</h3>
+    {data.models.map((model) => {
+      const running = data.active === model.id;
+      return <div className="display-setting-row" key={model.id}>
+        <span>{model.name}<span className="setting-current-value">
+          {Math.round(model.bytes / 1048576).toLocaleString('zh-CN')} MiB · {model.installed ? '已安装'
+            : running ? (progress?.id === model.id ? '下载 ' + progress.percent + '%' : '正在下载…') : '未安装'}
+        </span></span>
+        {running ? <button type="button" onClick={() => service.cancel().catch(() => setProblem('无法取消下载。'))}>取消下载</button>
+          : !model.installed && <button type="button" disabled={Boolean(data.active)} onClick={() => void download(model.id)}>下载</button>}
+      </div>;
+    })}
+    {problem && <p role="alert" className="model-center-error">{problem}</p>}
+  </div>;
+}
+
+function DisplaySettings({ api = window.reader, value, onChange, highlightedSection = '' }) {
   const glassEnabled = value.glassEnabled !== false;
   const albumInterval = normalizeAlbumInterval(value.albumInterval);
   const isPresetInterval = ALBUM_INTERVAL_OPTIONS.some((item) => item.value === albumInterval);
@@ -306,6 +351,26 @@ function DisplaySettings({ value, onChange, highlightedSection = '' }) {
           </optgroup>
         </select>
       </label>
+      {api?.pdfium && <>
+        <label>首选 PDF 渲染引擎
+          <select aria-label="PDF 渲染引擎" value={value.pdfRendererPreference === 'pdfjs' ? 'pdfjs' : 'pdfium'}
+            onChange={(event) => onChange({ pdfRendererPreference: event.target.value })}>
+            <option value="pdfium">{api.pdfium.workerExperiment ? 'PDFium' : 'PDFium 单 worker（默认）'}</option>
+            <option value="pdfjs">PDF.js</option>
+          </select>
+        </label>
+        {api.pdfium.workerExperiment && value.pdfRendererPreference !== 'pdfjs' && <label>PDFium 工作进程数
+          <select value={value.pdfiumWorkerCount === 2 ? '2' : '1'}
+            onChange={(event) => onChange({ pdfiumWorkerCount: Number(event.target.value) })}>
+            <option value="1">单 worker</option>
+            <option value="2">双 worker</option>
+          </select>
+        </label>}
+        {api.pdfium.workerExperiment && value.pdfRendererPreference !== 'pdfjs' && <label>PDFium 高清预渲染
+          <input className="elr-glass-switch" type="checkbox" role="switch" checked={value.pdfiumPrefetch === true}
+            onChange={(event) => onChange({ pdfiumPrefetch: event.target.checked })} />
+        </label>}
+      </>}
       {(value.uiTone === 'prism-light' || value.uiTone === 'prism-dark') && (
         <div className="display-setting-row">
           <span id="setting-aurora-mode-label">流光动画</span>

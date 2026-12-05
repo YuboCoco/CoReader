@@ -61,6 +61,34 @@ test('Agent current-page mode excludes other pages and does not generate after a
   assert.equal(calls, 1);
 });
 
+test('Agent creates validated follow-ups in the answer call and keeps the trailer out of the stream', async () => {
+  const updates = [];
+  let calls = 0;
+  const marker = '\n<<<FOLLOW_UP_QUESTIONS>>>';
+  const turn = await runReadingAgent({ ...request, scope: 'page' }, {
+    progress: (_stage, text) => { if (text) updates.push(text); },
+    modelCall: async (system, _input, options) => {
+      calls++;
+      assert.match(system, /FOLLOW_UP_QUESTIONS/);
+      options.onText('这是本轮回答。[S1]' + marker.slice(0, -4));
+      return '这是本轮回答。[S1]' + marker + JSON.stringify([
+        request.question, '怎样比较两种方法？', '怎样比较两种方法？', '太'.repeat(101),
+        '结论有哪些局限？', '哪项实验最直接？', '这一条超过条数上限？',
+      ]);
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(turn.text, '这是本轮回答。[S1]');
+  assert.deepEqual(updates, [turn.text]);
+  assert.deepEqual(turn.followups, ['怎样比较两种方法？', '结论有哪些局限？', '哪项实验最直接？']);
+
+  const malformed = await runReadingAgent({ ...request, scope: 'page' }, {
+    modelCall: async () => '可保存的回答。' + marker + ' invalid JSON',
+  });
+  assert.equal(malformed.text, '可保存的回答。');
+  assert.deepEqual(malformed.followups, []);
+});
+
 test('Agent rejects an incomplete stream before treating it as a finished answer', async () => {
   const config = { provider: 'compatible', endpoint: 'http://localhost', model: 'test', effort: 'default' };
   const fetcher = async () => new Response('data: {"choices":[{"delta":{"content":"draft"}}]}\n\n', {
@@ -79,7 +107,7 @@ test('Agent history is persisted and isolated by PDF', async (t) => {
   const library = openLibrary(directory);
   const first = await library.importFile(firstPath);
   const second = await library.importFile(secondPath);
-  const turn = { id: 'first-turn', question: 'Question', text: 'Answer', sources: [] };
+  const turn = { id: 'first-turn', question: 'Question', text: 'Answer', sources: [], followups: ['What supports this?'] };
   library.appendAgentTurn(first.id, turn);
   assert.deepEqual(library.agentHistory(second.id), []);
   library.close();

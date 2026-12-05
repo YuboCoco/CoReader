@@ -1,6 +1,6 @@
 const DARK_UI_TONES = new Set(['navy', 'ink', 'forest', 'plum', 'ember', 'prism-dark']);
 
-const api = window.reader;
+let api = typeof window !== 'undefined' ? window.reader : null;
 
 let state = {
   enabled: false,
@@ -78,7 +78,7 @@ function rgbToHsl(r, g, b) {
   return [h * 360, s, l];
 }
 
-async function extractAccentFromUrl(url, dark) {
+export async function extractAccentFromUrl(url, dark) {
   const img = new Image();
   img.crossOrigin = 'anonymous';
   await new Promise((resolve, reject) => {
@@ -332,7 +332,8 @@ function applySettings(settings) {
   }
 }
 
-export function installBingWallpaper(readSettings, subscribeSettings) {
+export function installBingWallpaper(readSettings, subscribeSettings, desktopApi) {
+  if (desktopApi) api = desktopApi;
   if (installed) return;
   installed = true;
 

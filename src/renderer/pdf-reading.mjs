@@ -450,6 +450,21 @@ export function headingOutline(headings) {
   return nodes;
 }
 
+export async function outlineFromHeadings(pageCount, readPage, signal) {
+  const pages = [];
+  for (let number = 1; number <= pageCount; number++) {
+    signal.throwIfAborted();
+    const contents = await readPage(number).catch(() => null);
+    if (contents) pages.push({ number, ...contents });
+    if (number % 3 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  signal.throwIfAborted();
+  const style = bodyStyleOfLines(pages.flatMap((page) => page.positioned));
+  const headings = pages.flatMap((page) => paragraphBlocks(page.positioned, page.view, style)
+    .filter((block) => block.heading).map((block) => ({ ...block, page: page.number })));
+  return headingOutline(headings);
+}
+
 export function flattenOutline(nodes, depth = 1) {
   return nodes.flatMap((node) => [{ ...node, depth }, ...flattenOutline(node.children, depth + 1)]);
 }

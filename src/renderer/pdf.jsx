@@ -1,14 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { getDocument, GlobalWorkerOptions, PasswordResponses, TextLayer } from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import 'pdfjs-dist/web/pdf_viewer.css';
+import { getDocument, GlobalWorkerOptions, PasswordResponses, TextLayer } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+import 'pdfjs-dist/legacy/web/pdf_viewer.css';
 
 GlobalWorkerOptions.workerSrc = workerUrl;
 const asset = (name) => new URL('/pdf-assets/' + name + '/', location.href).href;
 
 export function loadPaper(id) {
   return getDocument({
-    url: new URL('/documents/' + id, location.href).href,
+    url: window.reader?.mediaUrl?.('/documents/' + id) || new URL('/documents/' + id, location.href).href,
     cMapUrl: asset('cmaps'), cMapPacked: true,
     standardFontDataUrl: asset('standard_fonts'), wasmUrl: asset('wasm'), iccUrl: asset('iccs'),
     disableAutoFetch: true, disableStream: true, isEvalSupported: false,

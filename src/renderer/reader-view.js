@@ -3,9 +3,12 @@
 import React from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { NotesPanel } from './notes-panel.jsx';
-import { CARD_CAPSULE_WIDTH, CARD_CAPSULE_HEIGHT, CARD_MERGE_DELAY, normalizeDockRows, placeInDock, normalizeCardGroups,
+import { CardPreview } from './card-preview.jsx';
+import { CARD_CAPSULE_WIDTH, CARD_CAPSULE_HEIGHT, CARD_HOLD_DELAY, CARD_MERGE_DELAY, detachCardGroup, isOverBottomDock, mergeCardGroups, normalizeDockRows, placeInDock, normalizeCardGroups,
   planDockedSplit, planFloatingSplit } from './card-workspace.mjs';
 import './card-workspace.css';
+import { ANALYSIS_CARD_KEYS, CARD_KEYS, CARD_LAYOUT_FIELDS, CARD_OPEN_FIELDS } from './card-registry.mjs';
+import { CardFrame } from './card-frame.jsx';
 import { getBingWallpaperState, isBingFavorited, subscribeBingWallpaper, toggleBingFavorite } from './bing-wallpaper.mjs';
 import ChevronDown from 'kubai-icons-react/icons/chevron-down';
 import ChevronLeft from 'kubai-icons-react/icons/chevron-left';
@@ -42,6 +45,7 @@ import { EmptyState } from './empty-state.jsx';
 import ZoomOut from 'kubai-icons-react/duotone/icons/zoom-out';
 import * as desktop from './desktop-runtime.js';
 import { alignPageTextLayer } from './pdf-text-align.mjs';
+import { createPdfiumRaster } from './pdfium-raster.mjs';
 import { pickNextAmbientIndex } from '../ambient-shared.mjs';
 import { ambientTrackIcon } from './ambient-icons.js';
 import { AgentPanel } from './agent-panel.jsx';
@@ -60,7 +64,9 @@ import { OriginalPdfMediaAction, PdfOutline, PdfSplitHandle, PdfTranslations,
   useOriginalPdfMedia, usePdfReading } from './pdf-reading.jsx';
 import { blockForAnchor, equationNumber, paragraphBlocks, paragraphTermContext, readingLines, termContextWindow,
   visualCaptionLabel, visualCaptionPattern as FIGURE_LABEL_RE } from './pdf-reading.mjs';
-import { blockAtPoint, viewportBounds } from './pdf-media.mjs';
+import { blockAtPoint, mediaCrop, viewportBounds } from './pdf-media.mjs';
+import { readPdfPageText, referenceReadingOrder } from './pdf-page-text.mjs';
+import { captureHighlightAnchors, HIGHLIGHT_COLORS, highlightAnchors, highlightSurface } from './pdf-mark-geometry.mjs';
 import { readingAgentLimits } from '../reading-agent.mjs';
 import { availableEfforts, effortLabels, localTranslationModels } from '../model-capabilities.mjs';
 
@@ -88,8 +94,6 @@ const loadPaperPlanning = () => import('../paper-planning.js');
 const SIDE_READER_MIN_W = 360;
 const PANE_DIVIDER_SIZE = 8;
 
-const ANALYSIS_CARD_KEYS = ['summary', 'references', 'figure', 'agent'];
-const CARD_KEYS = ['selection', 'recent', 'terms', 'marks', 'notes', ...ANALYSIS_CARD_KEYS, 'album', 'ambient', 'clock'];
 const CUSTOM_CARD_LAYOUT_LIMIT = 3;
 const CARD_HEADER_HEIGHT = 54;
 const CARD_MIN_H = 272;
@@ -109,7 +113,7 @@ const CARD_FONT_DEFAULT = 13;
 const CARD_FONT_MAX = 24;
 const EDITOR_CARD_MIN_H = 320;
 const BOTTOM_COMPACT_CARD_WIDTH = 248;
-const CARD_DOCK_BOTTOM_GAP = 14;
+const CARD_DOCK_BOTTOM_GAP = 20;
 const BOTTOM_DOCK_HEAD_H = 38;
 const BOTTOM_DOCK_GRID_PADDING = 4;
 const SIDE_H_MIN = CARD_MIN_H + BOTTOM_DOCK_HEAD_H + 6 + BOTTOM_DOCK_GRID_PADDING + 6 + 1;
@@ -166,20 +170,6 @@ const MARKS_PREFIX = 'marks.';
 // (v35 #1) Per-paper glossary of explained professional terms.
 const TERMS_PREFIX = 'terms.';
 const MAX_TERM_CHARS = 200;
-const HIGHLIGHT_COLORS = {
-  yellow: { dot: '#e5b84c', ink: 'rgba(255, 222, 74, .9)' },
-  green: { dot: '#5dbb87', ink: 'rgba(125, 223, 154, .78)' },
-  blue: { dot: '#5899de', ink: 'rgba(118, 189, 255, .76)' },
-  red: { dot: '#e57670', ink: 'rgba(255, 141, 139, .76)' },
-};
-
-function highlightAnchors(mark) {
-  if (mark.anchors?.length) return mark.anchors;
-  return mark.page && mark.rects?.length ? [{ page: mark.page, rects: mark.rects, legacy: true }] : [];
-}
-
-const highlightSurface = (page, legacy) => legacy ? page : page?.querySelector('.canvasWrapper') || page;
-
 function sameHighlightLocation(first, second) {
   return first.length > 0 && first.length === second.length && first.every(({ page, rects }, index) => {
     const other = second[index];
@@ -453,7 +443,7 @@ const DEFAULT_SHARED = {
   // chrome — toolbar, cards, side panel, floating cards — so the whole
   // surface reads as one blue / green interface. `default` keeps the host
   // tokens untouched, so an old snapshot looks exactly as before.
-  uiTone: 'default',
+  uiTone: 'default', pdfRendererPreference: 'pdfium', pdfiumWorkerCount: 1, pdfiumPrefetch: false,
   auroraMode: 'smooth',
   bingWallpaperEnabled: false,
   bingWallpaperMarket: 'zh-CN',
@@ -521,7 +511,6 @@ const DEFAULT_SHARED = {
   cardHeights: {},
   customCardLayouts: Array(CUSTOM_CARD_LAYOUT_LIMIT).fill(null),
 };
-const CARD_OPEN_FIELDS = { selection: 'selectionCardOpen', recent: 'recentOpen', terms: 'termsOpen', marks: 'marksOpen', notes: 'notesOpen', album: 'albumOpen', ambient: 'ambientOpen', clock: 'clockOpen' };
 function cardOpenPatch(state, keys, open) {
   const patch = {};
   for (const key of keys) {
@@ -531,12 +520,6 @@ function cardOpenPatch(state, keys, open) {
   }
   return patch;
 }
-const CARD_LAYOUT_FIELDS = [
-  'dock', 'sideDock', 'sectionOrder', 'cards', 'floatingCards', 'cardWidths', 'cardHeights', 'featureColumns', 'featureCardColumns', 'dockRows', 'cardGroups',
-  'sideWidth', 'dualSideWidth', 'sideHeight', 'sideTopWidth', 'sideTopHeight', 'selectionSplit', 'selectionWidthSplit',
-  'selectionCardOpen', 'recentOpen', 'termsOpen', 'marksOpen', 'notesOpen', 'albumOpen', 'ambientOpen', 'clockOpen', 'analysisOpen',
-];
-
 const snapshotCardLayout = (state) => Object.fromEntries(CARD_LAYOUT_FIELDS.map((key) => [key, state[key] ?? DEFAULT_SHARED[key]]));
 const TEXT_KEYS = ['text'];
 const SELECTION_KEYS = ['selection', 'selectionEdit', 'selectionPrefix', 'selectionResult'];
@@ -545,6 +528,8 @@ const contentKeys = new Set([...TEXT_KEYS, ...SELECTION_KEYS, ...ANALYSIS_KEYS])
 const savedView = readStore(SNAP_KEY, null) || {};
 const oldSnapshot = Object.keys(savedView).some((key) => contentKeys.has(key));
 let shared = Object.assign({}, DEFAULT_SHARED, savedView);
+// Old snapshots stored the effective engine even when it was never selected.
+shared.pdfRendererPreference = savedView.pdfRendererPreference === 'pdfjs' ? 'pdfjs' : 'pdfium';
 shared.customCardLayouts = Array.from({ length: CUSTOM_CARD_LAYOUT_LIMIT }, (_, slot) => {
   const preset = Array.isArray(savedView.customCardLayouts)
     ? savedView.customCardLayouts[slot]
@@ -927,25 +912,6 @@ const CSS = [
   '.elr-body.is-resizing-panes .elr-main, .elr-body.is-resizing-panes .elr-side { visibility: hidden; pointer-events: none !important; contain: strict; }',
   '.elr-body.is-resizing-panes > .elr-resizer { opacity: 0; }',
   '.elr-body.is-resizing-panes .elr-feature-column > .elr-sec, .elr-body.is-resizing-panes .elr-pdf-container > .pdfViewer { transition: none; }',
-  '.elr-resize-curtain-clip { position: fixed; z-index: 140; box-sizing: border-box; display: flex; padding: 8px; overflow: hidden; pointer-events: none; contain: strict; background: var(--dsw-alias-bg-base); }',
-  '.elr-resize-curtain-clip.is-bottom { flex-direction: column; }',
-  '.elr-resize-curtain-clip.is-right { flex-direction: row; }',
-  '.elr-resize-curtain-clip.is-left { flex-direction: row-reverse; }',
-  '.elr-resize-pane { display: grid; place-items: center; box-sizing: border-box; overflow: hidden; border-radius: 16px; border: 1px solid color-mix(in srgb, var(--dsw-alias-border-l2) 55%, var(--dsw-alias-border-l1)); contain: layout style paint; animation: elr-resize-pane-in 150ms cubic-bezier(.22, 1, .36, 1) both; }',
-  '@keyframes elr-resize-pane-in { from { border-radius: 0; opacity: .76; } to { border-radius: 16px; opacity: 1; } }',
-  '.elr-resize-pane.is-reader { flex: 1 1 0; min-width: 0; min-height: 0; background: radial-gradient(circle at 28% 22%, color-mix(in srgb, var(--dsw-alias-brand-primary) 7%, transparent), transparent 58%), var(--dsw-alias-bg-layer-1); }',
-  '.elr-resize-pane.is-side { flex: 0 0 auto; background: radial-gradient(circle at 70% 26%, color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent), transparent 60%), color-mix(in srgb, var(--dsw-alias-bg-layer-2) 68%, var(--dsw-alias-bg-layer-1)); }',
-  '.elr-resize-pane-badge { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; min-width: 156px; max-width: calc(100% - 24px); max-height: calc(100% - 24px); padding: 16px 28px; box-sizing: border-box; border-radius: 18px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-overlay); box-shadow: 0 8px 24px rgb(15 23 42 / .07); text-align: center; }',
-  '.elr-resize-pane-icon { width: 48px; height: 48px; border-radius: 14px; display: grid; place-items: center; color: var(--dsw-alias-brand-primary); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 11%, var(--dsw-alias-bg-layer-2)); border: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 22%, transparent); }',
-  '.elr-resize-pane-icon svg { width: 26px; height: 26px; display: block; }',
-  '.elr-resize-pane-title { font-size: 15px; font-weight: 650; letter-spacing: .04em; color: var(--dsw-alias-label-primary); line-height: 1.25; white-space: nowrap; }',
-  '.elr-resize-pane-sub { font-size: 12px; font-weight: 500; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; line-height: 1.2; white-space: nowrap; }',
-  '.elr-resize-curtain-edge { flex: 0 0 auto; position: relative; display: grid; place-items: center; }',
-  '.elr-resize-curtain-edge::after { content: ""; border-radius: 999px; background: var(--dsw-alias-brand-primary); box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 45%, transparent); }',
-  '.elr-resize-curtain-clip.is-bottom > .elr-resize-curtain-edge { width: 100%; }',
-  '.elr-resize-curtain-clip.is-bottom > .elr-resize-curtain-edge::after { width: 42px; height: 3px; }',
-  '.elr-resize-curtain-clip:is(.is-right, .is-left) > .elr-resize-curtain-edge { height: 100%; }',
-  '.elr-resize-curtain-clip:is(.is-right, .is-left) > .elr-resize-curtain-edge::after { width: 3px; height: 42px; }',
   '.elr-resizer { z-index: 6; }',
   // (v8 #7) Reorderable side sections (recent reading, notes, selection).
   // (v31 #1) Each section is a self-contained CARD now: its own border,
@@ -999,7 +965,7 @@ const CSS = [
   'body.elr-card-dragging, body.elr-card-dragging .elr-view { cursor: grabbing; }',
   'body.elr-card-dragging .elr-main, body.elr-card-dragging .elr-side, body.elr-card-dragging .elr-card-menu, body.elr-card-dragging .elr-sec[data-elr-floating-card] { pointer-events: none !important; }',
   // Faint 15% text-color drop hint line positioned directly inside the target gap.
-  '.elr-drop-line { position: fixed; z-index: 195; pointer-events: none; border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-label-primary) 18%, transparent); animation: elr-drop-line-fade 120ms var(--ease-out) both; }',
+  '.elr-drop-line { position: absolute; z-index: 5; pointer-events: none; border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-label-primary) 18%, transparent); animation: elr-drop-line-fade 120ms var(--ease-out) both; }',
   '@keyframes elr-drop-line-fade { from { opacity: 0; } to { opacity: 1; } }',
   // Ripple avoidance on sibling cards while dragging (transform-only, quick spring).
   '.elr-side-top.drag-active .elr-sec[data-elr-docked-card]:not(.dragging) { will-change: transform; transition: transform 250ms var(--elr-reorder-spring, cubic-bezier(.22, 1.12, .36, 1)) var(--elr-ripple-delay, 0ms), border-color var(--duration-feedback) var(--ease-out), box-shadow var(--duration-feedback) var(--ease-out); transform: translate3d(var(--elr-ripple-x, 0px), var(--elr-ripple-y, 0px), 0); }',
@@ -1523,7 +1489,7 @@ const CSS = [
   '.elr-card-rz.is-left { left: 0; }',
   // (v38 #1) Bottom edge handle — right/left dock only, where the cards are stacked
   // and each one can have its own height.
-  '.elr-card-rz.is-bottom { top: auto; bottom: 0; left: 10px; right: 10px; width: auto; height: 8px; cursor: row-resize; border-radius: 999px; }',
+  '.elr-card-rz.is-bottom { top: auto; bottom: 0; left: 10px; right: 10px; width: auto; height: 12px; cursor: row-resize; border-radius: 999px; }',
   '.elr-recent-name { cursor: pointer; }',
   '.elr-recent-item.current { border-color: var(--dsw-alias-brand-primary); }',
   '.elr-recent-item.current .elr-recent-name { color: var(--dsw-alias-brand-primary); font-weight: 600; }',
@@ -1853,13 +1819,11 @@ const CSS = [
   '@media (prefers-reduced-motion: reduce) { .elr-album-photo { transition: none; animation: none !important; } .elr-album-card .elr-function-head, .elr-album-hud { transition: none; } }',
   ':is([data-elr-docked-card],[data-elr-floating-card]) { font-size: calc(13px + var(--elr-card-font-adjust, 0px)); }',
   '.elr-feature-grid { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: ' + CARD_GRID_GAP + 'px; padding: 52px ' + CARD_GRID_PADDING + 'px 10px; scroll-padding-top: 52px; overflow: hidden auto; align-items: stretch; }',
-  '.elr-body:not(.dock-bottom) .elr-feature-grid { scrollbar-gutter: stable; }',
+  '.elr-body:not(.dock-bottom) .elr-feature-grid { scrollbar-gutter: stable; padding-block-end: ' + CARD_DOCK_BOTTOM_GAP + 'px; scroll-padding-block-end: ' + CARD_DOCK_BOTTOM_GAP + 'px; }',
   '.elr-feature-workspace.drag-active .elr-feature-grid, .elr-feature-grid.is-resizing-card { overflow-anchor: none; }',
   '.elr-feature-grid.is-resizing-card [data-elr-docked-card] { transition: none; }',
   '.elr-feature-grid[data-columns="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); overflow-x: hidden; }',
   '.elr-feature-column { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 10px; }',
-  '.elr-body:not(.dock-bottom) .elr-feature-grid { padding-block-end: 0; }',
-  '.elr-body:not(.dock-bottom) .elr-feature-column::after { content: ""; flex: 0 0 ' + (CARD_DOCK_BOTTOM_GAP - 10) + 'px; }',
   '.elr-feature-column > .elr-sec { flex: 1 1 210px; min-height: 116px; }',
   '.elr-feature-column > .elr-analysis-card { flex: 1.35 1 300px; min-height: 270px; }',
   '.elr-analysis-card { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }',
@@ -2552,21 +2516,61 @@ function fitPopupBox(box, viewport) {
   };
 }
 
-function isOverBottomDock(rect, x, y, wasVertical) {
-  if (!rect) return false;
-  const edge = wasVertical ? -4 : 4;
-  return x >= rect.left + edge && x <= rect.right - edge
-    && y >= rect.top + edge && y <= rect.bottom - edge;
-}
-
-function dragCapsuleBox(x, y, vertical, bounds, horizontalWidth = CARD_CAPSULE_WIDTH) {
-  const w = vertical ? CARD_HEADER_HEIGHT : horizontalWidth;
+function dragCapsuleBox(x, y, vertical, bounds) {
+  const w = vertical ? CARD_CAPSULE_HEIGHT : CARD_CAPSULE_WIDTH;
   const h = vertical ? CARD_CAPSULE_WIDTH : CARD_CAPSULE_HEIGHT;
   return fitPopupBox({ w, h, x: x - w / 2, y: y - h / 2 }, bounds);
 }
 
 function dragCapsuleTranslation({ x, y, w, h }) {
   return (x + w / 2) + 'px ' + (y + h / 2) + 'px 0';
+}
+
+function WorkspaceDropLine({ target }) {
+  const ref = React.useRef(null);
+  React.useLayoutEffect(() => {
+    const line = ref.current;
+    const workspace = line.parentElement;
+    const grid = workspace.querySelector('.elr-feature-grid');
+    const head = workspace.querySelector('.elr-workspace-head');
+    const row = () => grid.querySelector('[data-row="' + target.row + '"]'
+      + (target.lineLane ? '[data-side-lane="' + target.lineLane + '"]' : ''));
+    const position = () => {
+      const panel = workspace.getBoundingClientRect();
+      const viewport = grid.getBoundingClientRect();
+      const left = Math.max(panel.left, viewport.left);
+      const right = Math.min(panel.right, viewport.left + grid.clientWidth);
+      const top = Math.max(panel.top, viewport.top, head.getBoundingClientRect().bottom);
+      const bottom = Math.min(panel.bottom, viewport.top + grid.clientHeight);
+      let box = target.lineRect;
+      if (!box) {
+        const rect = row()?.getBoundingClientRect();
+        if (rect) box = { x: left + 8, y: target.after ? rect.bottom + 3 : rect.top - 5, w: right - left - 16, h: 2 };
+      }
+      const x = Math.max(left, box?.x ?? right);
+      const y = Math.max(top, box?.y ?? bottom);
+      const w = Math.min(right, (box?.x ?? right) + (box?.w ?? 0)) - x;
+      const h = Math.min(bottom, (box?.y ?? bottom) + (box?.h ?? 0)) - y;
+      line.hidden = w <= 0 || h <= 0;
+      if (line.hidden) return;
+      Object.assign(line.style, {
+        left: x - panel.left + 'px', top: y - panel.top + 'px',
+        width: w + 'px', height: h + 'px',
+      });
+    };
+    position();
+    const resize = new ResizeObserver(position);
+    resize.observe(grid);
+    resize.observe(head);
+    const rowNode = row();
+    if (rowNode) resize.observe(rowNode);
+    grid.addEventListener('scroll', position, { passive: true });
+    return () => {
+      resize.disconnect();
+      grid.removeEventListener('scroll', position);
+    };
+  }, [target]);
+  return h('div', { ref, className: 'elr-drop-line', 'aria-hidden': true, hidden: true });
 }
 
 function translationPopupMinimum(font, horizontal, showOriginal = true) {
@@ -3092,7 +3096,8 @@ const UI_TONE_SWATCHES = {
 };
 
 function albumFileUrl(folderPath, fileName, maxWidth = 0) {
-  const base = 'litreader://app/album-file?folder=' + encodeURIComponent(folderPath) + '&name=' + encodeURIComponent(fileName);
+  const path = '/album-file?folder=' + encodeURIComponent(folderPath) + '&name=' + encodeURIComponent(fileName);
+  const base = window.reader?.mediaUrl?.(path) || 'litreader://app' + path;
   return maxWidth > 0 ? base + '&w=' + maxWidth : base;
 }
 
@@ -3545,8 +3550,9 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
 
 function ambientUrl(folderPath, fileName) {
   if (!fileName) return '';
-  if (!folderPath) return 'litreader://app/ambient-file?source=builtin&name=' + encodeURIComponent(fileName);
-  return 'litreader://app/ambient-file?source=custom&folder=' + encodeURIComponent(folderPath) + '&name=' + encodeURIComponent(fileName);
+  const source = folderPath ? 'custom&folder=' + encodeURIComponent(folderPath) : 'builtin';
+  const path = '/ambient-file?source=' + source + '&name=' + encodeURIComponent(fileName);
+  return window.reader?.mediaUrl?.(path) || 'litreader://app' + path;
 }
 
 const AmbientAudioChannel = React.memo(function AmbientAudioChannel({ url, volume, loop, playing, onEnded }) {
@@ -4226,6 +4232,9 @@ function Reader(props) {
   });
   // Shared (persisted) view state — survives close/reopen and tab unmount.
   const [mode, setMode] = useShared('mode');
+  const [pdfRenderer] = useShared('pdfRendererPreference');
+  const [pdfiumWorkerCount] = useShared('pdfiumWorkerCount');
+  const [pdfiumPrefetch] = useShared('pdfiumPrefetch');
   const [text, setText] = useShared('text');
   const [savedSummary] = useShared('summary');
   const [summaryCoverage] = useShared('summaryCoverage');
@@ -4392,6 +4401,9 @@ function Reader(props) {
   const openModelSettings = props.onModelSettings;
   const activeCatalog = catalog?.revision === props.modelRevision ? catalog : null;
   const [popupModel, setPopupModel] = React.useState(null);
+  const [parallelConfig, setParallelConfig] = React.useState(null);
+  const [parallelModelSaving, setParallelModelSaving] = React.useState(false);
+  const savingParallelModel = React.useRef(false);
   const popupModelProviders = [
     { id: 'local', name: t('popup.offlineModels'), models: offlinePopupModels },
     ...(activeCatalog?.providers || []),
@@ -4593,7 +4605,10 @@ function Reader(props) {
         if (!title || !box.width || !box.height) continue;
         const style = getComputedStyle(card);
         cards.set(card, { box, title, collapsed: card.classList.contains('is-collapsed'),
-          radius: getComputedStyle(source).borderRadius, material: cardPreviewMaterial(card, style) });
+          radius: getComputedStyle(source).borderRadius,
+          material: { ...cardPreviewMaterial(card, style),
+            '--elr-card-grip-accent': style.getPropertyValue('--dsw-alias-brand-primary').trim() },
+        });
       }
     }
     cancelCardFolds();
@@ -4640,7 +4655,7 @@ function Reader(props) {
     (workspaceStowed ? workspaceTabRef : workspaceCloseRef).current?.focus({ preventScroll: true });
   }, [workspaceStowed]);
 
-  const rememberCardPositions = (draggedKey, settling = false, ghostBox = null, ghostScale = 1) => {
+  const rememberCardPositions = (draggedKey, settling = false, ghostBox = null, ghostScale = 1, anchoredKey = null) => {
     if (reduceMotion() && !settling) return;
     const cards = sideTopElRef.current?.querySelectorAll('[data-elr-docked-card]') || [];
     const boxes = new Map([...cards]
@@ -4649,7 +4664,7 @@ function Reader(props) {
     if (settling && draggedKey && ghostBox) {
       boxes.set(draggedKey, { left: ghostBox.x, top: ghostBox.y, width: ghostBox.w, height: ghostBox.h, scale: ghostScale });
     }
-    cardPositionsBeforeMove.current = { settling, draggedKey: settling ? draggedKey : null, boxes };
+    cardPositionsBeforeMove.current = { settling, draggedKey: settling ? draggedKey : null, boxes, anchoredKey };
   };
 
   React.useLayoutEffect(() => {
@@ -4710,6 +4725,15 @@ function Reader(props) {
       const previous = before.boxes.get(key);
       if (!previous) return [];
       const current = card.getBoundingClientRect();
+      if (key === before.anchoredKey && Math.abs(previous.left - current.left) < 1
+        && Math.abs(previous.width - current.width) < 1 && Math.abs(previous.bottom - current.bottom) < 1) {
+        if (Math.abs(previous.height - current.height) < 1) return [];
+        const margin = parseFloat(getComputedStyle(card).marginBlockStart) || 0;
+        return [{ card, anchoredFrames: [
+          { marginBlockStart: Math.max(0, margin + previous.top - current.top) + 'px', height: previous.height + 'px', minHeight: '0px' },
+          { marginBlockStart: margin + 'px', height: current.height + 'px', minHeight: '0px' },
+        ] }];
+      }
       const scale = previous.scale ?? 1;
       const prevLeft = previous.left + (previous.width * (1 - scale)) / 2;
       const prevTop = previous.top + (previous.height * (1 - scale)) / 2;
@@ -4734,12 +4758,12 @@ function Reader(props) {
         ? { duration: 240, easing: springEase }
         : motionTiming('sm', 'move');
     if (reduced) return;
-    for (const { card, x, y, sx, sy, scaled } of offsets) {
-      const frames = scaled ? [
+    for (const { card, x, y, sx, sy, scaled, anchoredFrames } of offsets) {
+      const frames = anchoredFrames ?? (scaled ? [
         { transformOrigin: 'top left', transform: 'translate3d(' + x + 'px,' + y + 'px,0) scale(' + sx + ',' + sy + ')' },
         { transformOrigin: 'top left', transform: 'translate3d(0,0,0) scale(1, 1)' },
-      ] : [{ transform: 'translate3d(' + x + 'px,' + y + 'px,0)' }, { transform: 'translate3d(0,0,0)' }];
-      const animation = card.animate(frames, timing);
+      ] : [{ transform: 'translate3d(' + x + 'px,' + y + 'px,0)' }, { transform: 'translate3d(0,0,0)' }]);
+      const animation = card.animate(frames, anchoredFrames ? motionTiming('sm', 'move') : timing);
       animation.id = before.settling && card.dataset.elrDockedCard === before.draggedKey
         ? 'elr-card-settle' : 'elr-card-avoidance';
       running.set(card, animation);
@@ -4808,6 +4832,7 @@ function Reader(props) {
   const formulaRunRef = React.useRef(null);
   const [figurePicking, setFigurePicking] = React.useState(false);
   const [figureActivity, setFigureActivity] = React.useState(null);
+  const [compareContentPaper, setCompareContentPaper] = React.useState(null);
   const [figureArchive, setFigureArchive] = React.useState(null);
   const [contentCategory, setContentCategory] = React.useState('visual');
   const [expandedContent, setExpandedContent] = React.useState({});
@@ -4976,7 +5001,11 @@ function Reader(props) {
     let alive = true;
     fetchReader(BASE + '/meta', { credentials: 'same-origin' })
       .then((r) => r.json())
-      .then((data) => { if (alive && data && data.ok) setMeta(data); })
+      .then((data) => {
+        if (!alive || !data?.ok) return;
+        setMeta(data);
+        if (!savingParallelModel.current) setParallelConfig(data);
+      })
       .catch(() => {});
     fetchReader(BASE + '/models', { credentials: 'same-origin' })
       .then((r) => r.json())
@@ -5016,6 +5045,44 @@ function Reader(props) {
     return body;
   };
   bodyRef.current = modelBody;
+
+  const translationRoute = (config, selection, question) => {
+    if (!selection) return null;
+    if (selection.mode === 'local') return { provider: 'local', model: selection.model };
+    if (selection.mode === 'configured' && question?.provider && question.model) {
+      return { provider: question.provider, model: question.model, reasoningEffort: question.reasoningEffort || 'default' };
+    }
+    const route = selection.mode === 'configured' ? config : selection;
+    return route.provider && route.model ? {
+      provider: route.provider, model: route.model, reasoningEffort: route.effort || 'default',
+    } : null;
+  };
+  const parallelModel = translationRoute(parallelConfig, parallelConfig?.parallelTranslation);
+  const effectiveParallelModel = parallelModel ?? translationRoute(parallelConfig, parallelConfig?.translation, modelBody());
+  const translationModelEntry = (route) => popupModelProviders.find((provider) => provider.id === route?.provider)?.models
+    .find((entry) => entry.id === route?.model);
+  const parallelModelName = translationModelEntry(effectiveParallelModel)?.name || effectiveParallelModel?.model;
+  const getParallelModel = async () => {
+    const fallback = bodyRef.current();
+    const config = await window.reader.getModel();
+    const route = translationRoute(config, config.parallelTranslation ?? config.translation, fallback);
+    return route ? { ...fallback, full: false, translationModel: route } : fallback;
+  };
+  const changeParallelModel = async (route) => {
+    if (savingParallelModel.current) return;
+    savingParallelModel.current = true;
+    setParallelModelSaving(true);
+    try {
+      const selection = !route ? null : route.provider === 'local' ? { mode: 'local', model: route.model }
+        : { mode: 'separate', provider: route.provider, model: route.model, effort: route.reasoningEffort };
+      setParallelConfig(await window.reader.saveParallelModel(selection));
+    } catch (error) {
+      notify(error.message || '无法保存对照翻译模型。', 'error');
+    } finally {
+      savingParallelModel.current = false;
+      setParallelModelSaving(false);
+    }
+  };
 
   const describeModelSelection = (request) => {
     const provider = request.provider || meta?.provider || '';
@@ -5385,150 +5452,6 @@ function Reader(props) {
     notify('');
   };
 
-  function referenceReadingOrder(lines) {
-    // Some PDFs emit the two columns one baseline at a time. Only reorder
-    // when there is a clear gutter and both columns share several baselines.
-    const substantial = lines.filter((line) => line.text.length >= 20 && line.right > line.left);
-    if (substantial.length < 6 || lines.some((line) => !Number.isFinite(line.y))) return lines;
-    let min = Infinity;
-    let max = -Infinity;
-    for (const line of substantial) {
-      min = Math.min(min, line.left);
-      max = Math.max(max, line.right);
-    }
-    const middle = (min + max) / 2;
-    const side = (line) => {
-      if (line.right <= middle - 5) return 'left';
-      if (line.left >= middle + 5) return 'right';
-      return 'span';
-    };
-    const left = substantial.filter((line) => side(line) === 'left');
-    const right = substantial.filter((line) => side(line) === 'right');
-    if (left.length < 3 || right.length < 3) return lines;
-    const rightBaselines = new Set(right.map((line) => Math.round(line.y)));
-    let paired = 0;
-    for (const line of left) {
-      const baseline = Math.round(line.y);
-      for (let y = baseline - 3; y <= baseline + 3; y++) {
-        if (rightBaselines.has(y)) { paired++; break; }
-      }
-      if (paired >= 3) break;
-    }
-    if (paired < 3) return lines;
-    let changes = 0;
-    let previous = '';
-    for (const line of substantial) {
-      const current = side(line);
-      if (current === 'span') continue;
-      if (previous && current !== previous) changes++;
-      previous = current;
-    }
-    if (changes < 2) return lines;
-    const ordered = [];
-    let leftColumn = [];
-    let rightColumn = [];
-    const flush = () => {
-      ordered.push(...leftColumn, ...rightColumn);
-      leftColumn = [];
-      rightColumn = [];
-    };
-    for (const line of lines.slice().sort((a, b) => b.y - a.y || a.left - b.left)) {
-      const column = side(line);
-      if (column === 'span') { flush(); ordered.push(line); }
-      else if (column === 'left') leftColumn.push(line);
-      else rightColumn.push(line);
-    }
-    flush();
-    return ordered;
-  }
-
-  function formatPdfPage(items) {
-    const cleanLine = (value) => value.normalize('NFC').replace(/[\ufb00-\ufb06]/g, (ligature) => ligature.normalize('NFKC')).replace(/\s+/g, ' ').trim();
-    const newLine = () => ({ text: '', left: Infinity, right: -Infinity, y: NaN, size: 0 });
-    let positioned = [];
-    let inOrder = null;
-    if (items.some((item) => item && item.hasEOL)) {
-      let line = newLine();
-      for (const item of items) {
-        if (item && item.str) {
-          line.text += item.str;
-          line.size = Math.max(line.size, Math.abs(Number(item.height || item.transform?.[3])) || 0);
-          const x = item.transform?.[4];
-          if (Number.isFinite(x)) {
-            line.left = Math.min(line.left, x);
-            line.right = Math.max(line.right, x + (Number(item.width) || 0));
-            if (!Number.isFinite(line.y)) line.y = item.transform[5];
-          }
-        }
-        if (item && item.hasEOL) {
-          line.text = cleanLine(line.text);
-          if (line.text) positioned.push(line);
-          line = newLine();
-        }
-      }
-      line.text = cleanLine(line.text);
-      if (line.text) positioned.push(line);
-      inOrder = referenceReadingOrder(positioned);
-    } else {
-      const rows = new Map();
-      let leftEdge = Infinity;
-      let rightEdge = -Infinity;
-      for (const item of items) {
-        if (!item || !item.str) continue;
-        const x = Number(item.transform?.[4]) || 0;
-        const y = Math.round((Number(item.transform?.[5]) || 0) * 2) / 2;
-        leftEdge = Math.min(leftEdge, x);
-        rightEdge = Math.max(rightEdge, x);
-        if (!rows.has(y)) rows.set(y, []);
-        rows.get(y).push({ str: item.str, x, width: Number(item.width) || 0,
-          size: Math.abs(Number(item.height || item.transform?.[3])) || 0 });
-      }
-      const lineFromCells = (cells, y) => ({
-        text: cleanLine(cells.map((cell) => cell.str).join('')),
-        left: cells[0].x, right: cells.reduce((edge, cell) => Math.max(edge, cell.x + cell.width), -Infinity), y,
-        size: cells.reduce((value, cell) => Math.max(value, cell.size), 0),
-      });
-      const middle = (leftEdge + rightEdge) / 2;
-      const left = [];
-      const right = [];
-      let paired = false;
-      for (const y of [...rows.keys()].sort((a, b) => b - a)) {
-        const cells = rows.get(y).sort((a, b) => a.x - b.x);
-        const line = lineFromCells(cells, y);
-        if (!line.text) continue;
-        positioned.push(line);
-        const startsLeft = cells[0].x < middle - 8;
-        const endsRight = cells[cells.length - 1].x > middle + 8;
-        if (startsLeft) left.push(lineFromCells(cells.filter((cell) => cell.x <= middle), y));
-        if (endsRight) right.push(lineFromCells(cells.filter((cell) => cell.x > middle), y));
-        paired ||= startsLeft && endsRight;
-      }
-      if (paired && left.length >= 3 && right.length >= 3) positioned = left.concat(right).filter((line) => line.text);
-      inOrder = positioned;
-    }
-    const text = positioned.map((line) => line.text).join('\n');
-    return {
-      positioned: inOrder,
-      text,
-      referenceText: inOrder === positioned ? text : inOrder.map((line) => line.text).join('\n'),
-      // Keep the original glyph order and normalization for PDF text-layer offsets.
-      searchText: items.map((item) => String(item?.str || '').replace(/[ \t\n\r\u00a0]/g, '')).join(''),
-    };
-  }
-
-  function readPdfPageText(job, pageNumber, proxy) {
-    const cache = job.pageText || (job.pageText = new Map());
-    if (!cache.has(pageNumber)) {
-      const read = Promise.resolve(proxy || job.pdf.getPage(pageNumber)).then(async (page) => {
-        const content = await page.getTextContent({ disableNormalization: true });
-        const items = content?.items || [];
-        return { ...formatPdfPage(items), view: page.view, items };
-      });
-      cache.set(pageNumber, read);
-      read.catch(() => { if (cache.get(pageNumber) === read) cache.delete(pageNumber); });
-    }
-    return cache.get(pageNumber);
-  }
 
   const pdfReading = usePdfReading({ paper: paperId, edition: dropSeq, ready: pdfAnalysisReady,
     page: pageNum, setPage: setPageNum, pdfState: pdfStateRef, pdfJob: pdfTextJobRef,
@@ -5541,7 +5464,7 @@ function Reader(props) {
   const effectiveSpreadMode = comparison ? 0 : (Number(spreadMode) || 0);
   spreadModeRef.current = effectiveSpreadMode;
   const showOriginalPdf = pdfReading.mode === 'pdf' || pdfReading.mode === 'compare';
-  const originalMediaEnabled = mode === 'pdf' && pdfReading.mode === 'pdf' && pdfAnalysisReady
+  const originalMediaEnabled = mode === 'pdf' && showOriginalPdf && pdfAnalysisReady
     && previewMode !== 'native' && !figurePicking;
   const originalMedia = useOriginalPdfMedia({ enabled: originalMediaEnabled, paper: paperId,
     edition: dropSeq, container: containerRef, pdfState: pdfStateRef, loadMedia: pdfReading.loadMedia });
@@ -5999,37 +5922,6 @@ function Reader(props) {
     } catch (_) { return null; }
   };
 
-  const captureHighlightAnchors = (container, ranges) => {
-    if (!container || !ranges.length) return [];
-    const anchors = [];
-    for (const layer of container.querySelectorAll('.pdfViewer .page[data-page-number] .textLayer')) {
-      const covering = ranges.filter((range) => range.intersectsNode(layer));
-      if (!covering.length) continue;
-      const pageEl = layer.closest('.page[data-page-number]');
-      const bounds = highlightSurface(pageEl).getBoundingClientRect();
-      if (!bounds.width || !bounds.height) continue;
-      const rects = [];
-      for (const span of layer.querySelectorAll('span')) {
-        const node = span.firstChild;
-        if (!node || node.nodeType !== Node.TEXT_NODE) continue;
-        for (const range of covering) {
-          if (!range.intersectsNode(node)) continue;
-          const from = node === range.startContainer ? range.startOffset : 0;
-          const to = node === range.endContainer ? range.endOffset : node.length;
-          for (const rect of rectsForSpanRange(span, from, to) || []) {
-            rects.push({
-              x: (rect.left - bounds.left) / bounds.width,
-              y: (rect.top - bounds.top) / bounds.height,
-              w: rect.width / bounds.width,
-              h: rect.height / bounds.height,
-            });
-          }
-        }
-      }
-      if (rects.length) anchors.push({ page: Number(pageEl.dataset.pageNumber), rects });
-    }
-    return anchors;
-  };
   // (v22) Build (or reuse) the whitespace-stripped text index of one page.
   //
   // Extracted from `applyHighlights` so the "jump to this annotation" feature
@@ -6229,6 +6121,7 @@ function Reader(props) {
     cancelFigureWork();
     pdfTextJobRef.current = null;
     const s = pdfStateRef.current;
+    s?.nativeRaster?.dispose();
     s?.resize?.disconnect();
     s?.dispose?.();
     const task = pdfLoadingTaskRef.current;
@@ -6246,6 +6139,15 @@ function Reader(props) {
       try { viewerElRef.current.textContent = ''; } catch (_) {}
     }
   };
+
+  React.useEffect(() => {
+    const state = pdfStateRef.current;
+    if (!state?.nativeRaster) return;
+    state.nativeRaster.setEnabled(pdfRenderer === 'pdfium', true, pdfiumWorkerCount);
+  }, [pdfRenderer, pdfiumWorkerCount]);
+  React.useEffect(() => {
+    pdfStateRef.current?.nativeRaster?.setPrefetch(pdfiumPrefetch === true);
+  }, [pdfiumPrefetch]);
 
   function fitPdfPage(state) {
     const { viewer, container } = state;
@@ -6388,6 +6290,7 @@ function Reader(props) {
       // (v20 #3) Keep the toolbar percentage in sync with whatever changed the
       // scale: our +/- buttons, the preset list, Ctrl+wheel, or pdf.js itself.
       eventBus.on('scalechanging', (e) => {
+        state.nativeRaster?.invalidatePrefetch();
         if (!state.updatingFit) state.fitPage = false;
         const scale = e && Number(e.scale);
         if (Number.isFinite(scale) && scale > 0) setZoomPct(Math.round(scale * 100));
@@ -6420,6 +6323,16 @@ function Reader(props) {
       // fires at the end of setDocument() once `_pages` is populated, which is the
       // earliest point where `_updateSpreadMode()` can wrap pages into `.spread`.
       eventBus.on('pagesinit', () => {
+        if (state.nativePaperId) {
+          state.nativeRaster = createPdfiumRaster({
+            api: desktop.readerDesktop.pdfium, viewer, paperId: state.nativePaperId,
+            RenderingCancelledException: pdfjsLib.RenderingCancelledException,
+            onFailure: () => notify('PDFium 绘制中断，已切回 PDF.js。'),
+          });
+          const settings = readShared();
+          state.nativeRaster.setEnabled(settings.pdfRendererPreference === 'pdfium', false, settings.pdfiumWorkerCount);
+          state.nativeRaster.setPrefetch(settings.pdfiumPrefetch === true);
+        }
         applySpread(viewer, V);
         const file = lastFileRef.current;
         if (file?.desktopPage && file.desktopPage <= viewer.pagesCount) viewer.currentPageNumber = file.desktopPage;
@@ -6428,6 +6341,9 @@ function Reader(props) {
         setPageNum(viewer.currentPageNumber);
         setPositionReady(file);
         scheduleDecorateRef.current();
+      });
+      eventBus.on('updateviewarea', () => {
+        state.nativeRaster?.updateViewport();
       });
       eventBus.on('pagerendered', (event) => {
         scheduleDecorateRef.current();
@@ -6490,7 +6406,9 @@ function Reader(props) {
       // on the page may have rewritten to ITS worker.
       const task = state.pdfjsLib.getDocument({ ...pdfInput, ...desktop.pdfOptions });
       pdfLoadingTaskRef.current = task;
+      let passwordRequested = false;
       task.onPassword = (update, reason) => {
+        passwordRequested = true;
         if (!alive()) return;
         props.onPdfPassword({
           text: reason === state.pdfjsLib.PasswordResponses.INCORRECT_PASSWORD ? '密码有误，请重试。' : '此 PDF 受密码保护。',
@@ -6501,6 +6419,9 @@ function Reader(props) {
       const pdf = await task.promise;
       if (!alive()) return;
       pdfDocRef.current = pdf;
+      if (desktop.readerDesktop.pdfium && file.desktopId && !passwordRequested && !pdf.isPureXfa) {
+        state.nativePaperId = file.desktopId;
+      }
       void desktop.indexOpenPaper(sourcePaper, pdf, indexing.signal).catch(() => {});
       state.linkService.setDocument(pdf, null);
       state.viewer.setDocument(pdf);
@@ -7209,16 +7130,42 @@ function Reader(props) {
   };
 
   const mediaActionLabel = (kind) => t(kind === 'formula' ? 'formula.explain' : kind === 'table' ? 'table.explain' : 'figure.explain');
-  const explainOriginalMedia = (hit) => {
-    setMenu(null);
-    const job = pdfTextJobRef.current;
-    if (!job || !originalMediaEnabled || !containerRef.current?.contains(hit.node)) return;
+  const explainMedia = (job, hit) => {
+    if (comparison) {
+      setCompareContentPaper(job.paper);
+      const group = Object.entries(cardGroups).find(([, stack]) => stack.members.includes('figure'));
+      const anchor = group?.[0] ?? 'figure';
+      if (group) {
+        const state = readShared();
+        writeShared({ ...cardOpenPatch(state, [anchor], true),
+          cardGroups: { ...state.cardGroups, [anchor]: { ...group[1], active: 'figure' } } });
+      }
+      if (floatingCards[anchor]) setFrontCard(anchor);
+    }
     const { block, crop, page, rect, rotation } = hit;
     if (block.kind === 'formula') {
       void explainFormula(block.formulaText, rect, hit);
       return;
     }
     void analyzeFigure(job, page, rotation, crop, block);
+  };
+  const explainOriginalMedia = (hit) => {
+    setMenu(null);
+    const job = pdfTextJobRef.current;
+    if (job && originalMediaEnabled && containerRef.current?.contains(hit.node)) explainMedia(job, hit);
+  };
+  const explainTranslatedMedia = async (page, block, rect) => {
+    const job = pdfTextJobRef.current;
+    if (!comparison || !job || !block.bounds) return;
+    try {
+      const proxy = await job.pdf.getPage(page);
+      if (pdfTextJobRef.current !== job) return;
+      const rotation = pdfStateRef.current?.viewer.getPageView(page - 1)?.viewport?.rotation ?? proxy.rotate;
+      const viewport = proxy.getViewport({ scale: 1, rotation });
+      explainMedia(job, { page, block, rect, rotation, crop: mediaCrop(viewport, block.bounds) });
+    } catch (error) {
+      if (pdfTextJobRef.current === job) notify(error.message || t('figure.failed'), 'error');
+    }
   };
 
   async function termContextFromPdf(job, anchor, term) {
@@ -7445,6 +7392,7 @@ function Reader(props) {
   const findSearchedRef = React.useRef('');
   const findRunRef = React.useRef(0);
   const findScrollRef = React.useRef(null);
+  const findMotionRef = React.useRef(null);
   const paintFindHitsRef = React.useRef(() => {});
 
   // Rectangles of ONE hit inside ONE page, resolved through the cached
@@ -7582,7 +7530,7 @@ function Reader(props) {
         if (to > hit.at) { target = spans[i]; break; }
       }
       paintFindHitsRef.current();
-      if (target) scrollElementIntoView(again, target);
+      if (target) findMotionRef.current = scrollElementIntoView(again, target);
     };
     const pending = { page: hit.page, scroll };
     findScrollRef.current = pending;
@@ -7637,6 +7585,8 @@ function Reader(props) {
   const resetFindResults = () => {
     findRunRef.current++;
     findScrollRef.current = null;
+    findMotionRef.current?.();
+    findMotionRef.current = null;
     setFindBusy(false);
     findSearchedRef.current = '';
     setFindHits([]);
@@ -7962,7 +7912,7 @@ function Reader(props) {
         left += x - box.left - Math.min(48, box.width * .15);
       }
     }
-    scrollWithMotion(container, { top, left });
+    return scrollWithMotion(container, { top, left });
   };
 
   const locateMark = (mark, preferVisible = false) => {
@@ -8133,7 +8083,8 @@ function Reader(props) {
 
   function dockCardMinimum(key, groups = cardGroups) {
     if (hasEditorCard(key, groups)) return EDITOR_CARD_MIN_H - CARD_MIN_HEIGHT_REDUCTION;
-    return !groups[key] && compactCards[key] ? CARD_CAPSULE_HEIGHT : CARD_MIN_H - CARD_MIN_HEIGHT_REDUCTION;
+    // Empty cards keep the standard expanded minimum height so empty states are never clipped.
+    return CARD_MIN_H - CARD_MIN_HEIGHT_REDUCTION;
   }
 
   function matchDockedPairHeight(state, rows, incoming, existingHeight) {
@@ -8188,14 +8139,9 @@ function Reader(props) {
   };
 
   function splitCardGroup(state, key) {
-    const groups = normalizeCardGroups(state.cardGroups, state.cards);
-    const entry = Object.entries(groups).find(([, group]) => group.members.includes(key));
-    if (!entry) return {};
-    const [anchor, group] = entry;
-    const members = group.members.filter((member) => member !== key);
-    const nextAnchor = members[0];
-    delete groups[anchor];
-    if (members.length > 1) groups[nextAnchor] = { members, active: members.includes(group.active) ? group.active : nextAnchor };
+    const detached = detachCardGroup(normalizeCardGroups(state.cardGroups, state.cards), key);
+    if (!detached) return {};
+    const { anchor, nextAnchor, groups } = detached;
     const patch = { cardGroups: groups };
     if (anchor === key) {
       const { [anchor]: box, ...floating } = state.floatingCards;
@@ -8281,13 +8227,13 @@ function Reader(props) {
     const split = detach ? splitCardGroup(current, key) : {};
     const state = { ...current, ...split };
     const groups = normalizeCardGroups(state.cardGroups, state.cards);
-    const members = groups[anchor]?.members ?? [anchor];
-    if (anchor === key || groups[key] || members.includes(key) || members.length >= 3) return;
+    const merged = mergeCardGroups(groups, key, anchor);
+    if (!merged) return;
     const { [key]: removed, ...floating } = state.floatingCards;
     writeShared({
       ...split, ...cardOpenPatch(state, [anchor, key], true),
       dockRows: split.dockRows ?? state.dockRows ?? sideRows,
-      cardGroups: { ...groups, [anchor]: { members: [...members, key], active: key } },
+      cardGroups: merged,
       floatingCards: floating,
     });
     if (floating[anchor]) setFrontCard(anchor);
@@ -8300,7 +8246,7 @@ function Reader(props) {
       || (sideElRef.current?.clientWidth ?? 0) >= SIDE_DUAL_MIN;
   }
 
-  function sideWorkspaceDrop(x, y, key, previous) {
+  function sideWorkspaceDrop(x, y, key, previous, pairedSource) {
     const grid = sideTopElRef.current?.querySelector('.elr-feature-grid');
     const bounds = grid?.getBoundingClientRect();
     if (workspaceStowed || !inRect(bounds, x, y)) return null;
@@ -8310,25 +8256,33 @@ function Reader(props) {
     const rows = [...grid.querySelectorAll('.elr-dock-row')].flatMap((node) => {
       if (splitLanes && node.dataset.sideLane && node.dataset.sideLane !== lane) return [];
       const index = Number(node.dataset.row);
+      if (index === pairedSource?.row && liftedDockCard.current === key) {
+        const rect = node.getBoundingClientRect();
+        if (lane === pairedSource.slot && inRect(rect, x, y)) {
+          return [{ index, rect, origin: true }];
+        }
+        return [{ index, row: { [pairedSource.peerSlot]: pairedSource.peer }, rect, anchor: pairedSource.peer, splitLane: node.dataset.sideLane }];
+      }
       const row = dockRowDuringDrag(sideRows[index], liftedDockCard.current);
       const keys = Object.values(row).filter((member) => member !== key);
-      return keys.length ? [{ index, row, rect: node.getBoundingClientRect(), anchor: keys[0], splitLane: Boolean(node.dataset.sideLane) }] : [];
+      return keys.length ? [{ index, row, rect: node.getBoundingClientRect(), anchor: keys[0], splitLane: node.dataset.sideLane }] : [];
     });
     rows.sort((a, b) => a.rect.top - b.rect.top);
     const hit = rows.find(({ rect }) => y <= rect.bottom + 5) ?? rows.at(-1);
     const half = fraction < .32 ? 'left' : fraction > .68 ? 'right' : 'wide';
     const canPair = sideDockCanPair();
     let slot = canPair ? half : 'wide';
-    if (!hit) return { row: -1, slot: 'wide', after: true,
-      lineRect: { x: bounds.left + 8, y: bounds.top + 50, w: Math.max(24, bounds.width - 16), h: 2 } };
+    if (!hit) return { row: -1, slot: 'wide', after: true };
+    if (hit.origin) return { row: hit.index, slot: pairedSource.slot, fillsSlot: true, origin: true };
     const { rect, row, anchor, index, splitLane } = hit;
     const edge = Math.min(22, rect.height * .24);
     const nearEdge = y < rect.top + edge || y > rect.bottom - edge;
     const after = y > (rect.top + rect.bottom) / 2;
-    if (nearEdge) return { row: index, anchor, slot: 'wide', after, lineRect: {
-      x: (splitLane ? bounds.left : rect.left) + 8, y: after ? rect.bottom + 3 : rect.top - 5,
-      w: Math.max(24, (splitLane ? bounds.width : rect.width) - 16), h: 2,
-    } };
+    if (nearEdge) return { row: index, anchor, slot: 'wide', after, lineLane: splitLane ?? null };
+    if (canPair && index === pairedSource?.row && slot === pairedSource.peerSlot) {
+      // Removing the dragged card leaves a one-card row that can be split in the opposite order.
+      return { row: index, anchor, slot, split: true, swap: true };
+    }
     const continuing = previous?.split && previous.row === index && previous.anchor === anchor;
     const entry = continuing ? previous.entry : (!dualColumns ? { left: bounds.left, width: bounds.width } : null);
     // Widening the single-column workspace for its first pair moves the hit
@@ -8340,7 +8294,8 @@ function Reader(props) {
     }
     if (slot === 'wide') return null;
     if (row.wide) return { row: index, anchor, slot, after, split: true, entry };
-    if (!row[slot]) return { row: index, anchor, slot, after, fillsSlot: true };
+    if (!row[slot]) return { row: index, anchor, slot, after, fillsSlot: true,
+      origin: index === pairedSource?.row && slot === pairedSource.slot };
     return null;
   }
 
@@ -8437,12 +8392,12 @@ function Reader(props) {
       : [];
     const originGapIndex = originCards.indexOf(key);
 
-    const sideCapsuleWidth = !bottomDock && !isFloating && !detach ? initial.width : 0;
     const merge = trackCardMerge();
     const containsPoint = (rect, x, y) => Boolean(rect
       && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom);
     let dragCache = null;
     let dockBounds = null;
+    let pairedSource = null;
     const measureDock = () => {
       const panel = workspaceStowed ? null : sideTopElRef.current;
       const panelRect = panel ? panel.getBoundingClientRect() : null;
@@ -8472,14 +8427,13 @@ function Reader(props) {
       const inDock = containsPoint(panelRect, x, y);
       const atOrigin = !lifted;
       const vertical = bottomDock && (atOrigin ? Boolean(bottomOrigin) : isOverBottomDock(panelRect, x, y, previewVertical));
-      const width = (atOrigin || inDock) && sideCapsuleWidth ? sideCapsuleWidth : CARD_CAPSULE_WIDTH;
       const origin = bottomOrigin ?? initial;
       const originY = bottomOrigin ? origin.top + origin.height / 2 : origin.top + CARD_CAPSULE_HEIGHT / 2;
-      const box = dragCapsuleBox(atOrigin ? origin.left + origin.width / 2 : x, atOrigin ? originY : y, vertical, bounds, width);
+      const box = dragCapsuleBox(atOrigin ? origin.left + origin.width / 2 : x, atOrigin ? originY : y, vertical, bounds);
       return { panel, inDock, vertical, scale: 1, box };
     };
     const dockAt = (x, y, { panel, inDock }) => {
-      if (!bottomDock) return sideWorkspaceDrop(x, y, key, hover);
+      if (!bottomDock) return sideWorkspaceDrop(x, y, key, hover, pairedSource);
       if (!panel || !inDock) return null;
       const cache = dragCache || buildDragCache();
       if (!cache) return null;
@@ -8523,7 +8477,7 @@ function Reader(props) {
       };
     };
 
-    const LONG_PRESS_MS = 220;
+    const LONG_PRESS_MS = CARD_HOLD_DELAY;
     let dragArmed = false;
     let holdCancelled = false;
     let lastPointerX = startX;
@@ -8598,6 +8552,19 @@ function Reader(props) {
       started = true;
       // A previous drop can still be settling while the next card is held.
       liftOrigin = (detach ? handle : card).getBoundingClientRect();
+      const sourceRow = !bottomDock && !isFloating && !detach ? card.closest('.elr-dock-row.is-linked[data-side-lane]') : null;
+      if (sourceRow && (sideElRef.current?.clientWidth ?? 0) >= SIDE_DUAL_MIN) {
+        const row = Number(sourceRow.dataset.row);
+        const slot = sourceRow.dataset.sideLane;
+        const peerSlot = slot === 'left' ? 'right' : 'left';
+        const peer = sideRows[row]?.[peerSlot];
+        const neighbor = peer && sideTopElRef.current?.querySelector('[data-elr-docked-card="' + peer + '"]:not(.is-collapsed)');
+        if (neighbor) {
+          const peerBox = neighbor.getBoundingClientRect();
+          const inset = clampPopup(liftOrigin.top - peerBox.top, 0, Math.max(0, peerBox.height - dockCardMinimum(peer)));
+          pairedSource = { row, slot, peerSlot, peer, height: peerBox.height, inset };
+        }
+      }
       sourceTitle = open && !detach ? cardTitlePosition(card, liftOrigin) : null;
       dragTitle = detach ? cardLabel(key) : (sourceTitle?.text || card.querySelector('.elr-card-capsule-title')?.textContent || cardLabel(key));
       const cardStyle = getComputedStyle(card);
@@ -8633,6 +8600,7 @@ function Reader(props) {
         key,
         title: dragTitle,
         detach,
+        pairedSource,
         lifted: false,
         lifting: Boolean(shrinkShell),
         vertical: location.vertical,
@@ -8689,6 +8657,8 @@ function Reader(props) {
       merge.update(mergeTarget?.full ? null : mergeTarget?.anchor);
       if (next?.column !== hover?.column || next?.origin !== hover?.origin
         || next?.row !== hover?.row || next?.slot !== hover?.slot || next?.split !== hover?.split || next?.fillsSlot !== hover?.fillsSlot
+        || next?.swap !== hover?.swap
+        || next?.lineLane !== hover?.lineLane
         || next?.gapIndex !== hover?.gapIndex || next?.target !== hover?.target || next?.after !== hover?.after) {
         if (Boolean(next?.split) !== Boolean(hover?.split)) dockBounds = null;
         hover = next;
@@ -8743,7 +8713,7 @@ function Reader(props) {
         } else if (lifted && destinationFloating && settleSource && (placeCard || !detach)) {
           floatingSettleRef.current = { key, from: { ...settleSource, scale: settleScale } };
         }
-        if (lifted) rememberCardPositions(key, true, !detach || placeCard ? settleSource : null, settleScale);
+        if (lifted) rememberCardPositions(key, true, !detach || placeCard ? settleSource : null, settleScale, pairedSource?.peer);
       }
       head.classList.remove('is-card-grip-active');
       stopShrink();
@@ -8790,7 +8760,7 @@ function Reader(props) {
         liftFrame = requestAnimationFrame(() => {
           liftFrame = requestAnimationFrame(() => {
             if (!isFloating && !detach) {
-              rememberCardPositions(key);
+              rememberCardPositions(key, false, null, 1, pairedSource?.peer);
               liftedDockCard.current = key;
             }
             dragCache = null;
@@ -9011,10 +8981,11 @@ function Reader(props) {
         if (surface) addTarget(surface, [member], '--elr-dock-card-height');
       }
     }
+    if (!targets.length) return;
+    const minDelta = Math.min(0, Math.max(...targets.map(({ height, min }) => min - height)));
+    const maxDelta = Math.max(0, Math.min(...targets.map(({ height, max }) => max - height)));
     const lower = members.length === 1 ? neighboringDockCard(card, scroller) : null;
     if (lower) addTarget(lower, [lower.dataset.elrDockedCard], '--elr-dock-card-height', -1);
-    const minDelta = Math.min(0, Math.max(...targets.map(({ sign, height, min, max }) => sign > 0 ? min - height : height - max)));
-    const maxDelta = Math.max(0, Math.min(...targets.map(({ sign, height, min, max }) => sign > 0 ? max - height : height - min)));
     const startScroll = scroller.scrollTop;
     const edge = scroller.getBoundingClientRect().bottom - CARD_DOCK_BOTTOM_GAP;
     let pointerY = startY;
@@ -9022,13 +8993,21 @@ function Reader(props) {
     let frame = 0;
     let moved = false;
     const deltaAt = (scroll) => Math.round(clampPopup(pointerY - startY + scroll - startScroll, minDelta, maxDelta));
+    // A neighbor can share the adjustment until it reaches its own size limit.
+    const heightAt = ({ sign, height, min, max }, delta) => sign < 0
+      ? clampPopup(height - delta, Math.min(min, height), Math.max(max, height)) : height + delta;
     const apply = (delta) => {
-      for (const { surface, property, height, sign } of targets) surface.style.setProperty(property, (height + sign * delta) + 'px');
+      for (const target of targets) {
+        const { surface, property } = target;
+        const height = heightAt(target, delta);
+        if (target.sign < 0 && height === target.height && !target.previous) surface.style.removeProperty(property);
+        else surface.style.setProperty(property, height + 'px');
+      }
     };
     const paint = (extend) => {
       const scroll = scroller.scrollTop;
       pending = deltaAt(scroll);
-      const speed = extend && !lower && pointerY > startY ? clampPopup((pointerY - edge + 24) / 32, 0, 1) : 0;
+      const speed = extend && pointerY > startY ? clampPopup((pointerY - edge + 24) / 32, 0, 1) : 0;
       const step = Math.min(maxDelta - pending, Math.ceil(speed * 16));
       // Make room to scroll even when the last card is flush with the bottom.
       apply(pending + step);
@@ -9079,7 +9058,10 @@ function Reader(props) {
       if (moved) {
         pointerY = e.clientY;
         paint(false);
-        const heights = targets.flatMap(({ keys, height, sign }) => keys.map((member) => [member, height + sign * pending]));
+        const heights = targets.flatMap((target) => {
+          const height = heightAt(target, pending);
+          return target.sign < 0 && height === target.height ? [] : target.keys.map((member) => [member, height]);
+        });
         setCardHeights((prev) => ({ ...prev, ...Object.fromEntries(heights) }));
       }
       cleanup();
@@ -9223,7 +9205,7 @@ function Reader(props) {
       previewTarget = target;
       setCardDrop((previous) => previous?.row === target?.row && previous?.slot === target?.slot
         && previous?.anchor === target?.anchor && previous?.after === target?.after && previous?.split === target?.split
-        && previous?.fillsSlot === target?.fillsSlot ? previous : target);
+        && previous?.fillsSlot === target?.fillsSlot && previous?.lineLane === target?.lineLane ? previous : target);
       const merged = !isOutsideMenu(latestX, latestY) || target && dock !== 'bottom'
         ? null : mergeTargetAt(latestX, latestY, key, detach);
       merge.update(merged?.full ? null : merged?.anchor);
@@ -10124,9 +10106,8 @@ function Reader(props) {
         }, () => {});
       }
     }
-    cancelFigureWork();
-    setFigureActivity(null);
     setFigurePickMode(false);
+    setCompareContentPaper(next === 'compare' && (figureRunRef.current || formulaRunRef.current) ? paperId : null);
     pdfReading.changeMode(next);
   };
   const openFromMenu = React.useEffectEvent(openPdfPicker);
@@ -10345,8 +10326,15 @@ function Reader(props) {
         target: pdfReading.target, selectedParagraph: pdfReading.selectedParagraph,
         surfaceRef: compareSurface, loadBlocks: pdfReading.loadBlocks, getChapter: pdfReading.getChapter,
         getAssets: pdfReading.getAssets, hover: pdfReading.hover, onHover: pdfReading.setHover,
-        getModel: () => bodyRef.current(), onRead: pdfReading.followTranslation, onUserInput: pdfReading.useTranslation,
+        getModel: getParallelModel, onRead: pdfReading.followTranslation, onUserInput: pdfReading.useTranslation,
         onOriginal: pdfReading.locateSource, onPage: (page) => pdfReading.jump({ page }),
+        onExplainMedia: explainTranslatedMedia,
+        renderModelMenu: () => h(TranslationModelMenu, {
+          embedded: true, providers: popupModelProviders, model: parallelModel,
+          entry: translationModelEntry(parallelModel) || (parallelModel ? { id: parallelModel.model } : null),
+          onChange: changeParallelModel, disabled: parallelModelSaving, t,
+          title: '对照翻译模型', followLabel: '跟随通用翻译', effectiveLabel: parallelModelName,
+        }),
       }) : null,
       pdfAnalysisReady && pdfReading.mode === 'compare' ? h(PdfSplitHandle, {
         stage: readingSpaceRef, ratio: pdfReading.ratio, onChange: pdfReading.setRatio, onInteraction: cancelCompareMotion,
@@ -10481,7 +10469,27 @@ function Reader(props) {
   const cardDragGrip = (label, props) => h('button', {
     ...props, type: 'button', className: 'elr-card-drag-grip', 'aria-label': label, title: label,
   }, h('span', { className: 'elr-card-grip-dots', 'aria-hidden': true }, h('i'), h('i'), h('i')));
-  const cardCapsuleHeader = (key, label, props = {}) => h('div', { className: 'elr-function-head elr-card-capsule-head' },
+  const openCardContext = (key, open, event, keyboard = false) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const head = event.currentTarget;
+    const anchor = event.target.closest?.('button')
+      ?? head.querySelector('.elr-card-drag-grip, .elr-card-capsule-trigger') ?? head;
+    const rect = anchor.getBoundingClientRect();
+    setCardContext({ key, open, anchor, x: keyboard ? rect.left : event.clientX,
+      y: keyboard ? rect.bottom : event.clientY });
+  };
+  const cardContextHandlers = (key, open) => ({
+    onContextMenu: (event) => openCardContext(key, open, event),
+    onKeyDown: (event) => {
+      if (!event.repeat && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
+        openCardContext(key, open, event, true);
+      }
+    },
+  });
+  const cardCapsuleHeader = (key, label, props = {}) => h('div', {
+    className: 'elr-function-head elr-card-capsule-head', ...cardContextHandlers(key, false),
+  },
     h('button', { ...props, type: 'button', className: 'elr-card-capsule-trigger',
       'aria-expanded': false, 'aria-label': '展开' + label,
       onPointerDown: beginCardDrag(key, false),
@@ -10494,14 +10502,6 @@ function Reader(props) {
     title: (open ? '收起' : '展开') + label, onClick: () => toggleCardWindowOpen(key),
   }, h('span', { 'aria-hidden': true }, open ? '−' : '+'));
   const cardHeader = (key, open) => {
-    const openContext = (event, keyboard = false) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const anchor = event.currentTarget;
-      const rect = anchor.getBoundingClientRect();
-      setCardContext({ key, open, anchor, x: keyboard ? rect.left : event.clientX,
-        y: keyboard ? rect.bottom : event.clientY });
-    };
     const reorderByKeyboard = (delta, columnShift = 0) => {
       const state = readShared();
       if (state.floatingCards?.[key]) return;
@@ -10548,7 +10548,6 @@ function Reader(props) {
     const keyShortcuts = 'Alt+Enter Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight Shift+F10';
     const onKeyDown = (event) => {
       if (event.repeat) return;
-      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) openContext(event, true);
       if (event.altKey && event.key === 'Enter') {
         event.preventDefault();
         toggleFunctionCardFloat(key, open, event.currentTarget);
@@ -10563,9 +10562,9 @@ function Reader(props) {
         reorderByKeyboard(0, event.key === 'ArrowLeft' ? -1 : 1);
       }
     };
-    const headerActions = { onKeyDown, onContextMenu: openContext, 'aria-keyshortcuts': keyShortcuts };
+    const headerActions = { onKeyDown, 'aria-keyshortcuts': keyShortcuts };
     if (!open) return cardCapsuleHeader(key, cardLabel(key), headerActions);
-    return h('div', { className: 'elr-function-head' },
+    return h('div', { className: 'elr-function-head', ...cardContextHandlers(key, true) },
       h('span', { className: 'elr-card-head-name elr-card-label', title: cardLabel(key) }, cardLabel(key)),
       cardDragGrip('拖动' + cardLabel(key), { ...headerActions, onPointerDown: beginCardDrag(key, open) }),
       h('div', { className: 'elr-card-head-actions' }, cardFoldControl(key, cardLabel(key), open))
@@ -11164,8 +11163,7 @@ function Reader(props) {
       on && floatingCards[key] ? h('span', { className: 'elr-card-tile-float' }, '悬浮中') : null,
       h('span', { className: 'elr-card-tile-state', 'aria-hidden': true }, on ? '✓' : '+')
     ),
-    h('span', { className: 'elr-card-sample', 'data-sample': key, 'aria-hidden': true },
-      h('span'), h('span'), h('span'), h('span'))
+    h(CardPreview, { card: key })
   );
   const cardMenu = cardMenuOpen && hasPaper
     ? createPortal(h('div', {
@@ -11229,10 +11227,7 @@ function Reader(props) {
     toneCls,
     header: cardHeader('album', albumOpen),
     onSaveAlbum: saveAlbumConfig,
-    onContextMenu: (event) => {
-      event.preventDefault();
-      setCardContext({ key: 'album', open: albumOpen, anchor: event.currentTarget, x: event.clientX, y: event.clientY });
-    },
+    onContextMenu: (event) => openCardContext('album', albumOpen, event),
   });
   const ambientCard = h(AmbientCard, {
     folder: ambientFolder,
@@ -11352,20 +11347,20 @@ function Reader(props) {
     const next = group.members[(group.members.indexOf(current) + 1) % group.members.length];
     return h('div', { className: 'elr-card-stack' },
       !open ? cardCapsuleHeader(key, cardLabel(current), {
-        'aria-keyshortcuts': 'Alt+Enter',
+        'aria-keyshortcuts': 'Alt+Enter Shift+F10',
         onKeyDown: (event) => {
           if (!event.altKey || event.key !== 'Enter') return;
           event.preventDefault();
           toggleFunctionCardFloat(key, false, event.currentTarget);
         },
-      }) : h('div', { className: 'elr-card-stack-head' },
+      }) : h('div', { className: 'elr-card-stack-head', ...cardContextHandlers(key, true) },
         h('button', { type: 'button', className: 'elr-card-head-name elr-card-stack-current elr-card-toggle',
           'aria-label': cardLabel(current) + '，切换卡片', title: '切换到' + cardLabel(next),
           onClick: (event) => advanceStack(key, event.currentTarget.closest('.elr-sec')),
         }, h('span', { className: 'elr-card-label' }, cardLabel(current)),
         h('span', { className: 'elr-card-switch-symbol', 'aria-hidden': true }, '⇄')),
         cardDragGrip('拖动卡片组，按 Alt 拖出当前卡片', {
-          'aria-keyshortcuts': 'Alt+Enter',
+          'aria-keyshortcuts': 'Alt+Enter Shift+F10',
           onPointerDown: (event) => {
             const detach = event.altKey;
             beginCardDrag(detach ? current : key, true, detach)(event);
@@ -11400,7 +11395,11 @@ function Reader(props) {
     else if (key === 'clock') minHeight = clockStyle === 'analog' ? 276 : 228;
     return { w: minWidth, h: minHeight - CARD_MIN_HEIGHT_REDUCTION };
   }
+  const cardMergePrompt = (key) => mergePreview === key ? h('div', { className: 'elr-card-merge-preview', role: 'status' },
+    h('span', { className: 'elr-card-merge-label' }, '松手合并')) : null;
   const floatingCardNodes = hasPaper && ownsCardWindows ? enabledCards.filter((key) => floatingCards[key] && !stackMembers.has(key)).map((key) => {
+    const showsContent = compareContentPaper === paperId && (key === 'figure' || cardGroups[key]?.members.includes('figure'));
+    const hiddenInCompare = comparison && !showsContent;
     const open = openCards[key];
     const savedBox = floatingCards[key];
     const { w: minWidth, h: minHeight } = floatingCardMinimum(key);
@@ -11415,26 +11414,26 @@ function Reader(props) {
       if (edge.includes('n') || edge.includes('s')) next.h = patch.h;
       return { ...previous, [key]: next };
     });
-    return createPortal(h('div', {
+    return createPortal(h(CardFrame, {
       className: 'elr-sec elr-floating-card' + toneCls + (frontCard === key ? ' is-front' : '')
         + (open ? ' is-open' : ' is-collapsed')
         + (mergePreview === key ? ' is-merge-target' : '')
         + (ghost?.key === key && !ghost.detach ? (ghost.lifted ? ' dragging' : ' is-held-card') : '')
-        + (comparison ? ' is-compare-hidden' : ''),
+        + (hiddenInCompare ? ' is-compare-hidden' : ''),
       'data-elr-floating-card': key,
-      'aria-hidden': comparison || undefined,
-      inert: comparison,
+      'aria-hidden': hiddenInCompare || undefined,
+      inert: hiddenInCompare,
       style: { left: box.x, top: box.y, width: box.w, height: box.h, '--elr-card-font-adjust': cardFontAdjust },
       onPointerDownCapture: () => setFrontCard(key),
       onFocus: () => setFrontCard(key),
-    }, renderCardContent(key), cardBeam(key), mergePreview === key ? h('span', { className: 'elr-card-merge-label' }, '合并卡片') : null,
+    }, renderCardContent(key), cardBeam(key), cardMergePrompt(key),
     open ? resizeHandles(saveSize, minWidth, minHeight, popupViewport, {
       edges: RESIZE_EDGES, cancelRef: cardGestureCancelRef, title: t('card.floatResize'),
       maxHeight: floatingCardHeightLimit(floatingBounds, minHeight),
     }) : null), floatingHost, key);
   }) : [];
 
-  const renderDockCard = (key, column, ripple = null) => {
+  const renderDockCard = (key, column, ripple = null, anchor = null) => {
         const collapsed = !openCards[key];
         const compact = !cardGroups[key] && Boolean(compactCards[key]);
         const held = ghost?.key === key && !ghost.detach;
@@ -11445,15 +11444,25 @@ function Reader(props) {
           ? ((!collapsed && !compact && cardWidths[key]) ? { width: cardWidths[key] } : {})
           : { '--elr-dock-card-min-height': minHeight + 'px',
             '--elr-dock-card-height': savedHeight ? Math.max(minHeight, Math.min(savedHeight, sideCardMaxHeight)) + 'px' : undefined };
+        if (anchor) {
+          baseStyle['--elr-dock-anchor-height'] = (anchor.height - anchor.inset) + 'px';
+          baseStyle['--elr-dock-anchor-inset'] = anchor.inset + 'px';
+          if (cardDrop?.swap && cardDrop.row === anchor.row) {
+            baseStyle['--elr-dock-swap-x'] = anchor.slot === 'left'
+              ? 'calc(-100% - ' + CARD_GRID_GAP + 'px)' : 'calc(100% + ' + CARD_GRID_GAP + 'px)';
+          }
+        }
         const rippleStyle = ripple ? {
           '--elr-ripple-x': (dock === 'bottom' ? ripple.shift : 0) + 'px',
           '--elr-ripple-y': (dock === 'bottom' ? 0 : ripple.shift) + 'px',
           '--elr-ripple-delay': ripple.delay + 'ms',
         } : null;
         const combinedStyle = rippleStyle ? { ...baseStyle, ...rippleStyle } : (Object.keys(baseStyle).length ? baseStyle : undefined);
-        return h('div', {
+        return h(CardFrame, {
           key,
           'data-elr-docked-card': key,
+          'data-elr-dock-anchor': anchor ? '' : undefined,
+          'data-elr-dock-source': dragging && ghost.pairedSource ? '' : undefined,
           'data-feature-column': String(column),
           className: 'elr-sec'
             + (collapsed ? ' is-collapsed' : '')
@@ -11462,7 +11471,7 @@ function Reader(props) {
             + (held && !dragging ? ' is-held-card' : '')
             + (dragging ? ' dragging' : ''),
           style: combinedStyle,
-        }, renderCardContent(key), cardBeam(key), mergePreview === key ? h('span', { className: 'elr-card-merge-label' }, '合并卡片') : null,
+        }, renderCardContent(key), cardBeam(key), cardMergePrompt(key),
           // Bottom-docked cards with content can be resized horizontally.
           (dock === 'bottom' && !collapsed && !compact) ? h('div', {
             className: 'elr-card-rz is-right',
@@ -11478,7 +11487,7 @@ function Reader(props) {
             onPointerDown: beginCardResize(key, -1),
             onDragStart: (e) => { e.preventDefault(); e.stopPropagation(); },
           }) : null,
-          (dock !== 'bottom' && !collapsed && (!compact || dockRowKeys(key).length > 1)) ? h('div', {
+          (dock !== 'bottom' && !collapsed) ? h('div', {
             className: 'elr-card-rz is-bottom',
             draggable: false,
             title: t('card.resizeH'),
@@ -11498,27 +11507,30 @@ function Reader(props) {
   const renderSideDockRows = () => {
     const blocks = [];
     let independent = [];
+    const anchor = ghost?.lifted ? ghost.pairedSource : null;
     const renderRow = ({ display, index, linked }, lane) => {
       const slots = lane ? [lane] : ['wide', 'left', 'right'];
       const members = Object.values(display);
       const pinned = linked && !lane ? Math.max(0, ...members.filter((key) => openCards[key]).map((key) => cardHeights[key] ?? 0)) : 0;
       const height = pinned ? Math.max(Math.min(pinned, sideCardMaxHeight), ...members.map((key) => dockCardMinimum(key))) : null;
-      const isSideInsert = cardDrop?.row === index && (cardDrop.split || cardDrop.fillsSlot);
+      const isSideInsert = cardDrop?.row === index && (cardDrop.split || cardDrop.fillsSlot)
+        && (!lane || lane === cardDrop.slot);
       const edge = cardDrop?.row + Number(cardDrop?.after);
       const direction = index < edge ? -1 : 1;
       const distance = index < edge ? edge - index - 1 : index - edge;
-      const ripple = cardDrop?.lineRect && cardDrop.row >= 0
+      const ripple = cardDrop?.lineLane !== undefined && cardDrop.row >= 0
         ? { shift: direction * 8 * Math.pow(.7, distance), delay: 24 * distance } : null;
       return h('div', { className: 'elr-dock-row' + (linked ? ' is-linked' : ''), key: display.wide ?? display[lane || 'left'] ?? display.right,
         'data-row': index, 'data-side-lane': lane,
         'data-drop-slot': isSideInsert ? cardDrop.slot : undefined,
-        'data-drop-mode': isSideInsert ? (cardDrop.split ? 'split' : 'fill') : undefined,
+        'data-drop-mode': isSideInsert ? (cardDrop.split && !cardDrop.swap ? 'split' : 'fill') : undefined,
         style: {
           '--elr-dock-row-height': height ? height + 'px' : undefined,
           order: lane ? index * 2 + Number(lane === 'right') : undefined,
         },
       }, slots.map((slot) => display[slot] ? h('div', { className: 'elr-dock-slot is-' + slot, key: display[slot] },
-        renderDockCard(display[slot], slot === 'right' ? 1 : 0, ripple)) : null));
+        renderDockCard(display[slot], slot === 'right' ? 1 : 0,
+          display[slot] === anchor?.peer ? null : ripple, display[slot] === anchor?.peer ? anchor : null)) : null));
     };
     const flushColumns = () => {
       if (independent.length === 1) blocks.push(renderRow(independent[0]));
@@ -11529,7 +11541,8 @@ function Reader(props) {
       independent = [];
     };
     sideRows.forEach((row, index) => {
-      const display = dockRowDuringDrag(row, ghost?.lifted && !ghost.detach ? ghost.key : null);
+      // Keep the linked pair mounted while its lifted card leaves the lane.
+      const display = index === anchor?.row ? row : dockRowDuringDrag(row, ghost?.lifted && !ghost.detach ? ghost.key : null);
       if (!Object.keys(display).length) return;
       const pair = Boolean(display.left && display.right);
       const linked = pair && Boolean(sideRows[index + 1]?.wide);
@@ -11706,7 +11719,9 @@ function Reader(props) {
         description: '开启需要的阅读工具卡片，或将悬浮卡片拖回此处。',
         primaryAction: { label: '管理卡片', onClick: (e) => { e.stopPropagation(); setCardMenuOpen(true); } },
       })) : null
-    )
+    ),
+    cardDrop && !cardDrop.origin && (cardDrop.lineRect || cardDrop.lineLane !== undefined)
+      ? h(WorkspaceDropLine, { target: cardDrop }) : null
   );
 
   const previewDualColumns = dualColumns || (dock !== 'bottom' && Boolean(cardDrop?.split));
@@ -12283,20 +12298,6 @@ function Reader(props) {
     floatingHost
   ) : null;
 
-  const dropLineNode = (cardDrop && !cardDrop.origin && cardDrop.lineRect) ? createPortal(
-    h('div', {
-      className: 'elr-drop-line ' + (cardDrop.lineRect.vertical ? 'is-vertical' : 'is-horizontal'),
-      'aria-hidden': true,
-      style: {
-        left: cardDrop.lineRect.x + 'px',
-        top: cardDrop.lineRect.y + 'px',
-        width: cardDrop.lineRect.w + 'px',
-        height: cardDrop.lineRect.h + 'px',
-      },
-    }),
-    floatingHost
-  ) : null;
-
   const ghostNode = ghost ? createPortal(
     h('div', {
       ref: cardGhostRef,
@@ -12359,7 +12360,6 @@ function Reader(props) {
     noteNode,
     floatingCardNodes,
     termBubbleNode,
-    dropLineNode,
     ghostNode,
     figurePicking ? createPortal(h(FigurePicker, {
       container: containerRef, onConfirm: confirmFigureBox, onCancel: () => setFigurePickMode(false),

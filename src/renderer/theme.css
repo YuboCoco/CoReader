@@ -467,7 +467,7 @@ html[data-elr-bing-wallpaper="on"] :is(.elr-view, .pl-home) .elr-card-head.elr-w
 /* Floating cards and resize previews are portalled outside the reader in windowed mode. */
 html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"]
   :is(.elr-view, .pl-home, .settings.model-center, .elr-resize-curtain-clip,
-    .elr-floating-host > :is([data-elr-floating-card], .elr-popup, .elr-note-bubble, .elr-formula-card)) {
+    .elr-floating-host > :is([data-elr-floating-card], .elr-card-drawer, .elr-popup, .elr-note-bubble, .elr-formula-card)) {
   --dsw-alias-brand-primary: var(--elr-bing-brand);
   --elr-glass-ambient: var(--elr-bing-ambient);
   --elr-glass-bounce: var(--elr-bing-bounce);

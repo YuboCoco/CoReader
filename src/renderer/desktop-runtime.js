@@ -1,14 +1,15 @@
-import * as pdfjsLib from 'pdfjs-dist';
-import worker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import 'pdfjs-dist/web/pdf_viewer.css';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import worker from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+import 'pdfjs-dist/legacy/web/pdf_viewer.css';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import { connectionNames } from '../model-capabilities.mjs';
 import { extractPaperMetadata } from './pdf-metadata.mjs';
+import { electronReaderDesktop, paperId } from './platform/reader-desktop.mjs';
 
 export { katex };
 const api = window.reader;
-const paperId = /^[a-f0-9]{64}$/;
+export const readerDesktop = api && electronReaderDesktop(api, location.href);
 const prefix = 'elr.';
 const cache = new Map();
 const formats = { summary: 'detailed-markdown' };
@@ -21,7 +22,7 @@ export const pdfOptions = {
 };
 let viewerPromise;
 export function ensurePdfJs() {
-  viewerPromise ||= import('pdfjs-dist/web/pdf_viewer.mjs')
+  viewerPromise ||= import('pdfjs-dist/legacy/web/pdf_viewer.mjs')
     .then((V) => ({ pdfjsLib, V }))
     .catch((error) => { viewerPromise = null; throw error; });
   return viewerPromise;
@@ -57,7 +58,7 @@ export function writeStore(key, value) {
 }
 
 export async function loadLibrary() {
-  const [documents, saved] = await Promise.all([api.recent(), Promise.resolve(readStore('recent', []))]);
+  const [documents, saved] = await Promise.all([readerDesktop.recent(), Promise.resolve(readStore('recent', []))]);
   const hidden = new Set(readStore('hidden-desktop-recents', []));
   const byId = new Map(documents.map((item) => [item.id, item]));
   const visible = saved.filter((item) => (item.mode === 'text' || byId.has(item.id)) && !hidden.has(item.id));
@@ -73,7 +74,7 @@ function toRecent(record) {
 
 export async function getStoredFile(id) {
   if (!paperId.test(id)) return null;
-  const record = await api.reopen(id);
+  const record = await readerDesktop.open(id);
   const saved = await api.readerData(id);
   for (const [kind, entry] of Object.entries(saved)) {
     const key = kind + '.' + id;
@@ -86,7 +87,7 @@ export async function getStoredFile(id) {
 
 export function reviveStoredFile(record) {
   if (!record || !paperId.test(record.id)) return null;
-  const url = new URL('/documents/' + record.id, location.href).href;
+  const url = readerDesktop.pdfUrl(record.id);
   return {
     name: record.name,
     size: record.size,
@@ -114,7 +115,7 @@ export async function indexOpenPaper(id, pdf, signal) {
 async function withStoredPdf(id, signal, read) {
   if (!paperId.test(id)) return null;
   signal.throwIfAborted();
-  const url = new URL('/documents/' + id, location.href).href;
+  const url = readerDesktop.pdfUrl(id);
   const task = pdfjsLib.getDocument({ ...pdfOptions, url });
   let cleanup;
   const dispose = () => cleanup ||= task.destroy().catch(() => {});
@@ -167,7 +168,7 @@ export function deleteStoredFile(id) {
 }
 
 export function savePosition(id, page, scale, pageCount) {
-  if (paperId.test(id)) api.position(id, page, Math.max(.25, Math.min(6, scale)), pageCount || undefined).catch(() => {});
+  if (paperId.test(id)) readerDesktop.savePosition(id, page, Math.max(.25, Math.min(6, scale)), pageCount || undefined).catch(() => {});
 }
 
 export function markPagesRead(id, pages) {

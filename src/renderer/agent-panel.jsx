@@ -64,9 +64,9 @@ function QuoteList({ quotes, onJump, onRemove }) {
 function AgentModelMenu({ providers, model, entry, custom, onChange, onSettings }) {
   const id = useId();
   const menu = useRef(null);
-  const efforts = availableEfforts(model.provider, entry?.id, entry);
+  const efforts = availableEfforts(model?.provider, entry?.id, entry);
   const levels = ['default', ...efforts.ids];
-  const level = Math.max(0, levels.indexOf(model.reasoningEffort));
+  const level = Math.max(0, levels.indexOf(model?.reasoningEffort));
   const effort = levels[level];
   const strengthLabel = effort === 'default' && efforts.defaultId
     ? '默认（' + effortLabels[efforts.defaultId] + '）' : effortLabels[effort];
@@ -116,7 +116,7 @@ function AgentModelMenu({ providers, model, entry, custom, onChange, onSettings 
   </>;
 }
 
-export function AgentPanel({ active, paper, page, ready, splitSideBySide, incoming, readPages, providers, defaultModel,
+export function AgentPanel({ active, paper, page, ready, splitSideBySide, incoming, readPages, providers, defaultModel, services = api,
   modelPreference, onModelChange, onModelSettings, onJump, renderAnswer }) {
   const [turns, setTurns] = useState(null);
   const [retryLoad, setRetryLoad] = useState(0);
@@ -126,6 +126,7 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
   const [pending, setPending] = useState(null);
   const [issue, setIssue] = useState('');
   const conversation = useRef(null);
+  const questionInput = useRef(null);
   const splitHandle = useRef(null);
   const splitDrag = useRef(null);
   const feedId = useId();
@@ -177,13 +178,13 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
   useEffect(() => {
     if (!active || turns !== null) return;
     let alive = true;
-    api.agentHistory(paper).then((history) => {
+    services.agentHistory(paper).then((history) => {
       if (alive) setTurns(history);
     }).catch((error) => {
       if (alive) setIssue(error.message || '读取 Agent 对话失败。');
     });
     return () => { alive = false; };
-  }, [active, paper, retryLoad, turns]);
+  }, [active, paper, retryLoad, turns, services]);
 
   useEffect(() => {
     if (!incoming || incoming.paper !== paper || lastIncoming.current === incoming) return;
@@ -199,7 +200,7 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
   }, [incoming, paper]);
 
   useEffect(() => {
-    const unsubscribe = api.onAgentProgress(({ request, phase, text }) => {
+    const unsubscribe = services.onAgentProgress(({ request, phase, text }) => {
       if (running.current?.id !== request || running.current.controller.signal.aborted) return;
       setPending((previous) => previous?.id === request ? { ...previous, phase, text: text || previous.text } : previous);
     });
@@ -209,10 +210,10 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
       running.current = null;
       if (job) {
         job.controller.abort();
-        api.cancelJob(job.id).catch(() => {});
+        services.cancelJob(job.id).catch(() => {});
       }
     };
-  }, [paper]);
+  }, [paper, services]);
 
   useEffect(() => {
     const feed = conversation.current;
@@ -224,7 +225,7 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
     if (!job) return;
     job.controller.abort();
     setPending((previous) => ({ ...previous, phase: 'stopping' }));
-    api.cancelJob(job.id).catch(() => {});
+    services.cancelJob(job.id).catch(() => {});
   };
 
   async function ask(value, selectedScope) {
@@ -242,7 +243,7 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
     try {
       const source = await readPages(selectedScope, page, controller.signal);
       controller.signal.throwIfAborted();
-      const response = await api.readerRequest('/agent', {
+      const response = await services.readerRequest('/agent', {
         ...model, ...source, paper, request: job.id, page, scope: selectedScope, question: command, quotes: attached,
       });
       controller.signal.throwIfAborted();
@@ -270,13 +271,18 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
         {turns?.length === 0 && !pending &&
           <EmptyState className="elr-agent-feed-empty" size="card" icon="chat" title="还没有对话记录" />}
         {turns === null && !issue && <EmptySkeleton variant="chat" rows={3} label="正在读取对话…" />}
-        {turns?.map((turn) => <article className="elr-agent-turn" key={turn.id}>
+        {turns?.map((turn, index) => <article className="elr-agent-turn" key={turn.id}>
           <div className="elr-agent-question">{turn.question}</div>
           {turn.quotes.length > 0 && <details className="elr-agent-sources elr-agent-sent-quotes">
             <summary>提问选段 · {turn.quotes.length}</summary>
             <QuoteList quotes={turn.quotes} onJump={onJump} />
           </details>}
           <Answer turn={turn} onJump={onJump} renderAnswer={renderAnswer} />
+          {!pending && index === turns.length - 1 && turn.followups?.length > 0 &&
+            <div className="elr-agent-followups" role="group" aria-label="建议追问">
+              {turn.followups.map((followup) => <button key={followup} type="button" className="elr-btn"
+                onClick={() => { setQuestion(followup); questionInput.current?.focus(); }}>{followup}</button>)}
+            </div>}
         </article>)}
         {pending && <article className="elr-agent-turn" aria-busy="true">
           <div className="elr-agent-question">{pending.question}</div>
@@ -324,7 +330,7 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
     <form className="elr-agent-compose" onSubmit={send}>
       {quotes.length > 0 && <QuoteList quotes={quotes} onJump={onJump}
         onRemove={(index) => setQuotes((previous) => previous.filter((_, i) => i !== index))} />}
-      <textarea value={question} maxLength={readingAgentLimits.maxQuestionChars} rows={2}
+      <textarea ref={questionInput} value={question} maxLength={readingAgentLimits.maxQuestionChars} rows={2}
         aria-label="向论文提问" placeholder="例如，这篇论文怎样验证方法有效？"
         onChange={(event) => setQuestion(event.target.value)}
         onKeyDown={(event) => {

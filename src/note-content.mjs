@@ -1,4 +1,4 @@
-const blocks = ['paragraph', 'heading', 'horizontalRule', 'codeBlock', 'bulletList', 'orderedList'];
+const blocks = ['paragraph', 'heading', 'horizontalRule', 'codeBlock', 'bulletList', 'orderedList', 'noteImage'];
 const children = {
   doc: blocks,
   paragraph: ['text', 'hardBreak'],
@@ -8,7 +8,25 @@ const children = {
   orderedList: ['listItem'],
   listItem: blocks,
 };
-const marks = ['bold', 'italic', 'underline', 'subscript', 'superscript', 'textStyle', 'code'];
+const marks = ['bold', 'italic', 'underline', 'subscript', 'superscript', 'textStyle', 'code', 'link'];
+export const noteImageId = /^[a-f0-9]{64}\.(png|jpg|webp|gif)$/;
+export function noteLink(value) {
+  if (typeof value !== 'string' || value.length > 2048 || /[\u0000-\u001f\u007f]/.test(value)) return '';
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
+  } catch { return ''; }
+}
+
+export function noteImageIds(body) {
+  const ids = new Set();
+  const visit = (node) => {
+    if (node.type === 'noteImage' && noteImageId.test(node.attrs?.id)) ids.add(node.attrs.id);
+    node.content?.forEach(visit);
+  };
+  visit(body);
+  return [...ids];
+}
 export const noteColors = ['#b43b43', '#965019', '#167747', '#2568b9', '#7752ab'];
 export const noteBackgrounds = ['#fff1a8', '#ffdcb8', '#ccefd6', '#d3e8ff', '#eadcff'];
 export const noteSizes = ['12px', '14px', '16px', '18px', '20px', '24px', '28px'];
@@ -38,6 +56,11 @@ export function validateNoteContent(document) {
         clean.marks = node.marks.map((mark) => {
           if (!mark || !marks.includes(mark.type) || seen.has(mark.type)) invalid();
           seen.add(mark.type);
+          if (mark.type === 'link') {
+            const href = noteLink(mark.attrs?.href);
+            if (!href) invalid();
+            return { type: 'link', attrs: { href } };
+          }
           if (mark.type !== 'textStyle') return { type: mark.type };
           const { color, fontSize, backgroundColor } = mark.attrs ?? {};
           const size = fontSize === '' ? null : fontSize;
@@ -51,6 +74,12 @@ export function validateNoteContent(document) {
         if (seen.has('subscript') && seen.has('superscript')) invalid();
       }
       return clean;
+    }
+    if (node.type === 'noteImage') {
+      const { id, alt } = node.attrs ?? {};
+      if (typeof id !== 'string' || !noteImageId.test(id) || (alt != null && typeof alt !== 'string')) invalid();
+      clean.attrs = { id, alt: (alt || '').slice(0, 200) };
+      preview.push(' ' + (clean.attrs.alt || '图片') + ' ');
     }
     if (node.type === 'paragraph' || node.type === 'heading') {
       const { textAlign, lineHeight, indent } = node.attrs ?? {};

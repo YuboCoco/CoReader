@@ -1,11 +1,13 @@
 import React, { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { flushNote, noteSaveCount, removeNote, subscribeNotes } from './note-drafts.mjs';
+import { electronNotesDesktop } from './platform/reader-desktop.mjs';
 import './notes-panel.css';
 
 const NoteEditor = lazy(() => import('./note-editor.jsx'));
 const noteViews = new Map();
+const electronNotes = window.reader && electronNotesDesktop(window.reader);
 
-export function NotesPanel({ paper = null, page, visible = true, globalOnly = false, onSource }) {
+export function NotesPanel({ notes = electronNotes, paper = null, page, visible = true, globalOnly = false, onSource }) {
   const viewKey = globalOnly ? 'library' : paper || 'reader';
   const [view] = useState(() => {
     if (!noteViews.has(viewKey)) noteViews.set(viewKey, {
@@ -29,17 +31,17 @@ export function NotesPanel({ paper = null, page, visible = true, globalOnly = fa
   useEffect(() => {
     if (!visible) return;
     let active = true;
-    window.reader.listNotes(scope).then((notes) => { if (active) setList(notes); },
+    notes.list(scope).then((items) => { if (active) setList(items); },
       (error) => { if (active) setIssue(error.message); });
     return () => { active = false; };
-  }, [scope, visible, reload, saveCount]);
+  }, [notes, scope, visible, reload, saveCount]);
   useEffect(() => {
     if (!selected || !visible) return;
     let active = true;
-    window.reader.getNote(selected).then((note) => { if (active) setRecord(note); },
+    notes.get(selected).then((note) => { if (active) setRecord(note); },
       (error) => { if (active) setIssue(error.message); });
     return () => { active = false; };
-  }, [selected, visible, reload]);
+  }, [notes, selected, visible, reload]);
   useEffect(() => {
     if (!visible) return;
     const scrollTop = view.scroll[global] ?? 0;
@@ -52,7 +54,7 @@ export function NotesPanel({ paper = null, page, visible = true, globalOnly = fa
 
   function choose(id, moveFocus = false) {
     rememberListScroll();
-    if (selected && id !== selected) void flushNote(selected).catch(() => {});
+    if (selected && id !== selected) void flushNote(notes, selected).catch(() => {});
     view.selections[global] = id;
     view.editing = Boolean(id);
     setFocusTitle(Boolean(id) && moveFocus);
@@ -63,7 +65,7 @@ export function NotesPanel({ paper = null, page, visible = true, globalOnly = fa
   function switchScope(next) {
     if (next === global) return;
     rememberListScroll();
-    if (selected) void flushNote(selected).catch(() => {});
+    if (selected) void flushNote(notes, selected).catch(() => {});
     view.global = next;
     view.editing = false;
     setGlobal(next);
@@ -81,7 +83,7 @@ export function NotesPanel({ paper = null, page, visible = true, globalOnly = fa
     view.editing = false;
     setEditing(false);
     setFocusTitle(false);
-    void flushNote(selected).catch(() => {});
+    void flushNote(notes, selected).catch(() => {});
     requestAnimationFrame(() => {
       const item = listRef.current?.querySelector('[aria-current="true"]');
       (item ?? newNoteButton.current)?.focus({ preventScroll: true });
@@ -90,7 +92,7 @@ export function NotesPanel({ paper = null, page, visible = true, globalOnly = fa
   async function create() {
     setCreating(true);
     try {
-      const note = await window.reader.createNote(scope);
+      const note = await notes.create(scope);
       setRecord(note);
       choose(note.id, true);
       setReload((value) => value + 1);
@@ -131,15 +133,15 @@ export function NotesPanel({ paper = null, page, visible = true, globalOnly = fa
           <button type="button" className="elr-notes-back" onClick={backToList}>返回列表</button>
           <span role="status">正在加载编辑器…</span>
         </div>}>
-          <NoteEditor key={selected} record={record} page={page} resumeRef={view.editorResume} focusTitle={focusTitle} onTitleFocus={setFocusTitle}
+          <NoteEditor key={selected} notes={notes} record={record} page={page} resumeRef={view.editorResume} focusTitle={focusTitle} onTitleFocus={setFocusTitle}
             canLocate={paper === record.paper && Boolean(paper && page)} global={global} onSource={onSource}
             onBack={backToList}
             onMembership={async (id, enabled) => {
-              setRecord(await window.reader.setNoteGlobal(id, enabled));
+              setRecord(await notes.setGlobal(id, enabled));
               if (global && !enabled) choose(null);
               setReload((value) => value + 1);
             }}
-            onDelete={async (id) => { await removeNote(id); choose(null); setReload((value) => value + 1); }} />
+            onDelete={async (id) => { await removeNote(notes, id); choose(null); setReload((value) => value + 1); }} />
         </Suspense>
         : <div className="elr-notes-placeholder">
           {selected && editing && <button type="button" className="elr-notes-back" onClick={backToList}>返回列表</button>}

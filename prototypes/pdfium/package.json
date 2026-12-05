@@ -1,0 +1,6 @@
+{
+  "name": "coreader-pdfium-prototype",
+  "private": true,
+  "type": "module",
+  "main": "main.mjs"
+}

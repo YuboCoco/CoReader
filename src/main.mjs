@@ -1,34 +1,33 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, protocol, safeStorage, session, shell } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import { cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
-import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { defaultModel, openLibrary } from './library.mjs';
+import { defaultModel, openLibrary, readerSnapshot } from './library.mjs';
 import { albumMimeType, listAlbumImages, resolveAlbumImageFile } from './album.mjs';
 import { ambientMimeType, listAmbientAudio, resolveAmbientAudioFile } from './ambient.mjs';
 import { createBingWallpaper } from './bing-wallpaper.mjs';
-import { apiModelEndpoints, complete, makeMessages, modelSelection, normalizeApiEndpoint } from './model.mjs';
-import { availableEfforts, connectionNames, defaultLocalTranslationModel, localTranslationModels } from './model-capabilities.mjs';
-import { fetchApiModelDirectory, normalizeModelDirectory } from './model-directory.mjs';
-import { claudeRateLimits, readDeepSeekBalance, readKimiBalance } from './provider-usage.mjs';
-import { createChatGPTAuth } from './chatgpt.mjs';
-import { createKimiCode } from './kimi-code.mjs';
+import { modelSelection } from './model.mjs';
+import { connectionNames, defaultLocalTranslationModel, localTranslationModels } from './model-capabilities.mjs';
+import { createModelCenterService, signalMessage } from './model-center-service.mjs';
 import { analyzeFigure, analyzePaper, organizeReferences } from './research.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { runReaderRequest, selectionTranslationModel } from './reader-requests.mjs';
+import { parallelTranslationSource, readParallelTranslation } from './parallel-translation.mjs';
 import { runReadingAgent } from './reading-agent.mjs';
-import { locateCodeBuddy, readCodeBuddyModels, runCodeBuddy } from './codebuddy.mjs';
 import { createLocalTranslator } from './local-translation.mjs';
 import { detectPdfLayout } from './layout-model.mjs';
 import { createUpdateChecker, selectUpdateAsset } from './app-updates.mjs';
+import { PdfiumPool } from './pdfium-worker-pool.mjs';
 
 const origin = 'litreader://app';
 const isMac = process.platform === 'darwin';
+const pdfiumDev = !app.isPackaged && ((process.platform === 'win32' && process.arch === 'x64') || isMac);
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
 const preload = fileURLToPath(new URL('./preload.cjs', import.meta.url));
 const appIcon = fileURLToPath(new URL('../assets/coreader-cr.png', import.meta.url));
@@ -42,12 +41,39 @@ const defaultAlbumDir = app.isPackaged
 const requestIdPattern = /^[a-f0-9-]{36}$/i;
 let mainWindow;
 let library;
-let chatgpt;
+let modelCenter;
 let bingWallpaper;
 const jobs = new Map();
 const appLifetime = new AbortController();
 const execFileAsync = promisify(execFile);
 let updateDownloadController = null;
+let pdfiumSession;
+
+function closePdfium(token = pdfiumSession?.token) {
+  if (!pdfiumSession || pdfiumSession.token !== token) return;
+  pdfiumSession.pool.close();
+  pdfiumSession = undefined;
+}
+
+function openPdfium(paperId) {
+  if (!pdfiumDev || typeof paperId !== 'string' || !library.find(paperId)) {
+    throw new Error('PDFium 无法打开此论文');
+  }
+  closePdfium();
+  const binary = isMac ? 'coreader-pdf-worker' : 'coreader-pdf-worker.exe';
+  const nativeLibrary = isMac ? 'lib/libpdfium.dylib' : 'bin/pdfium.dll';
+  const token = randomUUID();
+  const pool = new PdfiumPool({
+    slots: 1,
+    executable: process.env.COREADER_PDFIUM_WORKER
+      || fileURLToPath(new URL('../crates/coreader-pdf/target/release/' + binary, import.meta.url)),
+    library: process.env.COREADER_PDFIUM_LIBRARY
+      || fileURLToPath(new URL('../node_modules/.coreader-pdfium-tools/' + nativeLibrary, import.meta.url)),
+    document: library.pathFor(paperId),
+  });
+  pdfiumSession = { token, pool, requests: new Map() };
+  return token;
+}
 const translationBundle = app.isPackaged ? join(process.resourcesPath, 'haidass')
   : fileURLToPath(new URL('../release/runtime/haidass/', import.meta.url));
 const offlineTranslators = new Map(Object.keys(localTranslationModels).map((id) =>
@@ -56,12 +82,6 @@ const offlineTranslators = new Map(Object.keys(localTranslationModels).map((id) 
 const activeResearch = new Set();
 const activeAgentPapers = new Set();
 const connectionProviders = Object.keys(connectionNames);
-const apiProviders = [...Object.keys(apiModelEndpoints), 'compatible'];
-const balanceReaders = { deepseek: readDeepSeekBalance, kimi: readKimiBalance };
-const balances = new Map();
-let claudeLimits;
-const modelDirectories = new Map();
-const directoryLifetimeMs = 5 * 60 * 1000;
 const startupStatus = process.env.ENGLISH_LIT_READER_STARTUP_STATUS;
 
 function reportStartup(status) {
@@ -95,8 +115,6 @@ if (!dataOverride && !existsSync(profile)) {
 }
 mkdirSync(profile, { recursive: true });
 app.setPath('userData', profile);
-const kimiCode = createKimiCode({ home: join(profile, 'kimi-code'), signal: appLifetime.signal,
-  openBrowser: (url) => shell.openExternal(url) });
 app.setName('CoReader');
 const ownsApp = app.requestSingleInstanceLock();
 if (!ownsApp) {
@@ -123,58 +141,10 @@ function softwareRendering() {
     || /software/.test(app.getGPUFeatureStatus().gpu_compositing ?? '');
 }
 
-function currentConfig() {
-  const config = library.getSetting('model', defaultModel);
-  return connectionProviders.includes(config.provider) ? config : defaultModel;
-}
-
-function providerConfig(provider) {
-  const current = currentConfig();
-  if (!provider) return current;
-  const saved = library.getSetting('model-' + provider, null);
-  if (saved) return saved;
-  if (provider === current.provider) return current;
-  const endpoint = apiModelEndpoints[provider] || (provider === 'chatgpt' ? 'https://api.openai.com/v1' : '');
-  return { provider, endpoint, model: '', effort: 'default', images: 'auto' };
-}
-
-function hasConnection(provider) {
-  if (provider === 'chatgpt') {
-    try { return chatgpt.status().connected; }
-    catch { return false; }
-  }
-  const profile = providerConfig(provider);
-  if (provider === 'workbuddy') return library.getSetting('workbuddy-connected', Boolean(profile.model));
-  if (provider === 'kimi-code') return library.getSetting('kimi-code-connected', false);
-  if (provider === 'compatible') return Boolean(profile.endpoint);
-  return apiProviders.includes(provider) && Boolean(profile.secret);
-}
-
-function translationPreference() {
-  const saved = library.getSetting('translation-routing', null)
-    || { mode: library.getSetting('translation-mode', 'local') === 'configured' ? 'configured' : 'local' };
-  if (saved.mode === 'separate' && connectionProviders.includes(saved.provider) && hasConnection(saved.provider)) return saved;
-  if (saved.mode === 'configured' && currentConfig().model && hasConnection(currentConfig().provider)) return saved;
-  const model = saved.mode === 'local' && offlineTranslators.has(saved.model) ? saved.model : defaultLocalTranslationModel;
-  return { mode: 'local', model };
-}
-
-async function translateOffline(text, selection, signal) {
+async function translateOffline(text, selection, signal, parallel = false) {
   const model = selection.model;
-  const translated = await offlineTranslators.get(model)(text, signal);
+  const translated = await offlineTranslators.get(model)(text, signal, parallel);
   return { text: translated, model: localTranslationModels[model].label, provider: 'local' };
-}
-
-function translateWithConfiguredProfile() {
-  const preference = translationPreference();
-  if (preference.mode !== 'separate') return currentConfig();
-  return { ...providerConfig(preference.provider), model: preference.model,
-    label: preference.label, contextWindow: preference.contextWindow, effort: preference.effort };
-}
-
-function publicConfig() {
-  const { secret, ...config } = currentConfig();
-  return { ...config, translation: translationPreference(), hasOpenAlexKey: Boolean(library.getSetting('openalex', '')) };
 }
 
 function protect(value) {
@@ -182,221 +152,8 @@ function protect(value) {
   return safeStorage.encryptString(value).toString('base64');
 }
 
-function checkKey(value) {
-  const key = typeof value === 'string' ? value.trim() : '';
-  if (key.length > 4096 || /[\r\n]/.test(key)) throw new Error('API Key 格式无效。');
-  return key;
-}
-
-function savedKey(previous = currentConfig()) {
-  if (!previous.secret) return '';
-  try {
-    return safeStorage.decryptString(Buffer.from(previous.secret, 'base64'));
-  } catch {
-    throw new Error('本机无法解密已保存的 API Key，请重新填写。');
-  }
-}
-
-function requireKey(config, key) {
-  if (config.provider !== 'compatible' && apiProviders.includes(config.provider) && !key) throw new Error('请先在账号连接卡片中配置服务商 API Key。');
-}
-
-async function discoverModels(input) {
-  const { provider } = input;
-  if (!connectionProviders.includes(provider)) throw new Error('请选择服务商。');
-  const stored = providerConfig(provider);
-  const endpoint = input.endpoint ?? stored.endpoint;
-  let scope = '';
-  let accountName = '';
-  let list;
-  if (provider === 'chatgpt') {
-    const account = chatgpt.status();
-    if (!account.connected) throw new Error('登录并授权后可检测账号模型。');
-    scope = account.active;
-    list = () => chatgpt.models();
-  } else if (provider === 'kimi-code') {
-    list = () => kimiCode.models({ refresh: input.refresh });
-  } else if (provider === 'workbuddy') {
-    const command = await locateCodeBuddy();
-    if (!command) throw new Error('安装官方 CodeBuddy CLI 后可读取可用模型。');
-    list = async () => {
-      const result = await readCodeBuddyModels({ command, workDir: join(app.getPath('userData'), 'codebuddy-runner'),
-        signal: appLifetime.signal });
-      accountName = result.accountName || '';
-      return result.models;
-    };
-  } else {
-    const key = input.key ?? savedKey(stored);
-    requireKey(stored, key);
-    const verified = !input.endpoint && input.key === undefined && ['glm', 'doubao', 'compatible'].includes(provider)
-      ? normalizeModelDirectory([{ id: stored.verifiedModel }], provider) : [];
-    if (verified.length && provider !== 'glm') return { models: verified };
-    scope = createHash('sha256').update(key).digest('hex');
-    list = async () => {
-      try {
-        const result = await fetchApiModelDirectory(provider, endpoint, key, {
-          signal: appLifetime.signal, ...(provider === 'claude' ? { fetcher: fetchThroughSystem } : {}),
-        });
-        return [...result, ...verified.filter(({ id }) => !result.some((entry) => entry.id === id))];
-      } catch (error) {
-        if (verified.length && error.code === 'NO_MODEL_CATALOG') return verified;
-        throw error;
-      }
-    };
-  }
-  const cacheKey = JSON.stringify([provider, endpoint, scope, stored.verifiedModel]);
-  const cached = modelDirectories.get(cacheKey);
-  if (!input.refresh && cached && Date.now() < cached.until) return cached.result;
-  const entry = { until: Date.now() + directoryLifetimeMs, result: null };
-  entry.result = Promise.resolve().then(list).then((models) => ({ models, ...(accountName ? { accountName } : {}) })).catch((error) => {
-    if (modelDirectories.get(cacheKey) === entry) modelDirectories.delete(cacheKey);
-    throw error;
-  });
-  modelDirectories.set(cacheKey, entry);
-  if (modelDirectories.size > 32) modelDirectories.delete(modelDirectories.keys().next().value);
-  return entry.result;
-}
-
-async function modelConnection(provider, refresh = false) {
-  if (!connectionProviders.includes(provider)) throw new Error('请选择服务商。');
-  if (!hasConnection(provider)) return { provider, connected: false, models: [] };
-  const profile = providerConfig(provider);
-  const details = provider === 'compatible' ? { endpoint: profile.endpoint, verifiedModel: profile.verifiedModel } : {};
-  try {
-    const { models, accountName } = await discoverModels({ provider, refresh });
-    return { provider, connected: true, models, accountName, ...details };
-  } catch (error) {
-    return { provider, connected: true, models: [], problem: error.message, ...details };
-  }
-}
-
-async function verifyApiModel(provider, credential, id, endpoint) {
-  const models = normalizeModelDirectory([{ id }], provider);
-  if (!models.length) throw new Error(provider === 'doubao'
-    ? '请输入火山方舟的 Model ID 或推理接入点 ID。' : '请输入有效的模型 ID。');
-  const effort = availableEfforts(provider, id, models[0]).ids.includes('low') ? 'low' : 'default';
-  const config = modelSelection({ provider, model: id, effort, endpoint });
-  const signal = AbortSignal.any([appLifetime.signal, AbortSignal.timeout(45000)]);
-  await complete(config, credential, makeMessages('test'), { signal, maxTokens: 1024 });
-  return { models, verifiedModel: id };
-}
-
-async function updateConnection(provider, { key, model, endpoint, disconnect } = {}) {
-  if (provider !== 'workbuddy' && !apiProviders.includes(provider) && !(provider === 'kimi-code' && disconnect === true)) {
-    throw new Error('请选择可配置的账号。');
-  }
-  if (disconnect) {
-    if (provider === 'kimi-code') {
-      await kimiCode.disconnect();
-      clearKimiCodeDirectory();
-    }
-    const settings = ['workbuddy', 'kimi-code'].includes(provider) ? { [provider + '-connected']: false }
-      : { ['model-' + provider]: { ...providerConfig(provider), secret: '', verifiedModel: '',
-        ...(provider === 'compatible' ? { endpoint: '' } : {}) } };
-    const current = currentConfig();
-    if (current.provider === provider) settings.model = defaultModel;
-    const translation = translationPreference();
-    if (translation.provider === provider || (translation.mode === 'configured' && current.provider === provider)) {
-      settings['translation-routing'] = { mode: 'local' };
-    }
-    library.setSettings(settings);
-    return { provider, connected: false, models: [] };
-  }
-  const credential = provider === 'workbuddy' ? undefined : checkKey(key);
-  requireKey({ provider }, credential);
-  const customEndpoint = provider === 'compatible' ? normalizeApiEndpoint(endpoint) : undefined;
-  const supportsModelId = provider === 'glm' || provider === 'doubao' || provider === 'compatible';
-  const requestedModel = supportsModelId && typeof model === 'string' ? model.trim() : '';
-  let result;
-  if (requestedModel) result = await verifyApiModel(provider, credential, requestedModel, customEndpoint);
-  else {
-    try {
-      result = await discoverModels({ provider, key: credential, endpoint: customEndpoint, refresh: true });
-    } catch (error) {
-      if (error.code !== 'NO_MODEL_CATALOG' || !supportsModelId) throw error;
-      if (provider === 'doubao') throw new Error('方舟模型目录暂不可用，请填写 Model ID 或推理接入点 ID。');
-      if (provider === 'compatible') throw new Error('该接口未提供模型目录，请填写模型 ID。');
-    }
-    if (provider === 'glm' && !result?.models.length) result = await verifyApiModel(provider, credential, 'glm-5.3-flash');
-  }
-  if (!result?.models.length && provider === 'compatible') throw new Error('该接口未返回可用模型，请填写模型 ID。');
-  if (!result.models.length) throw new Error(provider === 'doubao'
-    ? '方舟未返回可用的豆包模型，请填写已开通的 Model ID 或推理接入点 ID。' : '该账号没有返回可用的文本模型。');
-  if (provider === 'workbuddy') {
-    library.setSetting('workbuddy-connected', true);
-  } else {
-    const secret = credential ? protect(credential) : '';
-    const credentials = { secret, ...(supportsModelId ? { verifiedModel: result.verifiedModel || '' } : {}),
-      ...(customEndpoint ? { endpoint: customEndpoint } : {}) };
-    const settings = { ['model-' + provider]: { ...providerConfig(provider), ...credentials } };
-    const current = currentConfig();
-    if (current.provider === provider) settings.model = { ...current, ...credentials };
-    library.setSettings(settings);
-  }
-  return { provider, connected: true, ...result, ...(customEndpoint ? { endpoint: customEndpoint } : {}) };
-}
-
-async function connectionUsage(provider, refresh) {
-  if (provider !== 'claude' && !Object.hasOwn(balanceReaders, provider)) return null;
-  if (!hasConnection(provider)) return null;
-  const secret = providerConfig(provider).secret;
-  const key = savedKey(providerConfig(provider));
-  const scope = createHash('sha256').update(key).digest('hex');
-  if (provider === 'claude') return claudeLimits?.scope === scope ? claudeLimits.data : null;
-  let entry = balances.get(provider);
-  if (entry?.scope !== scope || (!refresh && entry.until < Date.now()) || refresh) {
-    entry = { scope, until: Date.now() + 60000, pending: balanceReaders[provider](key, { signal: appLifetime.signal }) };
-    balances.set(provider, entry);
-  }
-  try {
-    const data = await entry.pending;
-    return providerConfig(provider).secret === secret ? data : null;
-  } catch (error) {
-    if (balances.get(provider) === entry) balances.delete(provider);
-    throw error;
-  }
-}
-
 function fetchThroughSystem(address, options) {
   return net.fetch(address, { ...options, credentials: 'omit' });
-}
-
-async function getCredential(config, key) {
-  const active = config.provider === 'chatgpt' ? chatgpt.status().active : null;
-  await availableModel(config.provider, config.model);
-  if (config.provider === 'chatgpt') {
-    const token = await chatgpt.token();
-    if (chatgpt.status().active !== active) throw new Error('ChatGPT 账号已切换，请重试。');
-    return token;
-  }
-  if (config.provider === 'compatible') {
-    const profile = providerConfig('compatible');
-    if (config.endpoint !== profile.endpoint) throw new Error('自定义 API 地址已更改，请重试。');
-    return savedKey(profile);
-  }
-  requireKey(config, key);
-  return key;
-}
-
-function completeModel(config, key, messages, options) {
-  if (config.provider === 'kimi-code') return kimiCode.complete(config, messages, options);
-  if (config.provider === 'workbuddy') {
-    const signal = AbortSignal.any([appLifetime.signal, ...(options?.signal ? [options.signal] : [])]);
-    return runCodeBuddy(config, messages, { ...options, signal, workDir: join(app.getPath('userData'), 'codebuddy-runner') });
-  }
-  if (config.provider === 'claude') {
-    const scope = createHash('sha256').update(key).digest('hex');
-    return complete(config, key, messages, { ...options, fetcher: fetchThroughSystem, onHeaders(headers) {
-      const data = claudeRateLimits(headers);
-      if (data) claudeLimits = { scope, data };
-    } });
-  }
-  return complete(config, key, messages, config.provider === 'chatgpt' ? { ...options, fetcher: fetchThroughSystem } : options);
-}
-
-function signalMessage(signal, failure) {
-  if (!signal.aborted) return failure?.message || '模型请求失败。';
-  return signal.reason?.name === 'TimeoutError' ? '模型请求超时，可稍后重试。' : '已取消生成。';
 }
 
 function rangeFor(value, size) {
@@ -655,14 +412,14 @@ async function runResearch(event, input) {
     if (!event.sender.isDestroyed()) event.sender.send('research:progress', { paper, request, operation, message, references });
   };
   try {
-    const config = modelSelection(currentConfig());
-    const sourceKey = savedKey();
+    const config = modelSelection(modelCenter.currentConfig());
+    const sourceKey = modelCenter.savedKey();
     // Reuse the same credential identity for all calls in this task.
-    const key = await getCredential(config, sourceKey);
+    const key = await modelCenter.getCredential(config, sourceKey);
     let actual = '';
     const modelCall = (system, user, options) => {
       signal.throwIfAborted();
-      return completeModel(config, key, [{ role: 'system', content: system }, { role: 'user', content: user }], {
+      return modelCenter.completeModel(config, key, [{ role: 'system', content: system }, { role: 'user', content: user }], {
         ...options, onModel: (value) => { if (typeof value === 'string') actual = value.slice(0, 150); },
       });
     };
@@ -718,35 +475,6 @@ async function runResearch(event, input) {
   }
 }
 
-function legacyMetadata(value) {
-  if (!value) return null;
-  const model = value.actualModel || value.modelId || value.model;
-  return { provider: value.provider, model, modelName: value.model || model,
-    reasoningEffort: value.effort === 'default' ? '' : value.effort, followDefault: value.effort === 'default',
-    generatedAt: value.finishedAt };
-}
-
-function readerData(id) {
-  const records = library.records(id);
-  const research = library.research(id);
-  const summary = research.summary;
-  return {
-    marks: records.marks.map((item) => ({ ...item, text: item.quote, hl: item.kind === 'highlight',
-      kind: item.kind === 'highlight' ? 'hl' : 'note' })),
-    terms: records.terms.map((item) => ({ id: item.key, term: item.term, body: item.body, error: item.error, surrounding: item.context })),
-    result: {
-      ...(summary ? {
-        summary: summary.text, summaryCoverage: { ...summary.coverage, failedChunks: summary.failedChunks, notes: summary.mode === 'notes' },
-        summaryMeta: legacyMetadata(summary.metadata),
-        summaryDetail: { format: 'detailed-markdown', mode: summary.mode, draft: summary.summaryDraft, error: summary.synthesisError },
-      } : {}),
-      references: research.references?.entries || [],
-    },
-    figures: research.figures.map((item) => ({ ...item, ...legacyMetadata(item.metadata) })),
-    ...library.readerData(id),
-  };
-}
-
 function lookupKey() {
   try {
     const encrypted = library.getSetting('openalex', '');
@@ -767,27 +495,31 @@ async function readerRequest(event, path, body) {
     const override = selectionTranslationModel(path, body);
     const translation = override?.provider === 'local'
       ? { mode: 'local', model: override.model }
-      : path === '/translate' && !override ? translationPreference() : null;
+      : path === '/translate' && !override ? modelCenter.translationPreference() : null;
     if (translation?.mode === 'local') {
+      if (body.parallelParts !== undefined) {
+        const { text, ...info } = await translateOffline(parallelTranslationSource(body.parallelParts), translation, signal, true);
+        return { ok: true, parts: readParallelTranslation(text), ...info };
+      }
       return { ok: true, ...await translateOffline(body.text, translation, signal) };
     }
     const separate = translation?.mode === 'separate';
     const requested = override || body;
     if (!separate && requested.provider && !connectionProviders.includes(requested.provider)) throw new Error('请重新选择可用模型。');
-    const provider = requested.provider || currentConfig().provider;
-    const stored = separate ? translateWithConfiguredProfile() : providerConfig(provider);
+    const provider = requested.provider || modelCenter.currentConfig().provider;
+    const stored = separate ? modelCenter.translateWithConfiguredProfile() : modelCenter.providerConfig(provider);
     const chosenModel = separate ? stored.model : requested.model || stored.model;
     const sameModel = chosenModel === stored.model;
-    const config = await configuredSelection({ provider: stored.provider, model: chosenModel,
+    const config = await modelCenter.configuredSelection({ provider: stored.provider, model: chosenModel,
       ...(sameModel ? { contextWindow: stored.contextWindow } : {}),
       effort: separate ? stored.effort : requested.reasoningEffort ?? (sameModel ? stored.effort : 'default') });
-    const credential = await getCredential(config, savedKey(stored));
+    const credential = await modelCenter.getCredential(config, modelCenter.savedKey(stored));
     if (path === '/figure' && (config.images === 'no'
       || (config.provider === 'deepseek' && config.images === 'auto' && !/^deepseek-(?:flash|v4(?:\.1)?-flash)/.test(config.model)))) {
       return { ok: false, code: 'figure-model' };
     }
     let actual = '';
-    const modelCall = (system, user, options) => completeModel(config, credential,
+    const modelCall = (system, user, options) => modelCenter.completeModel(config, credential,
       [{ role: 'system', content: system }, { role: 'user', content: user }], {
         ...options, signal: options?.signal || signal,
         onModel: (model) => { if (typeof model === 'string') actual = model.slice(0, 200); },
@@ -828,51 +560,12 @@ async function readerRequest(event, path, body) {
         defaultMaxTokens: config.provider === 'workbuddy' ? 8192 : 24576,
       },
     });
-    return translation && result.ok ? { ...result, ...metadata() } : result;
+    return (translation || override) && result.ok ? { ...result, ...metadata() } : result;
   } catch (error) {
     return { ok: false, error: signalMessage(signal, error) };
   } finally {
     jobs.delete(body.request);
   }
-}
-
-async function availableModel(provider, id) {
-  if (!connectionProviders.includes(provider) || !id) throw new Error('请在模型设置中选择可用模型。');
-  if (!hasConnection(provider)) throw new Error('请先在模型设置中连接 ' + connectionNames[provider] + '。');
-  const account = provider === 'chatgpt' ? chatgpt.status().active : null;
-  const { models } = await discoverModels({ provider });
-  if (provider === 'chatgpt' && chatgpt.status().active !== account) throw new Error('ChatGPT 账号已切换，请重新选择模型。');
-  if (!hasConnection(provider)) throw new Error('账号连接已更改，请重新选择模型。');
-  const model = models.find((entry) => entry.id === id)
-    || (provider === 'workbuddy' && id === 'default' ? models.find((entry) => entry.isDefault) : null);
-  if (!model) throw new Error('当前连接未提供所选模型，请重新选择。');
-  return model;
-}
-
-async function configuredSelection(input, advanced = false) {
-  const entry = await availableModel(input?.provider, input?.model);
-  const profile = providerConfig(input.provider);
-  const sameModel = profile.model === entry.id;
-  const contextWindow = advanced ? input.contextWindow || entry.contextWindow
-    : input.contextWindow || (sameModel ? profile.contextWindow : null) || entry.contextWindow;
-  const efforts = availableEfforts(input.provider, entry.id, entry);
-  const preference = advanced ? input.images : sameModel ? profile.images : 'auto';
-  const images = preference && preference !== 'auto' ? preference : entry.images || 'auto';
-  return modelSelection({ ...profile, model: entry.id, label: entry.label, contextWindow, images,
-    effort: efforts.ids.includes(input.effort) ? input.effort : 'default' });
-}
-
-async function validateTranslation(input, question) {
-  if (input?.mode === 'local') {
-    const model = input.model ?? defaultLocalTranslationModel;
-    if (!offlineTranslators.has(model)) throw new Error('请选择可用的离线翻译模型。');
-    return { mode: 'local', model };
-  }
-  if (input?.mode === 'configured' && question) return { mode: 'configured' };
-  if (input?.mode !== 'separate') throw new Error('请选择翻译模型。');
-  const model = await configuredSelection(input);
-  return { mode: 'separate', provider: model.provider, model: model.model,
-    label: model.label, effort: model.effort, contextWindow: model.contextWindow };
 }
 
 async function* pdfsInFolder(root, errors) {
@@ -891,25 +584,6 @@ async function* pdfsInFolder(root, errors) {
       else if (entry.isFile() && /\.pdf$/i.test(entry.name)) yield join(folder, entry.name);
     }
   }
-}
-
-function clearKimiCodeDirectory() {
-  for (const key of modelDirectories.keys()) {
-    if (key.startsWith('["kimi-code",')) modelDirectories.delete(key);
-  }
-}
-
-async function kimiCodeLogin(action) {
-  let result;
-  if (action === 'begin') result = await kimiCode.beginLogin();
-  else if (action === 'poll') result = await kimiCode.pollLogin();
-  else if (action === 'cancel') return kimiCode.cancelLogin();
-  else throw new Error('无效的 Kimi Code 授权操作。');
-  if (result.status === 'authenticated') {
-    clearKimiCodeDirectory();
-    library.setSetting('kimi-code-connected', true);
-  }
-  return result;
 }
 
 function attachActions() {
@@ -955,23 +629,48 @@ function attachActions() {
   registerHandler('paper:drop', (_event, file) => library.importFile(file));
   registerHandler('paper:recent', () => library.recent());
   registerHandler('paper:reopen', (_event, id) => library.reopen(id));
+  registerHandler('pdfium:open', (_event, id) => openPdfium(id));
+  registerHandler('pdfium:render', async (_event, token, requestId, bounds) => {
+    if (!pdfiumSession || token !== pdfiumSession.token) throw new Error('PDFium 会话已关闭');
+    const { pool, requests } = pdfiumSession;
+    if (!Number.isSafeInteger(requestId) || requestId < 1 || requests.has(requestId)) {
+      throw new Error('PDFium 请求编号无效');
+    }
+    const controller = new AbortController();
+    requests.set(requestId, controller);
+    try {
+      return await pool.render(bounds, { signal: controller.signal });
+    } finally {
+      requests.delete(requestId);
+    }
+  });
+  registerHandler('pdfium:cancel', (_event, token, requestId) => {
+    if (pdfiumSession && pdfiumSession.token === token) pdfiumSession.requests.get(requestId)?.abort();
+  });
+  registerHandler('pdfium:close', (_event, token) => {
+    if (typeof token === 'string') closePdfium(token);
+  });
   registerHandler('paper:position', (_event, id, page, zoom, pageCount) => library.position(id, page, zoom, pageCount));
   registerHandler('paper:readPages', (_event, id, pages) => library.markPagesRead(id, pages));
   registerHandler('paper:page-count', (_event, id, count) => library.savePaperPageCount(id, count));
   registerHandler('paper:index', (_event, id, count, details) => library.indexPaper(id, count, details));
   registerHandler('paper:records', (_event, id) => library.records(id));
-  registerHandler('reader:data', (_event, id) => readerData(id));
+  registerHandler('reader:data', (_event, id) => readerSnapshot(library, id));
   registerHandler('reader:save', (_event, id, kind, value) => library.saveReaderData(id, kind, value));
   registerHandler('reader:request', readerRequest);
   registerHandler('parallel:layout', (_event, pixels) => detectPdfLayout(pixels, app.isPackaged));
   registerHandler('parallel:page', (_event, paper, page) => library.parallelPage(paper, page));
   registerHandler('parallel:save', (_event, paper, page, entry) => library.saveParallelBlock(paper, page, entry));
+  registerHandler('parallel:edits', (_event, paper) => library.parallelEdits(paper));
+  registerHandler('parallel:edit', (_event, paper, action, entry) => library.editParallel(paper, action, entry));
   registerHandler('agent:history', (_event, paper) => library.agentHistory(paper));
   registerHandler('note:list', (_event, paper) => library.listNotes(paper));
   registerHandler('note:get', (_event, id) => library.getNote(id));
   registerHandler('note:create', (_event, paper) => library.createNote(paper));
   registerHandler('note:save', (_event, id, input) => library.saveNote(id, input));
-  registerHandler('note:export', async (_event, title, markdown) => {
+  registerHandler('note:image-add', (_event, note, encoded) => library.addNoteImage(note, encoded));
+  registerHandler('note:image-data', (_event, note, id) => library.noteImageData(note, id));
+  registerHandler('note:export', async (_event, title, markdown, note) => {
     if (typeof title !== 'string' || title.length > 200
       || typeof markdown !== 'string' || !markdown || Buffer.byteLength(markdown) > 8_000_000) {
       throw new Error('无法导出这条笔记。');
@@ -985,6 +684,20 @@ function attachActions() {
       filters: [{ name: 'Markdown', extensions: ['md'] }],
     });
     if (result.canceled || !result.filePath) return false;
+    const images = note ? library.noteExportImages(note) : [];
+    if (images.length) {
+      const parent = await realpath(dirname(result.filePath));
+      const assets = join(parent, 'note-assets');
+      await mkdir(assets, { recursive: true });
+      if (await realpath(assets) !== assets) throw new Error('笔记图片导出目录无效。');
+      for (const { id, bytes } of images) {
+        const destination = join(assets, id);
+        try { await writeFile(destination, bytes, { flag: 'wx' }); }
+        catch (error) {
+          if (error.code !== 'EEXIST' || !(await readFile(destination)).equals(bytes)) throw error;
+        }
+      }
+    }
     await writeFile(result.filePath, markdown, 'utf8');
     return true;
   });
@@ -994,17 +707,18 @@ function attachActions() {
   registerHandler('mark:edit', (_event, id, key, body) => library.updateMark(id, key, body));
   registerHandler('mark:delete', (_event, id, key) => library.deleteMark(id, key));
   registerHandler('term:delete', (_event, id, key) => library.deleteTerm(id, key));
-  registerHandler('model:get', () => publicConfig());
-  registerHandler('model:connections', () => Promise.all(connectionProviders.map((provider) => modelConnection(provider))));
-  registerHandler('model:connection', (_event, provider, refresh) => modelConnection(provider, refresh === true));
-  registerHandler('model:connection-update', (_event, provider, input) => updateConnection(provider, input));
-  registerHandler('model:usage', (_event, provider, refresh) => connectionUsage(provider, refresh === true));
-  registerHandler('kimi-code:login', (_event, action) => kimiCodeLogin(action));
-  registerHandler('chatgpt:status', () => chatgpt.status());
-  registerHandler('chatgpt:login', (_event, account) => chatgpt.signIn(account));
-  registerHandler('chatgpt:select', (_event, account) => chatgpt.select(account));
-  registerHandler('chatgpt:cancel', () => chatgpt.cancel());
-  registerHandler('chatgpt:logout', () => chatgpt.signOut());
+  registerHandler('model:get', () => modelCenter.publicConfig());
+  registerHandler('model:save-parallel', (_event, input) => modelCenter.saveParallelModel(input));
+  registerHandler('model:connections', () => modelCenter.allConnections());
+  registerHandler('model:connection', (_event, provider, refresh) => modelCenter.modelConnection(provider, refresh === true));
+  registerHandler('model:connection-update', (_event, provider, input) => modelCenter.updateConnection(provider, input));
+  registerHandler('model:usage', (_event, provider, refresh) => modelCenter.connectionUsage(provider, refresh === true));
+  registerHandler('kimi-code:login', (_event, action) => modelCenter.kimiCodeLogin(action));
+  registerHandler('chatgpt:status', () => modelCenter.chatgpt.status());
+  registerHandler('chatgpt:login', (_event, account) => modelCenter.chatgpt.signIn(account));
+  registerHandler('chatgpt:select', (_event, account) => modelCenter.chatgpt.select(account));
+  registerHandler('chatgpt:cancel', () => modelCenter.chatgpt.cancel());
+  registerHandler('chatgpt:logout', () => modelCenter.chatgpt.signOut());
   registerHandler('link:open', (_event, address) => {
     if (typeof address !== 'string' || !/^https?:\/\//i.test(address)) throw new Error('无效的文献地址。');
     const link = new URL(address);
@@ -1017,35 +731,8 @@ function attachActions() {
     return library.research(paper).figures;
   });
   registerHandler('research:run', runResearch);
-  registerHandler('model:save', async (_event, input) => {
-    const question = input.question ? await configuredSelection(input.question, true) : null;
-    const translation = await validateTranslation(input.translation, question);
-    const openAlexKey = checkKey(input.openAlexKey);
-    const settings = { 'translation-routing': translation };
-    if (question) {
-      const saved = providerConfig(question.provider);
-      const profile = { ...question, secret: saved.secret || '',
-        ...(saved.verifiedModel ? { verifiedModel: saved.verifiedModel } : {}) };
-      settings['model-' + question.provider] = profile;
-      settings.model = profile;
-    } else {
-      settings.model = defaultModel;
-    }
-    if (openAlexKey || input.clearOpenAlex) settings.openalex = openAlexKey ? protect(openAlexKey) : '';
-    library.setSettings(settings);
-    return publicConfig();
-  });
-  registerHandler('model:test', async (_event, input) => {
-    const config = await configuredSelection(input, true);
-    const key = await getCredential(config, savedKey(providerConfig(config.provider)));
-    const signal = AbortSignal.timeout(30000);
-    try {
-      await completeModel(config, key, makeMessages('test'), { signal, maxTokens: config.effort === 'default' ? 1024 : 4096 });
-    } catch (failure) {
-      throw new Error(signalMessage(signal, failure));
-    }
-    return true;
-  });
+  registerHandler('model:save', (_event, input) => modelCenter.saveModel(input));
+  registerHandler('model:test', (_event, input) => modelCenter.testModel(input));
   registerHandler('job:start', async (event, input) => {
     const { paper, request, operation } = input ?? {};
     if (!requestIdPattern.test(request) || jobs.has(request) || !library.find(paper)
@@ -1063,15 +750,15 @@ function attachActions() {
     let error = '';
     let lastProgress = 0;
     try {
-      const translation = isTerm ? null : translationPreference();
+      const translation = isTerm ? null : modelCenter.translationPreference();
       if (translation?.mode === 'local') {
         const { text } = await translateOffline(source, translation, signal);
         return { body: text };
       }
-      const profile = isTerm ? currentConfig() : translateWithConfiguredProfile();
+      const profile = isTerm ? modelCenter.currentConfig() : modelCenter.translateWithConfiguredProfile();
       const config = modelSelection(profile);
-      const key = await getCredential(config, savedKey(profile));
-      body = await completeModel(config, key, makeMessages(operation, source, context), {
+      const key = await modelCenter.getCredential(config, modelCenter.savedKey(profile));
+      body = await modelCenter.completeModel(config, key, makeMessages(operation, source, context), {
         signal,
         onText: isTerm ? undefined : (output) => {
           const now = Date.now();
@@ -1397,7 +1084,10 @@ function createWindow() {
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b2028' : '#f4f6f9',
     ...(isMac ? { titleBarStyle: 'hidden', trafficLightPosition: { x: 14, y: 14 } } : { autoHideMenuBar: true }),
     show: process.env.ENGLISH_LIT_READER_HIDDEN !== '1',
-    webPreferences: { preload, nodeIntegration: false, contextIsolation: true, sandbox: true },
+    webPreferences: {
+      preload, nodeIntegration: false, contextIsolation: true, sandbox: true,
+      additionalArguments: pdfiumDev ? ['--coreader-dev-pdfium'] : [],
+    },
   });
   const window = mainWindow;
   window.on('enter-full-screen', () => window.webContents.send('window:fullscreen-changed', true));
@@ -1415,7 +1105,10 @@ function createWindow() {
   }
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
-  mainWindow.on('closed', () => { mainWindow = undefined; });
+  mainWindow.webContents.on('did-start-navigation', (event) => {
+    if (event.isMainFrame && !event.isSameDocument) closePdfium();
+  });
+  mainWindow.on('closed', () => { closePdfium(); mainWindow = undefined; });
   return mainWindow.loadURL(origin + '/');
 }
 
@@ -1470,14 +1163,15 @@ if (ownsApp) {
   app.whenReady().then(async () => {
     library = openLibrary(app.getPath('userData'));
     await ensureSamplePaper();
-    chatgpt = createChatGPTAuth({
-      fetcher: fetchThroughSystem,
-      read() {
-        const value = library.getSetting('chatgpt', '');
-        return value ? JSON.parse(safeStorage.decryptString(Buffer.from(value, 'base64'))) : null;
-      },
-      write(value) { library.setSetting('chatgpt', protect(JSON.stringify(value))); },
+    modelCenter = createModelCenterService({
+      library,
+      dataDir: app.getPath('userData'),
+      signal: appLifetime.signal,
+      offlineTranslators,
+      protect,
+      unprotect: (value) => safeStorage.decryptString(Buffer.from(value, 'base64')),
       openBrowser: (url) => shell.openExternal(url),
+      fetcher: fetchThroughSystem,
     });
     bingWallpaper = createBingWallpaper({
       cacheDir: join(app.getPath('userData'), 'bing-wallpaper'),
@@ -1495,8 +1189,9 @@ if (ownsApp) {
     if (!isMac) app.quit();
   });
   app.on('before-quit', () => {
+    closePdfium();
     appLifetime.abort();
-    chatgpt?.cancel();
+    modelCenter?.dispose();
     for (const controller of jobs.values()) controller.abort();
   });
 }

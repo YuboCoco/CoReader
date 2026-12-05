@@ -9,6 +9,10 @@
   "license": "MIT",
   "scripts": {
     "dev": "vite build && electron .",
+    "dev:pdfium": "electron prototypes/pdfium",
+    "prepare:pdfium": "node prototypes/pdfium/prepare.mjs",
+    "build:tauri-preview": "vite build --config prototypes/tauri-reader/vite.config.mjs --configLoader runner",
+    "dev:tauri-preview": "node prototypes/tauri-reader/launch.mjs",
     "build": "vite build --configLoader runner",
     "test": "node --test",
     "prepare:layout:win": "node scripts/prepare-layout.mjs",

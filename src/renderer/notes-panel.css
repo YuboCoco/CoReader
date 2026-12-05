@@ -464,3 +464,8 @@ html:root .elr-notes-format-group button:not(.elr-notes-popover *, .elr-notes-pi
   .elr-notes button:is([aria-current="true"], [aria-pressed="true"]) { border-color: Highlight; }
   .elr-notes :is(button, .elr-notes-title):focus-visible { outline: 2px solid Highlight; }
 }
+.elr-note-image { margin: .8em 0; }
+.elr-note-image img { display: block; max-width: 100%; height: auto; border-radius: 8px; }
+.elr-notes-content .tiptap a { color: var(--dsw-alias-brand-primary); text-decoration: underline; }
+.elr-note-link-form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 12px; }
+.elr-note-link-form input { flex: 1 1 160px; min-width: 0; }

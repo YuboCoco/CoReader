@@ -1,0 +1,438 @@
+use std::collections::BTreeSet;
+use std::env;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const MAGIC: &[u8; 16] = b"COREADER_SFX_V1\0";
+
+fn default_install_dir() -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join("Programs")
+        .join("CoReader Rust Test")
+}
+
+fn read_u32_le(r: &mut impl Read) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)
+        .map_err(|e| format!("读取安装包头失败: {e}"))?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64_le(r: &mut impl Read) -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)
+        .map_err(|e| format!("读取安装包头失败: {e}"))?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_payload_info(exe: &Path) -> Result<(File, u64, String), String> {
+    let mut file = File::open(exe).map_err(|e| format!("无法打开安装包: {e}"))?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len < 24 {
+        return Err("安装包格式无效（缺少尾标）。".into());
+    }
+    file.seek(SeekFrom::Start(len - 24))
+        .map_err(|e| e.to_string())?;
+    let payload_offset = read_u64_le(&mut file)?;
+    let mut magic = [0u8; 16];
+    file.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if &magic != MAGIC || payload_offset >= len - 24 {
+        return Err("安装包校验尾标无效。".into());
+    }
+    file.seek(SeekFrom::Start(payload_offset))
+        .map_err(|e| e.to_string())?;
+    let ver_len = read_u32_le(&mut file)? as usize;
+    let mut ver_bytes = vec![0u8; ver_len];
+    file.read_exact(&mut ver_bytes)
+        .map_err(|e| e.to_string())?;
+    let version = String::from_utf8(ver_bytes).map_err(|_| "版本号编码无效。")?;
+    Ok((file, payload_offset, version))
+}
+
+fn replace_file_from_stage(staged: &Path, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;
+    }
+    // Try opening dest for write first to fail fast on locked files without losing existing file
+    if dest.exists() {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(dest)
+            .map_err(|e| format!("目标文件被占用或拒绝访问 {}: {e}", dest.display()))?;
+        fs::remove_file(dest)
+            .map_err(|e| format!("无法替换目标文件 {}: {e}", dest.display()))?;
+    }
+    fs::rename(staged, dest)
+        .or_else(|_| {
+            fs::copy(staged, dest)?;
+            let _ = fs::remove_file(staged);
+            Ok::<(), std::io::Error>(())
+        })
+        .map_err(|e| format!("替换文件 {} 失败: {e}", dest.display()))
+}
+
+fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid: Option<u32>) -> Result<(), String> {
+    if let Some(pid) = wait_pid {
+        // Wait briefly for the launching app process to exit before replacing files
+        for _ in 0..40 {
+            let status = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output();
+            if let Ok(out) = status {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if !text.contains(&pid.to_string()) {
+                    break;
+                }
+            } else {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    let (mut file, _, version) = read_payload_info(exe)?;
+    let count = read_u32_le(&mut file)?;
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("无法创建安装目录 {}: {e}", target_dir.display()))?;
+
+    let pid = std::process::id();
+    let stage_dir = target_dir.join(format!(".coreader-stage-{pid}"));
+    let rollback_dir = target_dir.join(format!(".coreader-rollback-{pid}"));
+    let _ = fs::remove_dir_all(&stage_dir);
+    let _ = fs::remove_dir_all(&rollback_dir);
+    fs::create_dir_all(&stage_dir).map_err(|e| format!("无法创建暂存目录: {e}"))?;
+
+    // Phase 1: Extract all files to staging directory first
+    let mut staged_files: Vec<String> = Vec::with_capacity(count as usize);
+    let mut buf = vec![0u8; 256 * 1024];
+    let extract_res = (|| -> Result<(), String> {
+        for _ in 0..count {
+            let path_len = read_u32_le(&mut file)? as usize;
+            let mut path_bytes = vec![0u8; path_len];
+            file.read_exact(&mut path_bytes)
+                .map_err(|e| e.to_string())?;
+            let rel = String::from_utf8(path_bytes).map_err(|_| "归档路径编码无效。")?;
+            if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
+                return Err(format!("非法安装路径: {rel}"));
+            }
+            let file_size = read_u64_le(&mut file)?;
+            let staged_path = stage_dir.join(&rel);
+            if let Some(parent) = staged_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("无法创建暂存目录: {e}"))?;
+            }
+            let mut out = File::create(&staged_path)
+                .map_err(|e| format!("无法写入暂存文件 {}: {e}", staged_path.display()))?;
+            let mut remaining = file_size;
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..to_read])
+                    .map_err(|e| format!("读取归档内容失败: {e}"))?;
+                out.write_all(&buf[..to_read])
+                    .map_err(|e| format!("写入暂存文件失败: {e}"))?;
+                remaining -= to_read as u64;
+            }
+            out.flush().map_err(|e| e.to_string())?;
+            staged_files.push(rel);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
+    // Write install-manifest.txt into stage_dir so its commit is governed by the EXACT same
+    // atomic backup + rollback transaction as every other installed file!
+    let staged_manifest = stage_dir.join("install-manifest.txt");
+    {
+        let mut mf = File::create(&staged_manifest)
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&stage_dir);
+                format!("无法生成暂存安装清单: {e}")
+            })?;
+        for rel in &staged_files {
+            if let Err(e) = writeln!(mf, "{rel}") {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(format!("无法写入暂存安装清单: {e}"));
+            }
+        }
+    }
+    let mut commit_files = staged_files.clone();
+    commit_files.push("install-manifest.txt".to_string());
+
+    // Phase 2: Back up all existing target files (including install-manifest.txt) that will be replaced
+    fs::create_dir_all(&rollback_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(&stage_dir);
+        format!("无法创建回滚备份目录: {e}")
+    })?;
+    let mut backed_up: Vec<String> = Vec::new();
+    let backup_res = (|| -> Result<(), String> {
+        for rel in &commit_files {
+            let existing = target_dir.join(rel);
+            if existing.is_file() {
+                let bak = rollback_dir.join(rel);
+                if let Some(parent) = bak.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("无法创建备份子目录: {e}"))?;
+                }
+                fs::copy(&existing, &bak)
+                    .map_err(|e| format!("备份旧文件 {} 失败: {e}", existing.display()))?;
+                backed_up.push(rel.clone());
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = backup_res {
+        let _ = fs::remove_dir_all(&stage_dir);
+        let _ = fs::remove_dir_all(&rollback_dir);
+        return Err(err);
+    }
+
+    // Phase 3: Commit staged files (including install-manifest.txt) into target_dir;
+    // on ANY failure, roll back ALL changes and clean up stage/rollback directories!
+    let mut replaced: Vec<String> = Vec::new();
+    let mut added_new: Vec<String> = Vec::new();
+    let backed_up_set: BTreeSet<&str> = backed_up.iter().map(String::as_str).collect();
+    let mut commit_err: Option<String> = None;
+
+    for rel in &commit_files {
+        let staged_path = stage_dir.join(rel);
+        let dest = target_dir.join(rel);
+        match replace_file_from_stage(&staged_path, &dest) {
+            Ok(()) => {
+                if backed_up_set.contains(rel.as_str()) {
+                    replaced.push(rel.clone());
+                } else {
+                    added_new.push(rel.clone());
+                }
+            }
+            Err(e) => {
+                commit_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    if let Some(err) = commit_err {
+        // Atomic rollback: restore every replaced file and remove every newly added file
+        for rel in &added_new {
+            let _ = fs::remove_file(target_dir.join(rel));
+        }
+        for rel in &replaced {
+            let bak = rollback_dir.join(rel);
+            let dest = target_dir.join(rel);
+            if bak.is_file() {
+                let _ = fs::remove_file(&dest);
+                let _ = fs::copy(&bak, &dest);
+            }
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+        let _ = fs::remove_dir_all(&rollback_dir);
+        return Err(format!("安装失败并已回滚到原版本：{err}"));
+    }
+
+    // Phase 4: Clean temporary directories
+    let _ = fs::remove_dir_all(&stage_dir);
+    let _ = fs::remove_dir_all(&rollback_dir);
+
+    if !silent {
+        println!(
+            "CoReader Rust Test {version} 已成功安装至 {}（共 {} 个文件）。",
+            target_dir.display(),
+            staged_files.len()
+        );
+    }
+
+    if relaunch {
+        let app_exe = target_dir.join("CoReader-Rust-Test.exe");
+        if app_exe.is_file() {
+            let _ = Command::new(&app_exe).current_dir(target_dir).spawn();
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_parents(dir: &Path, stop_at: &Path) {
+    let mut cur = dir.to_path_buf();
+    while cur.starts_with(stop_at) {
+        if fs::remove_dir(&cur).is_err() {
+            break;
+        }
+        if cur == stop_at {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent.to_path_buf();
+    }
+}
+
+fn uninstall(target_dir: &Path, silent: bool) -> Result<(), String> {
+    let manifest_path = target_dir.join("install-manifest.txt");
+    if !manifest_path.is_file() {
+        return Err("找不到安装清单 install-manifest.txt，已中止卸载以保护目录内文件。".into());
+    }
+    let content = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+    let mut dirs_to_prune: Vec<PathBuf> = Vec::new();
+    for line in content.lines() {
+        let rel = line.trim();
+        if !rel.is_empty() && !rel.contains("..") && !rel.starts_with('/') && !rel.starts_with('\\') {
+            let p = target_dir.join(rel);
+            if p.is_file() {
+                let _ = fs::remove_file(&p);
+            }
+            if let Some(parent) = p.parent() {
+                dirs_to_prune.push(parent.to_path_buf());
+            }
+        }
+    }
+    let _ = fs::remove_file(&manifest_path);
+    // Remove ONLY empty subdirectories (deepest first); preserve any unrelated/isolated files!
+    dirs_to_prune.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+    for d in dirs_to_prune {
+        prune_empty_parents(&d, target_dir);
+    }
+    let _ = fs::remove_dir(target_dir);
+    if !silent {
+        println!(
+            "已按清单卸载 {}（用户数据目录及目录内非清单文件已保留）。",
+            target_dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn migrate_legacy_installation(target: &Path, source: &Path) -> Result<(), String> {
+    let app = target.join("CoReader-Rust-Test.exe");
+    let result = Command::new(&app).arg("--migrate-electron").arg(source)
+        .current_dir(target).output().map_err(|e| format!("无法启动旧库迁移：{e}"))?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).trim().to_owned());
+    }
+    let ready = target.join(format!(".coreader-transition-{}.ready", std::process::id()));
+    let mut child = Command::new(&app).current_dir(target).env("COREADER_TRANSITION_READY", &ready)
+        .spawn().map_err(|e| format!("无法启动 Rust 版：{e}"))?;
+    for _ in 0..150 {
+        if ready.is_file() { let _ = fs::remove_file(&ready); return Ok(()); }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Err("Rust 版窗口启动前退出。".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_file(ready);
+    Err("等待 Rust 版窗口启动超时。".into())
+}
+
+fn legacy_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("COREADER_DATA").or_else(|| env::var_os("ENGLISH_LIT_READER_DATA")) {
+        return Some(PathBuf::from(dir));
+    }
+    let base = PathBuf::from(env::var_os("APPDATA")?);
+    ["CoReader", "English Lit Reader"].iter().map(|name| base.join(name))
+        .find(|path| path.join("library.sqlite").is_file())
+}
+
+fn resume_electron() {
+    let legacy = env::var_os("COREADER_TRANSITION_ELECTRON_EXE").map(PathBuf::from).or_else(|| {
+        let local = PathBuf::from(env::var_os("LOCALAPPDATA")?);
+        Some(local.join("Programs").join("CoReader").join("CoReader.exe"))
+    });
+    if let Some(exe) = legacy.filter(|path| path.is_file()) {
+        let mut command = Command::new(&exe);
+        if let Some(parent) = exe.parent() { command.current_dir(parent); }
+        let _ = command.spawn();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let from_electron = args.iter().any(|arg| arg.eq_ignore_ascii_case("/CLOSEAPPLICATIONS"))
+        && args.iter().any(|arg| arg.eq_ignore_ascii_case("/RESTARTAPPLICATIONS"));
+    let exe = env::current_exe().expect("cannot resolve installer exe path");
+    let mut target_dir = default_install_dir();
+    let mut silent = false;
+    let mut do_uninstall = false;
+    let mut show_version = false;
+    let mut relaunch = false;
+    let mut wait_pid: Option<u32> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" if i + 1 < args.len() => {
+                target_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--wait-pid" if i + 1 < args.len() => {
+                wait_pid = args[i + 1].parse::<u32>().ok();
+                i += 2;
+            }
+            "--silent" | "/S" | "/SILENT" | "/VERYSILENT" => {
+                silent = true;
+                i += 1;
+            }
+            "--relaunch" => {
+                relaunch = true;
+                i += 1;
+            }
+            "--uninstall" => {
+                do_uninstall = true;
+                i += 1;
+            }
+            "--version" => {
+                show_version = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if show_version {
+        match read_payload_info(&exe) {
+            Ok((_, _, ver)) => {
+                println!("{ver}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if from_electron {
+        if let Some(dir) = env::var_os("COREADER_TRANSITION_INSTALL_DIR") { target_dir = PathBuf::from(dir); }
+    }
+    let res = if do_uninstall {
+        uninstall(&target_dir, silent)
+    } else if from_electron {
+        let result = legacy_data_dir().ok_or_else(|| "未找到旧 Electron 论文库。".to_owned())
+            .and_then(|source| {
+                if !source.join("library.sqlite").is_file() { return Err("旧 Electron 论文库缺少数据库。".into()); }
+                install(&exe, &target_dir, silent, false, wait_pid)?;
+                migrate_legacy_installation(&target_dir, &source)
+            });
+        if let Err(error) = &result {
+            let _ = fs::write(target_dir.join("electron-transition-error.txt"), error);
+            resume_electron();
+        } else {
+            let _ = fs::remove_file(target_dir.join("electron-transition-error.txt"));
+        }
+        result
+    } else {
+        install(&exe, &target_dir, silent, relaunch || !silent, wait_pid)
+    };
+    if let Err(e) = res {
+        eprintln!("错误: {e}");
+        std::process::exit(1);
+    }
+}

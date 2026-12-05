@@ -7,7 +7,7 @@ import { blockForAnchor, bodyStyleOfLines, chapterRange, embeddedOutline, flatte
   sourceScrollOffset, termContextWindow, visualCaptionLabel } from '../src/renderer/pdf-reading.mjs';
 import { composeMedia, formulaTextInBounds, textOutsideMedia } from '../src/renderer/pdf-layout.mjs';
 import { extractPaperMetadata } from '../src/renderer/pdf-metadata.mjs';
-import { blockAtPoint, bookmarkWithNumber, insertMedia, isDisplayMath, lineInsideMedia, pdfGraphics, pdfMedia, protectMath, textInsideClips, translationSource } from '../src/renderer/pdf-media.mjs';
+import { blockAtPoint, bookmarkWithNumber, insertMedia, isDisplayMath, lineInsideMedia, mediaCrop, pdfGraphics, pdfMedia, protectMath, textInsideClips, translationSource } from '../src/renderer/pdf-media.mjs';
 
 test('the bundled Transformer paper separates the author note and crops the numbered attention equation', async () => {
   const task = pdfjs.getDocument({ data: new Uint8Array(readFileSync(new URL(
@@ -45,6 +45,14 @@ test('the bundled Transformer paper separates the author note and crops the numb
       const [{ bounds }] = matches;
       assert.ok(bounds[1] <= fraction[1] && bounds[3] >= fraction[3]);
       assert.ok(bounds[2] >= number.transform[4] + number.width);
+      for (const rotation of [0, 90, 180, 270]) {
+        const viewport = fourth.getViewport({ scale: 1, rotation });
+        const crop = mediaCrop(viewport, bounds);
+        const mapped = viewport.convertToPdfPoint((crop.x + crop.w / 2) * viewport.width, (crop.y + crop.h / 2) * viewport.height);
+        assert.ok(crop.w > 0 && crop.h > 0 && crop.x + crop.w <= 1 && crop.y + crop.h <= 1);
+        assert.ok(Math.abs(mapped[0] - (bounds[0] + bounds[2]) / 2) < .01);
+        assert.ok(Math.abs(mapped[1] - (bounds[1] + bounds[3]) / 2) < .01);
+      }
       const body = readingLines(textOutsideMedia(items, assets));
       const parsed = insertMedia(paragraphBlocks(body.filter((line, index) => !lineInsideMedia(line, assets, body[index - 1])), fourth.view), assets);
       assert.ok(!parsed.some(({ kind, text }) => !kind && (text.includes('Attention(Q, K, V)') || text.trim() === '(1)')));

@@ -13,6 +13,15 @@ function inline(nodes, heading = false) {
       continue;
     }
     const marks = node.marks ?? [];
+    const href = marks.find(mark => mark.type === 'link')?.attrs?.href;
+    if (href) {
+      open = [];
+      const previous = children.at(-1);
+      const content = inline([{ ...node, marks: marks.filter(mark => mark.type !== 'link') }], heading);
+      if (previous?.type === 'link' && previous.url === href) previous.children.push(...content);
+      else children.push({ type: 'link', url: href, children: content });
+      continue;
+    }
     const types = Object.keys(markTypes).filter((name) => marks.some((mark) => mark.type === name));
     const shared = types.findIndex((type, index) => type !== open[index]?.mark);
     const prefix = shared === -1 ? types.length : shared;
@@ -39,6 +48,8 @@ function block(node) {
       return { type: 'heading', depth: node.attrs?.level ?? 1, children: inline(content, true) };
     case 'horizontalRule':
       return { type: 'thematicBreak' };
+    case 'noteImage':
+      return { type: 'paragraph', children: [{ type: 'image', alt: node.attrs.alt, url: 'note-assets/' + node.attrs.id }] };
     case 'codeBlock':
       return { type: 'code', lang: node.attrs?.language ?? null, value: content.map((child) => child.text).join('') };
     case 'orderedList':

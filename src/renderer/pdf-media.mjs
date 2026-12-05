@@ -475,6 +475,14 @@ export function viewportBounds(viewport, [left, bottom, right, top]) {
   return [...viewport.convertToViewportPoint(left, bottom), ...viewport.convertToViewportPoint(right, top)];
 }
 
+export function mediaCrop(viewport, bounds) {
+  const [x1, y1, x2, y2] = viewportBounds(viewport, bounds);
+  return {
+    x: Math.min(x1, x2) / viewport.width, y: Math.min(y1, y2) / viewport.height,
+    w: Math.abs(x2 - x1) / viewport.width, h: Math.abs(y2 - y1) / viewport.height,
+  };
+}
+
 export async function renderMedia(page, blocks, signal) {
   const base = page.getViewport({ scale: 1 });
   const scale = Math.min(2.4, 1800 / Math.max(base.width, base.height));

@@ -7,8 +7,10 @@ import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { defaultLocalTranslationModel, localTranslationModels } from './model-capabilities.mjs';
+import { parallelTranslationInstruction } from './parallel-translation.mjs';
 
 const sentenceSplitter = new Intl.Segmenter('en', { granularity: 'sentence' });
+const haidassParallelInstruction = 'Translate the following text from English to Simplified Chinese. Read both parts as one continuous paragraph. Preserve [[COREADER_PAGE_BREAK]] exactly once in the corresponding position and copy any [[CR_MATH_0]]-style markers unchanged.';
 
 function boundedChunks(text, limit) {
   const chunks = [];
@@ -42,10 +44,10 @@ function safePromptText(text) {
   return text.replace(/<(?=\||\/?think>)/gi, '＜');
 }
 
-function haidassPrompt(text) {
+function haidassPrompt(text, instruction = 'Translate the following text from English to Simplified Chinese.') {
   return [
     '<|im_start|>user',
-    'Translate the following text from English to Simplified Chinese.',
+    instruction,
     safePromptText(text) + '<|im_end|>',
     '<|im_start|>assistant',
     '<think>',
@@ -56,18 +58,33 @@ function haidassPrompt(text) {
   ].join('\n');
 }
 
-function hyMtRequest(source) {
+function hyMtRequest(source, instruction = 'Translate the following text into Simplified Chinese. Output only the translation, with no additional explanation:') {
   return {
     model: 'hy-mt2-1.8b', stream: false, max_tokens: Math.min(1024, Math.max(128, source.length)),
     temperature: 0.7, top_p: 0.6, top_k: 20, repeat_penalty: 1.05,
-    messages: [{ role: 'user', content: 'Translate the following text into Simplified Chinese. Output only the translation, with no additional explanation:\n' + safePromptText(source) }],
+    messages: [{ role: 'user', content: instruction + '\n' + safePromptText(source) }],
   };
 }
 
-export async function translateSelection(text, complete, signal, modelId = defaultLocalTranslationModel) {
+export async function translateSelection(text, complete, signal, modelId = defaultLocalTranslationModel, parallel = false) {
   const source = typeof text === 'string' ? text.trim() : '';
-  if (!source || source.length > 6000) throw new Error('请选中不超过 6000 字符的英文内容。');
+  if (!source || (!parallel && source.length > 6000)) throw new Error('请选中不超过 6000 字符的英文内容。');
   const useHyMt = modelId === 'hy-mt2-1.8b';
+
+  if (parallel) {
+    signal?.throwIfAborted();
+    if (source.length > (useHyMt ? 3600 : 1550)) throw new Error('两段原文超出当前离线模型的合并翻译长度。');
+    const request = useHyMt ? { ...hyMtRequest(source, parallelTranslationInstruction), max_tokens: 1536, temperature: 0 }
+      : { prompt: haidassPrompt(source, haidassParallelInstruction), n_predict: 768, temperature: 0,
+        stop: ['<|im_end|>', '<|im_start|>'], cache_prompt: true, stream: false };
+    const result = await complete(request, signal);
+    const choice = useHyMt ? result.choices?.[0] : null;
+    const output = useHyMt ? choice?.message?.content : result.content;
+    if (choice?.finish_reason === 'length' || result.stop_type === 'limit' || result.truncated || typeof output !== 'string' || !output.trim()) {
+      throw new Error('离线模型未返回完整的合并译文。');
+    }
+    return output.replace(/^<think>[\s\S]*?<\/think>\s*/, '').trim();
+  }
 
   async function translateChunk(chunk) {
     signal?.throwIfAborted();
@@ -202,7 +219,7 @@ export function createLocalTranslator(bundle, lifetime, modelId = defaultLocalTr
 
   lifetime.addEventListener('abort', () => active?.child?.kill(), { once: true });
 
-  return (text, signal) => translateSelection(text, async (body, requestSignal) => {
+  return (text, signal, parallel = false) => translateSelection(text, async (body, requestSignal) => {
     if (!active) {
       const instance = {};
       active = instance;
@@ -215,5 +232,5 @@ export function createLocalTranslator(bundle, lifetime, modelId = defaultLocalTr
     const { port, key } = await active.ready;
     requestSignal?.throwIfAborted();
     return localJson(port, key, endpoint, requestSignal, body);
-  }, signal, modelId);
+  }, signal, modelId, parallel);
 }

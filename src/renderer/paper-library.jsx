@@ -14,12 +14,13 @@ import Table from 'kubai-icons-react/duotone/icons/table';
 import { animateCoverTransition, fittedImageRect } from './surface-motion.js';
 import appIcon from '../../assets/coreader-cr.png';
 import wordmark from '../../assets/coreader-wordmark-duo.png';
-import { ensurePdfJs, indexPaper, postReader, readStore, renderPaperCover, writeStore } from './desktop-runtime.js';
+import { ensurePdfJs, indexPaper, postReader, readStore, readerDesktop, renderPaperCover, writeStore } from './desktop-runtime.js';
 import { EmptySkeleton, EmptyState } from './empty-state.jsx';
 import { NotesPanel } from './notes-panel.jsx';
 import './paper-library.css';
 
-const api = window.reader;
+const defaultApi = window.reader;
+const defaultTranslateText = (part, signal) => postReader('/translate', { text: part }, 300000, signal);
 const statuses = { unread: '未读', reading: '在读', read: '已读' };
 const scopes = { notes: '全局笔记', all: '全部论文', recent: '最近阅读', uncategorized: '未分类' };
 const paperMime = 'application/x-elr-paper';
@@ -66,15 +67,15 @@ const covers = new Map();
 const coverLanes = [Promise.resolve(), Promise.resolve(), Promise.resolve()];
 let nextCoverLane = 0;
 
-async function loadPaperPreview(id, signal) {
-  const preview = covers.get(id) || await renderPaperCover(id, signal);
+async function loadPaperPreview(id, signal, renderCover = renderPaperCover) {
+  const preview = covers.get(id) || await renderCover(id, signal);
   if (!preview || signal.aborted) return '';
   covers.set(id, preview);
   if (covers.size > 48) covers.delete(covers.keys().next().value);
   return preview;
 }
 
-function PaperCover({ paper, onOpen, selecting }) {
+function PaperCover({ paper, onOpen, selecting, renderCover }) {
   const ref = useRef(null);
   const [src, setSrc] = useState(() => covers.get(paper.id) || '');
   useEffect(() => {
@@ -91,13 +92,13 @@ function PaperCover({ paper, onOpen, selecting }) {
       const lane = nextCoverLane++ % coverLanes.length;
       coverLanes[lane] = coverLanes[lane].then(async () => {
         if (signal.aborted) return;
-        const preview = await loadPaperPreview(paper.id, signal);
+        const preview = await loadPaperPreview(paper.id, signal, renderCover);
         if (preview && !signal.aborted) setSrc(preview);
       }).catch(() => {});
     }, { root: ref.current.closest('.pl-results'), rootMargin: '100px' });
     observer.observe(ref.current);
     return () => { observer.disconnect(); controller?.abort(); };
-  }, [paper.id, src]);
+  }, [paper.id, src, renderCover]);
   return <button type="button" ref={ref} className="pl-cover" title={paperTitle(paper)}
     aria-label={'阅读 ' + paperTitle(paper)} inert={selecting} onClick={() => onOpen(paper)}>
     {src ? <img src={src} alt="" draggable={false} />
@@ -125,7 +126,7 @@ function PaperPreview({ paper, initialSrc }) {
   </div>;
 }
 
-function PaperAbstract({ paper, onSaved, editable = false }) {
+function PaperAbstract({ paper, onSaved, editable = false, api = defaultApi, translateText = defaultTranslateText }) {
   const [draft, setDraft] = useState(paper.abstract || '');
   const abstract = editable ? draft : paper.abstract || '';
   const [chinese, setChinese] = useState(!editable);
@@ -152,7 +153,7 @@ function PaperAbstract({ paper, onSaved, editable = false }) {
         }
         const part = remaining.slice(0, end).trim();
         remaining = remaining.slice(end).trimStart();
-        const result = await postReader('/translate', { text: part }, 300000, signal);
+        const result = await translateText(part, signal);
         if (!result?.ok || typeof result.text !== 'string' || !result.text.trim()) {
           throw new Error(result?.error || '翻译未返回正文。');
         }
@@ -173,7 +174,7 @@ function PaperAbstract({ paper, onSaved, editable = false }) {
       }
     });
     return () => controller.abort();
-  }, [chinese, current, source, id, savedAbstract, onSaved]);
+  }, [chinese, current, source, id, savedAbstract, onSaved, api, translateText]);
 
   function toggle() {
     if (current?.error) {
@@ -201,7 +202,7 @@ function PaperAbstract({ paper, onSaved, editable = false }) {
   </section>;
 }
 
-function PaperInformation({ paper, status, onAbstractSaved }) {
+function PaperInformation({ paper, status, onAbstractSaved, api, translateText }) {
   const fields = [['作者', paper.authors], ['出处', paper.venue], ['年份', paper.year],
     ['阅读状态', status], ['笔记', paper.noteCount ? `已创建 ${paper.noteCount} 条笔记` : '暂无笔记'],
     ['DOI', paper.doi], ['arXiv', paper.arxiv]];
@@ -214,7 +215,7 @@ function PaperInformation({ paper, status, onAbstractSaved }) {
     {paper.tags?.length > 0 && <section className="pl-paper-detail-tags" aria-label="标签">
       <h3>标签</h3><ul>{paper.tags.map((tag) => <li key={tag}>{tag}</li>)}</ul>
     </section>}
-    <PaperAbstract paper={paper} onSaved={onAbstractSaved} />
+    <PaperAbstract paper={paper} onSaved={onAbstractSaved} api={api} translateText={translateText} />
   </div>;
 }
 
@@ -480,7 +481,11 @@ function LibraryDialog({ title, cancel, submit, busy, issue, children, action = 
   </dialog>;
 }
 
-export function PaperLibrary({ onOpen, onNoteSource, onOpenFile, onSettings, version, availableUpdate, updateState, onOpenUpdate, readerError, tone }) {
+export function PaperLibrary({
+  onOpen, onNoteSource, onOpenFile, onSettings, version, availableUpdate, updateState, onOpenUpdate, readerError, tone,
+  desktop = readerDesktop, api = defaultApi, notesApi, translateText = defaultTranslateText,
+  renderCover = renderPaperCover, indexMetadata = indexPaper,
+}) {
   const [data, setData] = useState(empty);
   const [indexedPages, setIndexedPages] = useState(() => new Map());
   const indexedPapers = useRef(new Set());
@@ -516,7 +521,7 @@ export function PaperLibrary({ onOpen, onNoteSource, onOpenFile, onSettings, ver
     setBusy('loading');
     setLoadFailed(false);
     setError('');
-    api.paperLibrary().then((value) => {
+    desktop.library().then((value) => {
       if (alive.current) {
         setData(value);
         setLoadFailed(false);
@@ -541,7 +546,7 @@ export function PaperLibrary({ onOpen, onNoteSource, onOpenFile, onSettings, ver
     const timer = setTimeout(async () => {
       for (const { id } of pending) {
         if (signal.aborted) break;
-        const result = await indexPaper(id, signal).catch(() => null);
+        const result = await indexMetadata(id, signal).catch(() => null);
         if (signal.aborted) break;
         indexedPapers.current.add(id);
         if (result) {
@@ -635,7 +640,7 @@ export function PaperLibrary({ onOpen, onNoteSource, onOpenFile, onSettings, ver
     setNotice('');
     try {
       const result = await action();
-      const next = await api.paperLibrary();
+      const next = await desktop.library();
       if (alive.current) {
         setData(next);
         after?.(result);
@@ -910,7 +915,7 @@ export function PaperLibrary({ onOpen, onNoteSource, onOpenFile, onSettings, ver
     </aside>
     {current === 'notes' ? <section className="pl-main pl-notes-main" aria-label="全局笔记">
       <header className="pl-masthead"><div className="pl-title"><h1>全局笔记</h1></div></header>
-      <NotesPanel globalOnly onSource={onNoteSource} />
+      <NotesPanel notes={notesApi} globalOnly onSource={onNoteSource} />
     </section> : <section className="pl-main" aria-label={title}>
       <header className="pl-masthead">
         <div className="pl-title"><h1 title={active?.path}>{title}</h1><span>{active ? categoryCount(active) : rootCount} 篇</span></div>
@@ -1000,7 +1005,7 @@ export function PaperLibrary({ onOpen, onNoteSource, onOpenFile, onSettings, ver
         )) : gallery ? <ul className="pl-gallery" style={{ '--pl-cover-width': coverWidth + 'px' }}>
           {visible.map((paper) => <li key={paper.id} {...paperSelection(paper)}>
             {selecting && selectPaper(paper)}
-            <PaperCover paper={paper} onOpen={onOpen} selecting={selecting} />
+            <PaperCover paper={paper} onOpen={onOpen} selecting={selecting} renderCover={renderCover} />
             <div className="pl-gallery-caption">
               {openTitle(paper)}
               <div className="pl-gallery-actions">
@@ -1079,8 +1084,8 @@ export function PaperLibrary({ onOpen, onNoteSource, onOpenFile, onSettings, ver
           <label>arXiv<input name="arxiv" maxLength={80} defaultValue={editor.paper.arxiv} /></label>
         </div>
         <PaperTagPicker catalog={tags} selected={editor.tags} onChange={updateDetailTags} onCreate={createTag} busy={Boolean(busy)} />
-        <PaperAbstract paper={editor.paper} onSaved={rememberAbstractTranslation} editable />
-      </> : <PaperInformation paper={detailPaper} status={statuses[paperStatus(detailPaper)]} onAbstractSaved={rememberAbstractTranslation} />
+        <PaperAbstract paper={editor.paper} onSaved={rememberAbstractTranslation} editable api={api} translateText={translateText} />
+      </> : <PaperInformation paper={detailPaper} status={statuses[paperStatus(detailPaper)]} onAbstractSaved={rememberAbstractTranslation} api={api} translateText={translateText} />
       : editor.kind === 'move' ? <>
         <label>将 {editor.ids.length} 篇论文分类到<select name="category" defaultValue={active?.id || ''} autoFocus>
           <option value="">未分类</option>{categoryOptions()}

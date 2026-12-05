@@ -2,6 +2,7 @@ import { analysisBudget, readAnalysisMarkdown } from './paper-analysis.js';
 import { analyzeFigure, analyzePaper, resolveReferenceBatch, referenceFields, referenceWindow } from './research.mjs';
 import { makeMessages } from './model.mjs';
 import { localTranslationModels } from './model-capabilities.mjs';
+import { parallelTranslationInstruction, parallelTranslationSource, readParallelTranslation } from './parallel-translation.mjs';
 
 const limitByAction = { '/translate': 6000, '/term': 200, '/formula': 4000, '/summary': 12000000 };
 const formulaPrompt = '结合提供的英文论文文字，用简体中文解释公式的含义、符号、论文中的作用和实现要点。用 Markdown 与 LaTeX。区分已知与推测，不猜测未说明的符号。';
@@ -51,6 +52,12 @@ export async function runReaderRequest(path, body, signal, { modelCall, modelInf
     }
     return { ok: true, format: 'detailed-markdown',
       ...await analyzePaper(modelCall, modelInfo, body, signal, () => {}), ...metadata() };
+  }
+
+  if (path === '/translate' && body.parallelParts !== undefined) {
+    const source = parallelTranslationSource(body.parallelParts);
+    const text = await modelCall(parallelTranslationInstruction, source, { signal, maxTokens: 8192 });
+    return { ok: true, parts: readParallelTranslation(text), ...metadata?.() };
   }
 
   const selected = string(body[path === '/translate' ? 'text' : path === '/term' ? 'term' : 'formula'], limitByAction[path]);

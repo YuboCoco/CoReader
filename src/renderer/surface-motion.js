@@ -67,7 +67,7 @@ export function scrollWithMotion(container, { top, left }) {
   const stop = () => {
     cancelAnimationFrame(frame);
     inputs.abort();
-    scrollMotions.delete(container);
+    if (scrollMotions.get(container) === stop) scrollMotions.delete(container);
   };
   scrollMotions.set(container, stop);
   for (const event of ['wheel', 'pointerdown', 'keydown', 'resize']) {
@@ -92,6 +92,7 @@ export function scrollWithMotion(container, { top, left }) {
     frame = requestAnimationFrame(tick);
   };
   frame = requestAnimationFrame(tick);
+  return stop;
 }
 
 function revealContent(element, timing) {

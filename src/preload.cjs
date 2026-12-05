@@ -14,6 +14,14 @@ function subscribe(channel, callback) {
 
 contextBridge.exposeInMainWorld('reader', {
   platform: process.platform,
+  ...(process.argv.includes('--coreader-dev-pdfium') ? {
+    pdfium: {
+      open: (paperId) => call('pdfium:open', paperId),
+      render: (token, requestId, bounds) => call('pdfium:render', token, requestId, bounds),
+      cancel: (token, requestId) => call('pdfium:cancel', token, requestId),
+      close: (token) => call('pdfium:close', token),
+    },
+  } : {}),
   onOpenPaper: (callback) => subscribe('window:open-paper', callback),
   onWindowFullscreen: (callback) => subscribe('window:fullscreen-changed', callback),
   choosePaper: () => call('paper:choose'),
@@ -41,6 +49,8 @@ contextBridge.exposeInMainWorld('reader', {
   parallelLayout: (pixels) => call('parallel:layout', pixels),
   parallelPage: (paper, page) => call('parallel:page', paper, page),
   saveParallelBlock: (paper, page, entry) => call('parallel:save', paper, page, entry),
+  parallelEdits: (paper) => call('parallel:edits', paper),
+  editParallel: (paper, action, entry) => call('parallel:edit', paper, action, entry),
   agentHistory: (paper) => call('agent:history', paper),
   onAgentProgress: (callback) => {
     const listener = (_event, progress) => callback(progress);
@@ -51,7 +61,9 @@ contextBridge.exposeInMainWorld('reader', {
   getNote: (id) => call('note:get', id),
   createNote: (paper) => call('note:create', paper),
   saveNote: (id, input) => call('note:save', id, input),
-  exportNote: (title, markdown) => call('note:export', title, markdown),
+  exportNote: (title, markdown, note) => call('note:export', title, markdown, note),
+  addNoteImage: (note, encoded) => call('note:image-add', note, encoded),
+  noteImageData: (note, id) => call('note:image-data', note, id),
   setNoteGlobal: (id, enabled) => call('note:global', id, enabled),
   deleteNote: (id) => call('note:delete', id),
   addMark: (id, mark) => call('mark:add', id, mark),
@@ -59,6 +71,7 @@ contextBridge.exposeInMainWorld('reader', {
   deleteMark: (id, key) => call('mark:delete', id, key),
   deleteTerm: (id, key) => call('term:delete', id, key),
   getModel: () => call('model:get'),
+  saveParallelModel: (draft) => call('model:save-parallel', draft),
   modelConnections: () => call('model:connections'),
   getModelConnection: (provider, refresh = false) => call('model:connection', provider, refresh),
   updateModelConnection: (provider, draft) => call('model:connection-update', provider, draft),

@@ -1,6 +1,45 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeCardGroups, normalizeDockRows, placeInDock, planDockedSplit, planFloatingSplit } from '../src/renderer/card-workspace.mjs';
+import { linkedDockKeys, normalizeCardGroups, normalizeDockRows, placeInDock, planCardDrop, planDockedSplit, planFloatingSplit, sideCardGeometry } from '../src/renderer/card-workspace.mjs';
+import { CARD_KEYS, applyWorkspaceDrop, moveWorkspaceCard, restoreCardWorkspace, saveCardWorkspace, splitWorkspaceGroup } from '../src/renderer/card-registry.mjs';
+
+test('card gestures preserve independent columns and swap a dragged pair through its peer', () => {
+  const rows = [{ left: 'notes', right: 'terms' }, { left: 'marks', right: 'clock' }, { wide: 'summary' }];
+  const sizes = { notes: { height: 180 }, terms: { height: 220 } };
+  const geometry = sideCardGeometry(rows, sizes, {});
+  assert.equal(geometry.slots.get('marks').top, 188);
+  assert.equal(geometry.slots.get('clock').top, 228);
+  assert.deepEqual(linkedDockKeys(rows, 'notes'), ['notes']);
+  assert.deepEqual(linkedDockKeys(rows, 'clock'), ['marks', 'clock']);
+  const bounds = { left: 0, right: 440, top: 0, bottom: 600 };
+  const target = planCardDrop(bounds, [{ key: 'terms', slot: 'right', peer: 'notes',
+    rect: { left: 222, top: 0, right: 440, bottom: 212, width: 218, height: 212 } }], 'notes', 420, 105);
+  const layout = restoreCardWorkspace({ cards: ['notes', 'terms', 'marks', 'clock', 'summary'], dockRows: rows });
+  assert.deepEqual(applyWorkspaceDrop(layout, 'notes', target, { height: 212 }).rows[0], { left: 'terms', right: 'notes' });
+});
+
+test('splitting an active anchor promotes the remaining card and preserves the fallback height', () => {
+  const layout = restoreCardWorkspace({ cards: ['notes', 'terms', 'clock'], dockRows: [{ wide: 'notes' }, { wide: 'clock' }],
+    cardGroups: { notes: { members: ['notes', 'terms'], active: 'notes' } }, cardHeights: { notes: 278 } });
+  const next = splitWorkspaceGroup(layout, 'notes', { width: 420, height: 278 }, {}, []);
+  assert.deepEqual(next.rows, [{ left: 'notes', right: 'terms' }, { wide: 'clock' }]);
+  assert.deepEqual(next.groups, {});
+  assert.equal(next.sizes.terms.height, 278);
+});
+
+test('workspace imports the Electron layout and round-trips cards, floating bounds and stacks', () => {
+  assert.equal(CARD_KEYS.length, 12);
+  const layout = restoreCardWorkspace({ cards: ['clock', 'terms', 'agent', 'selection', 'removed'],
+    dock: 'bottom', dockRows: [{ left: 'clock', right: 'terms' }, { wide: 'agent' }],
+    clockOpen: false, cardWidths: { clock: 260 }, floatingCards: { terms: { x: 40, y: 60, w: 310, h: 230 } },
+    cardGroups: { agent: { members: ['agent', 'selection'], active: 'selection' } } });
+  assert.deepEqual(layout.enabled, ['clock', 'terms', 'agent', 'selection']);
+  assert.deepEqual(layout.groups.agent, { members: ['agent', 'selection'], active: 'selection' });
+  assert.equal(layout.open.clock, false);
+  assert.deepEqual(restoreCardWorkspace(saveCardWorkspace(layout)), layout);
+  assert.deepEqual(moveWorkspaceCard(layout, 'terms', { anchor: 'agent', slot: 'right', split: true }).rows,
+    [{ wide: 'clock' }, { left: 'agent', right: 'terms' }]);
+});
 
 test('side dock pairs, spans and moves cards without duplicating them', () => {
   const rows = placeInDock([], 'notes');

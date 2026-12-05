@@ -56,6 +56,7 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
   }
 
   html:root :is(.elr-card-menu, .elr-card-layout-menu, .elr-card-font-menu, .elr-theme-menu):not([data-elr-liquid]),
+  html:root .settings.model-center[open][data-settings-glass]:not([data-elr-liquid]),
   html:root .elr-sec:is([data-elr-docked-card], [data-elr-floating-card]):not([data-elr-liquid]),
   html:root .elr-view :is(.elr-reader-capsule, .elr-reading-round, .elr-find, .elr-pdf-outline,
     .elr-workspace-tab, .elr-zoom-menu, .elr-reader-options, .elr-parallel-actions):not([data-elr-liquid]) {

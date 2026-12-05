@@ -1,8 +1,30 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { translateSelection } from '../src/local-translation.mjs';
+import { parallelTranslationSource, readParallelTranslation } from '../src/parallel-translation.mjs';
 
 const readSource = (prompt) => prompt.split('\n').slice(2).join('\n').split('<|im_end|>')[0];
+
+test('both offline engines send a cross-page paragraph together and reject truncated output', async () => {
+  const source = parallelTranslationSource(['The primary experiment compares', 'two previously published models.']);
+  const output = '主要实验比较了\n[[COREADER_PAGE_BREAK]]\n两个先前发表的模型。';
+  for (const model of ['hy-mt2-1.8b', 'haidass-translate-143m']) {
+    const chat = model === 'hy-mt2-1.8b';
+    let calls = 0;
+    const translated = await translateSelection(source, async (body) => {
+      calls++;
+      const prompt = chat ? body.messages[0].content : body.prompt;
+      assert.ok(prompt.includes(source));
+      return chat ? { choices: [{ message: { content: output }, finish_reason: 'stop' }] }
+        : { content: output, stop_type: 'eos' };
+    }, undefined, model, true);
+    assert.equal(calls, 1);
+    assert.deepEqual(readParallelTranslation(translated), ['主要实验比较了', '两个先前发表的模型。']);
+    await assert.rejects(translateSelection(source, async () => chat
+      ? { choices: [{ message: { content: output }, finish_reason: 'length' }] }
+      : { content: output, stop_type: 'limit' }, undefined, model, true), /未返回完整/);
+  }
+});
 
 test('Haidass uses the translation template, keeps paragraph order and bounds each request', async () => {
   const first = 'The attention mechanism combines values with weighted coefficients. '.repeat(13).trim();

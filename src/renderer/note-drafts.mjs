@@ -33,7 +33,7 @@ export function restoreNote(record) {
   const recovery = recovered[record.id];
   const matches = (value) => {
     if (!value || value.title?.trim() !== record.title || value.page !== record.page) return false;
-    try { return JSON.stringify(validateNoteContent(value.body).body) === JSON.stringify(record.body); }
+    try { return JSON.stringify(validateNoteContent(value.body).body) === JSON.stringify(validateNoteContent(record.body).body); }
     catch { return false; }
   };
   const value = recovery?.value;
@@ -51,7 +51,7 @@ export function restoreNote(record) {
   return pending.get(record.id)?.value ?? record;
 }
 
-export function stageNote(record, patch) {
+export function stageNote(notes, record, patch) {
   record = committed.get(record.id) ?? record;
   const draft = pending.get(record.id) ?? { value: {
     revision: record.revision, title: record.title, page: record.page, body: record.body,
@@ -61,11 +61,11 @@ export function stageNote(record, patch) {
   draft.error = '';
   pending.set(record.id, draft);
   clearTimeout(draft.timer);
-  draft.timer = setTimeout(() => void flushNote(record.id).catch(() => {}), 600);
+  draft.timer = setTimeout(() => void flushNote(notes, record.id).catch(() => {}), 600);
   if (statusChanged) changed();
 }
 
-export async function flushNote(id) {
+export async function flushNote(notes, id) {
   const draft = pending.get(id);
   if (!draft) return;
   clearTimeout(draft.timer);
@@ -76,7 +76,7 @@ export async function flushNote(id) {
         while (pending.get(id) === draft) {
           const sent = draft.value;
           draft.sent = sent;
-          const saved = await window.reader.saveNote(id, sent);
+          const saved = await notes.save(id, sent);
           committed.set(id, saved);
           saveCount++;
           if (sent === draft.value) {
@@ -100,8 +100,8 @@ export async function flushNote(id) {
   return draft.saving;
 }
 
-export async function removeNote(id) {
-  await window.reader.deleteNote(id);
+export async function removeNote(notes, id) {
+  await notes.remove(id);
   clearTimeout(pending.get(id)?.timer);
   pending.delete(id);
   committed.delete(id);

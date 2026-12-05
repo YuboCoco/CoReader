@@ -54,6 +54,13 @@
 .elr-agent-empty { margin: 10px 0; color: var(--dsw-alias-label-secondary); font-size: calc(12px + var(--elr-card-font-adjust, 0px)); line-height: 1.65; }
 .elr-agent-empty p { margin: 0; }
 .elr-agent-turn { display: flow-root; margin: 0 0 15px; overflow-wrap: anywhere; }
+.elr-agent-followups { display: flex; flex-wrap: wrap; gap: 5px; margin-block-start: 10px; }
+.elr-view .elr-agent-followups .elr-btn, .elr-floating-host .elr-agent-followups .elr-btn {
+  min-width: 0; max-width: 100%; padding: 4px 8px; font-size: 12px;
+  white-space: normal; text-align: start; overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-primary);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, var(--dsw-alias-bg-layer-2));
+}
 .elr-agent-question { width: fit-content; max-width: 92%; margin: 0 0 8px auto; padding: 8px 12px; border-radius: var(--radius-sm); background: var(--dsw-alias-bg-layer-2); white-space: pre-wrap; }
 .elr-agent-answer { min-width: 0; }
 .elr-agent-meta { color: var(--dsw-alias-label-secondary); font-size: calc(11px + var(--elr-card-font-adjust, 0px)); line-height: 1.5; }

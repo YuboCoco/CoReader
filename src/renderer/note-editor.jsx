@@ -1,11 +1,11 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { EditorContent, Extension, useEditor, useEditorState } from '@tiptap/react';
+import { EditorContent, Extension, Node, NodeViewWrapper, ReactNodeViewRenderer, useEditor, useEditorState } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import { Selection, TextSelection } from '@tiptap/pm/state';
 import { BackgroundColor, Color, FontSize, TextStyle } from '@tiptap/extension-text-style';
 import Subscript from '@tiptap/extension-subscript';
 import Superscript from '@tiptap/extension-superscript';
-import { noteAlignments, noteBackgrounds, noteColors, noteHeadingLevels, noteIndentLimit, noteLineHeights, noteNumberingStyles, noteSizes } from '../note-content.mjs';
+import { noteAlignments, noteBackgrounds, noteColors, noteHeadingLevels, noteIndentLimit, noteLineHeights, noteLink, noteNumberingStyles, noteSizes } from '../note-content.mjs';
 import { flushNote, noteDraft, restoreNote, stageNote, subscribeNotes } from './note-drafts.mjs';
 import { noteMarkdown } from './note-markdown.mjs';
 
@@ -233,9 +233,36 @@ function setBlockStyle(property, value) {
 }
 
 const extensions = [
-  StarterKit.configure({ heading: { levels: noteHeadingLevels }, blockquote: false, link: false, strike: false }),
+  StarterKit.configure({ heading: { levels: noteHeadingLevels }, blockquote: false, strike: false,
+    link: { openOnClick: false, autolink: false, linkOnPaste: false, isAllowedUri: (uri) => Boolean(noteLink(uri)) } }),
   TextStyle, NoteColor, NoteBackgroundColor, FontSize, NoteBlockStyle, Subscript, Superscript,
 ];
+
+function NoteImageView({ node, extension }) {
+  const [source, setSource] = useState('');
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let closed = false;
+    setFailed(false);
+    setSource('');
+    extension.options.load(node.attrs.id).then(
+      (url) => { if (!closed) setSource(url); },
+      () => { if (!closed) setFailed(true); },
+    );
+    return () => { closed = true; };
+  }, [node.attrs.id, extension.options]);
+  return <NodeViewWrapper as="figure" className="elr-note-image" contentEditable={false}>
+    {source && !failed ? <img src={source} alt={node.attrs.alt || '笔记图片'} onError={() => setFailed(true)} />
+      : <span role="status">{failed ? '图片无法加载' : '正在加载图片…'}</span>}
+  </NodeViewWrapper>;
+}
+
+const NoteImage = Node.create({
+  name: 'noteImage', group: 'block', atom: true, draggable: true,
+  addAttributes() { return { id: { default: null }, alt: { default: '' } }; },
+  renderHTML() { return ['figure', { 'data-note-image': '' }]; },
+  addNodeView() { return ReactNodeViewRenderer(NoteImageView); },
+});
 
 function sanitizePaste(html) {
   const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -299,7 +326,7 @@ function NoteFormatPicker({ label, current, choices, onChange, kind, trigger, ac
 
 const headingChoices = [0, ...noteHeadingLevels].map((level) => ({
   value: level, label: level ? '标题 ' + level : '正文',
-  shortcut: (window.reader?.platform === 'darwin' ? '⌘⌥' : 'Ctrl+Alt+') + level,
+  shortcut: (/Mac/.test(navigator.platform) ? '⌘⌥' : 'Ctrl+Alt+') + level,
 }));
 const alignChoices = noteAlignments.map((value, i) => ({ value, label: alignNames[i], trigger: i ? alignNames[i] : '对齐' }));
 const lineChoices = [{ value: '', label: '默认', trigger: '行高' }, ...noteLineHeights.map((value) => ({ value, label: value }))];
@@ -334,7 +361,7 @@ function NoteCodeBlockIcon() {
   </svg>;
 }
 
-function Toolbar({ editor }) {
+function Toolbar({ editor, onImage, onLink }) {
   const menuId = useId();
   const menu = useRef(null);
   const sizeProbe = useRef(null);
@@ -406,6 +433,10 @@ function Toolbar({ editor }) {
     {button(fromMenu ? '行内代码' : '</>', '行内代码', (chain) => chain.toggleCode(), state.code, undefined, fromMenu)}
     {button(fromMenu ? '代码段' : <NoteCodeBlockIcon />, '代码段', (chain) => chain.toggleCodeBlock(), state.codeBlock, undefined, fromMenu)}
     {button(fromMenu ? '插入分割线' : '―', '插入分割线', (chain) => chain.setHorizontalRule(), undefined, undefined, fromMenu)}
+    <button type="button" aria-label="插入图片" title="插入图片" onMouseDown={(event) => event.preventDefault()}
+      onClick={() => { if (fromMenu) menu.current?.hidePopover(); onImage(); }}>{fromMenu ? '插入图片' : '图片'}</button>
+    <button type="button" aria-label="插入链接" title="插入或编辑链接" onMouseDown={(event) => event.preventDefault()}
+      onClick={() => { if (fromMenu) menu.current?.hidePopover(); onLink(); }}>{fromMenu ? '插入链接' : '链接'}</button>
   </>;
   const textExtras = (fromMenu) => <>
     {button(fromMenu ? 'x² 上标' : 'x²', '上标', (chain) => state.sup ? chain.unsetSuperscript() : chain.unsetSubscript().setSuperscript(), state.sup, undefined, fromMenu)}
@@ -456,15 +487,18 @@ function Toolbar({ editor }) {
   </div>;
 }
 
-export default function NoteEditor({ record, page, canLocate, onSource, global, onMembership, onDelete, onBack,
+export default function NoteEditor({ notes, record, page, canLocate, onSource, global, onMembership, onDelete, onBack,
   resumeRef, focusTitle, onTitleFocus }) {
   const [initial] = useState(() => restoreNote(record));
+  const bodyRef = useRef(initial.body);
   const [title, setTitle] = useState(initial.title);
   const [linkedPage, setLinkedPage] = useState(initial.page);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [exported, setExported] = useState(false);
+  const [linkAddress, setLinkAddress] = useState(null);
+  const fileInput = useRef(null);
   const actionId = useId();
   const actionMenu = useRef(null);
   const cancelDelete = useRef(null);
@@ -473,25 +507,39 @@ export default function NoteEditor({ record, page, canLocate, onSource, global, 
   const inputSurface = useRef(null);
   const [, redraw] = useState(0);
   const composing = useRef(false);
+  const updateBody = (body) => {
+    bodyRef.current = body;
+    stageNote(notes, record, { body });
+  };
   const editor = useEditor({
-    extensions, content: initial.body, shouldRerenderOnTransaction: false,
+    extensions: [...extensions, NoteImage.configure({ load: (id) => notes.imageData(record.id, id) })],
+    content: initial.body, shouldRerenderOnTransaction: false,
     editorProps: {
       attributes: { role: 'textbox', 'aria-label': '笔记正文', 'aria-multiline': 'true',
         'data-placeholder': '在这里写下笔记…', spellcheck: 'false' },
       transformPastedHTML: sanitizePaste,
+      handleClick(_view, _position, event) {
+        const href = noteLink(event.target.closest?.('a')?.getAttribute('href'));
+        if (!href) return false;
+        if (event.ctrlKey || event.metaKey) window.reader.openLink(href).catch(() => setIssue('无法打开链接。'));
+        event.preventDefault();
+        return event.ctrlKey || event.metaKey;
+      },
       handleDOMEvents: {
         compositionstart: () => { composing.current = true; return false; },
         compositionend: (view) => {
           composing.current = false;
-          queueMicrotask(() => { if (!view.isDestroyed) stageNote(record, { body: view.state.doc.toJSON() }); });
+          queueMicrotask(() => { if (!view.isDestroyed) updateBody(view.state.doc.toJSON()); });
           return false;
         },
       },
     },
-    onUpdate: ({ editor: value }) => { if (!composing.current) stageNote(record, { body: value.getJSON() }); },
+    onUpdate: ({ editor: value, transaction }) => {
+      if (!composing.current && transaction.docChanged) updateBody(value.getJSON());
+    },
   });
   useEffect(() => subscribeNotes(() => redraw((value) => value + 1)), []);
-  useEffect(() => () => { void flushNote(record.id).catch(() => {}); }, [record.id]);
+  useEffect(() => () => { void flushNote(notes, record.id).catch(() => {}); }, [notes, record.id]);
   useEffect(() => { if (confirming) cancelDelete.current?.focus(); }, [confirming]);
   const clearInputSurface = () => {
     inputSurface.current?.removeAttribute('data-elr-note-input');
@@ -510,7 +558,7 @@ export default function NoteEditor({ record, page, canLocate, onSource, global, 
     if (resume?.id === record.id) {
       try {
         const selection = Selection.fromJSON(editor.state.doc, resume.selection);
-        editor.view.dispatch(editor.state.tr.setSelection(selection));
+        editor.view.dispatch(editor.state.tr.setSelection(selection).setMeta('skipTrailingNode', true));
       } catch {
         // The note may have been edited elsewhere while its view was closed.
       }
@@ -530,7 +578,7 @@ export default function NoteEditor({ record, page, canLocate, onSource, global, 
     setIssue('');
     try { await action(); } catch (error) { setIssue(error.message); } finally { setBusy(false); }
   }
-  const flush = () => flushNote(record.id);
+  const flush = () => flushNote(notes, record.id);
   return <section className="elr-notes-detail"
     onFocusCapture={(event) => {
       if (!event.target.matches(noteInputSelector)) return;
@@ -581,8 +629,9 @@ export default function NoteEditor({ record, page, canLocate, onSource, global, 
             <button type="button" disabled={busy || !editor} onClick={() => {
               actionMenu.current?.hidePopover();
               void perform(async () => {
-                const markdown = noteMarkdown({ title, paperTitle: record.paperTitle, page: linkedPage, body: editor.getJSON() });
-                setExported(await window.reader.exportNote(title, markdown));
+                await flush();
+                const markdown = noteMarkdown({ title, paperTitle: record.paperTitle, page: linkedPage, body: bodyRef.current });
+                setExported(await notes.exportMarkdown(title, markdown, record.id));
               });
             }}>导出 Markdown</button>
             {record.paper && Boolean(record.inGlobal) && <button type="button" disabled={busy} onClick={() => perform(async () => {
@@ -599,7 +648,45 @@ export default function NoteEditor({ record, page, canLocate, onSource, global, 
         {draft?.error && <button type="button" disabled={busy} onClick={() => perform(flush)}>重试</button>}
       </div>}
     </header>
-    <Toolbar editor={editor} />
+    <Toolbar editor={editor} onImage={() => fileInput.current?.click()}
+      onLink={() => setLinkAddress(editor.getAttributes('link').href || '')} />
+    <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden
+      onChange={(event) => {
+        const file = event.target.files[0];
+        event.target.value = '';
+        if (!file || !editor) return;
+        void perform(async () => {
+          if (file.size > 8 * 1024 * 1024) throw new Error('图片不能超过 8 MiB。');
+          const encoded = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result).split(',')[1]);
+            reader.onerror = () => reject(new Error('无法读取图片。'));
+            reader.readAsDataURL(file);
+          });
+          const id = await notes.addImage(record.id, encoded);
+          if (!editor.isDestroyed) editor.chain().focus().insertContent({ type: 'noteImage', attrs: { id, alt: file.name } }).run();
+        });
+      }} />
+    {linkAddress !== null && <form className="elr-note-link-form" aria-label="笔记链接" onSubmit={(event) => {
+      event.preventDefault();
+      const href = noteLink(linkAddress.trim());
+      if (!href) { setIssue('请输入有效的 HTTP 或 HTTPS 链接。'); return; }
+      const chain = editor.chain().focus();
+      if (editor.isActive('link')) chain.extendMarkRange('link').setLink({ href }).run();
+      else if (!editor.state.selection.empty) chain.setLink({ href }).run();
+      else chain.insertContent({ type: 'text', text: href, marks: [{ type: 'link', attrs: { href } }] }).run();
+      setIssue('');
+      setLinkAddress(null);
+    }}>
+      <input autoFocus aria-label="链接地址" value={linkAddress} onChange={(event) => setLinkAddress(event.target.value)} />
+      <button type="submit">保存链接</button>
+      {editor.isActive('link') && <button type="button" onClick={() => {
+        editor.chain().focus().extendMarkRange('link').unsetLink().run();
+        setIssue('');
+        setLinkAddress(null);
+      }}>移除链接</button>}
+      <button type="button" onClick={() => { setLinkAddress(null); editor.commands.focus(); }}>取消</button>
+    </form>}
     <div className="elr-notes-content" ref={contentRef}>
       <div className="elr-notes-document">
         <textarea ref={titleRef} className="elr-notes-title" rows={1} maxLength={200} aria-label="笔记标题" placeholder="输入笔记标题" value={title}
@@ -611,7 +698,7 @@ export default function NoteEditor({ record, page, canLocate, onSource, global, 
           onChange={(event) => {
             const next = event.target.value.replace(/[\r\n]+/g, ' ');
             setTitle(next);
-            stageNote(record, { title: next });
+            stageNote(notes, record, { title: next });
           }} />
         {record.paper && <div className="elr-notes-source">
           <button type="button" className="elr-notes-source-link" disabled={busy} title={record.paperTitle}
@@ -621,7 +708,7 @@ export default function NoteEditor({ record, page, canLocate, onSource, global, 
           {canLocate && <button type="button" className="elr-notes-link-page" onClick={() => {
             const next = linkedPage === page ? null : page;
             setLinkedPage(next);
-            stageNote(record, { page: next });
+            stageNote(notes, record, { page: next });
           }}>{linkedPage === page ? '取消关联' : '关联当前页'}</button>}
         </div>}
         <EditorContent editor={editor} className="elr-notes-body-editor" />

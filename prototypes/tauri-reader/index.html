@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>CoReader</title>
+    <link rel="icon" type="image/png" href="../../assets/coreader-cr.png">
+    <link rel="stylesheet" href="../../src/renderer/startup.css">
+  </head>
+  <body>
+    <div id="startup-screen" class="elr-startup" aria-hidden="true">
+      <div class="elr-startup-frame">
+        <video class="elr-startup-video" muted playsinline preload="none"></video>
+        <picture class="elr-startup-static">
+          <source media="(prefers-color-scheme: dark)" srcset="../../assets/coreader-startup-dark.png">
+          <img src="../../assets/coreader-startup-light.png" width="840" height="192" alt="">
+        </picture>
+      </div>
+    </div>
+    <div id="root" inert></div>
+    <div id="startup-loading" class="elr-startup" role="status" hidden>
+      <p class="elr-startup-message">正在加载 CoReader…</p>
+    </div>
+    <section id="startup-failure" class="elr-startup" hidden aria-labelledby="startup-failure-title">
+      <div class="elr-startup-message">
+        <h1 id="startup-failure-title">CoReader 未能加载界面</h1>
+        <p>请重新加载界面。</p>
+        <button type="button" id="startup-retry">重新加载</button>
+      </div>
+    </section>
+    <script type="module" src="/app.jsx"></script>
+  </body>
+</html>

@@ -1,6 +1,84 @@
 export const CARD_CAPSULE_WIDTH = 184;
 export const CARD_CAPSULE_HEIGHT = 42;
 export const CARD_MERGE_DELAY = 350;
+export const CARD_HOLD_DELAY = 220;
+export const CARD_MIN_HEIGHT = 155;
+export const CARD_GAP = 8;
+
+export function isOverBottomDock(rect, x, y, wasVertical) {
+  if (!rect) return false;
+  const edge = wasVertical ? -4 : 4;
+  return x >= rect.left + edge && x <= rect.right - edge
+    && y >= rect.top + edge && y <= rect.bottom - edge;
+}
+
+export function mergeCardGroups(groups, key, anchor) {
+  const members = groups[anchor]?.members ?? [anchor];
+  if (anchor === key || groups[key] || members.includes(key) || members.length >= 3) return null;
+  return { ...groups, [anchor]: { members: [...members, key], active: key } };
+}
+
+export function detachCardGroup(groups, key) {
+  const entry = Object.entries(groups).find(([, group]) => group.members.includes(key));
+  if (!entry) return null;
+  const [anchor, group] = entry;
+  const members = group.members.filter((member) => member !== key);
+  const nextAnchor = members[0];
+  const next = { ...groups };
+  delete next[anchor];
+  if (members.length > 1) next[nextAnchor] = { members, active: members.includes(group.active) ? group.active : nextAnchor };
+  return { anchor, nextAnchor, groups: next };
+}
+
+export function linkedDockKeys(rows, key) {
+  const index = rows.findIndex((row) => row.left === key || row.right === key);
+  const pair = rows[index];
+  return pair?.left && pair?.right && rows[index + 1]?.wide ? [pair.left, pair.right] : [key];
+}
+
+export function sideCardGeometry(rows, sizes, open) {
+  const slots = new Map();
+  const ends = { left: 0, right: 0 };
+  function add(key, slot, top, height) { slots.set(key, { slot, top, height }); }
+  for (const row of rows) {
+    const heightFor = (key) => open[key] === false ? CARD_CAPSULE_HEIGHT : sizes[key]?.height || 252;
+    if (row.wide) {
+      const top = Math.max(ends.left, ends.right);
+      const height = heightFor(row.wide);
+      add(row.wide, 'wide', top, height);
+      ends.left = ends.right = top + height + CARD_GAP;
+      continue;
+    }
+    for (const slot of ['left', 'right']) if (row[slot]) {
+      const height = heightFor(row[slot]);
+      add(row[slot], slot, ends[slot], height);
+      ends[slot] += height + CARD_GAP;
+    }
+  }
+  return { slots, height: Math.max(ends.left, ends.right) };
+}
+
+export function planCardDrop(bounds, cards, source, x, y, bottom = false) {
+  const inside = (rect) => rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+  const hit = cards.find((item) => item.key !== source && inside(item.rect));
+  if (hit?.floating) return { kind: 'hover', anchor: hit.key, floating: true };
+  if (!inside(bounds)) return { kind: 'float' };
+  const card = hit || cards.find((item) => item.key !== source && !item.floating && (bottom
+    ? x < item.rect.right : y < item.rect.bottom));
+  if (!card) return { kind: 'dock', slot: 'wide', after: true };
+  const { key, rect, slot } = card;
+  const fx = (x - rect.left) / Math.max(1, rect.width);
+  const fy = (y - rect.top) / Math.max(1, rect.height);
+  if (!hit || (bottom ? fx < .24 || fx > .76 : fy < .2 || fy > .8)) {
+    return { kind: 'dock', anchor: key, slot: 'wide', after: bottom ? fx > .5 : fy > .5 };
+  }
+  if (!bottom && (fx < .24 || fx > .76)) {
+    const side = fx < .5 ? 'left' : 'right';
+    if (slot === 'wide') return { kind: 'dock', anchor: key, slot: side, split: true };
+    if (card.peer === source && slot === side) return { kind: 'dock', anchor: key, slot: side, split: true };
+  }
+  return { kind: 'hover', anchor: key, slot: 'wide', after: bottom ? fx > .5 : fy > .5 };
+}
 
 export function normalizeDockRows(rows, keys, previousColumns, columnByKey) {
   if (!Array.isArray(rows)) {

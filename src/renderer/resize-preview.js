@@ -1,3 +1,5 @@
+import './resize-preview.css';
+
 function buildResizeBadge(kind, titleText) {
   const badge = document.createElement('div');
   badge.className = 'elr-resize-pane-badge';
