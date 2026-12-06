@@ -2,9 +2,12 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+mod windows;
 
 const MAGIC: &[u8; 16] = b"COREADER_SFX_V1\0";
 
@@ -76,7 +79,7 @@ fn replace_file_from_stage(staged: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|e| format!("替换文件 {} 失败: {e}", dest.display()))
 }
 
-fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid: Option<u32>) -> Result<(), String> {
+fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid: Option<u32>, verify: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     if let Some(pid) = wait_pid {
         // Wait briefly for the launching app process to exit before replacing files
         for _ in 0..40 {
@@ -219,6 +222,9 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
         }
     }
 
+    if commit_err.is_none() {
+        commit_err = verify().err();
+    }
     if let Some(err) = commit_err {
         // Atomic rollback: restore every replaced file and remove every newly added file
         for rel in &added_new {
@@ -314,12 +320,14 @@ fn migrate_legacy_installation(target: &Path, source: &Path) -> Result<(), Strin
     let result = Command::new(&app).arg("--migrate-electron").arg(source)
         .current_dir(target).output().map_err(|e| format!("无法启动旧库迁移：{e}"))?;
     if !result.status.success() {
-        return Err(String::from_utf8_lossy(&result.stderr).trim().to_owned());
+        let detail = String::from_utf8_lossy(&result.stderr);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() { format!("旧库迁移失败（{}）。", result.status) } else { detail.to_owned() });
     }
     let ready = target.join(format!(".coreader-transition-{}.ready", std::process::id()));
     let mut child = Command::new(&app).current_dir(target).env("COREADER_TRANSITION_READY", &ready)
         .spawn().map_err(|e| format!("无法启动 Rust 版：{e}"))?;
-    for _ in 0..150 {
+    for _ in 0..450 {
         if ready.is_file() { let _ = fs::remove_file(&ready); return Ok(()); }
         if child.try_wait().map_err(|e| e.to_string())?.is_some() {
             return Err("Rust 版窗口启动前退出。".into());
@@ -341,16 +349,55 @@ fn legacy_data_dir() -> Option<PathBuf> {
         .find(|path| path.join("library.sqlite").is_file())
 }
 
-fn resume_electron() {
-    let legacy = env::var_os("COREADER_TRANSITION_ELECTRON_EXE").map(PathBuf::from).or_else(|| {
+fn is_electron_installation(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("CoReader.exe"))
+        && path.is_file() && path.with_file_name("resources").join("app.asar").is_file()
+}
+
+fn electron_installation(parent: Option<&windows::ParentProcess>) -> Option<PathBuf> {
+    if let Some(parent) = parent.filter(|parent| is_electron_installation(&parent.exe)) {
+        return Some(parent.exe.clone());
+    }
+    if let Some(exe) = env::var_os("COREADER_TRANSITION_ELECTRON_EXE").map(PathBuf::from) {
+        return is_electron_installation(&exe).then_some(exe);
+    }
+    let default = (|| {
         let local = PathBuf::from(env::var_os("LOCALAPPDATA")?);
         Some(local.join("Programs").join("CoReader").join("CoReader.exe"))
-    });
-    if let Some(exe) = legacy.filter(|path| path.is_file()) {
-        let mut command = Command::new(&exe);
-        if let Some(parent) = exe.parent() { command.current_dir(parent); }
-        let _ = command.spawn();
+    })();
+    // An isolated test install uses its own LOCALAPPDATA and must never relaunch
+    // a registered instance outside the fixture when its parent has exited.
+    if env::var_os("COREADER_TRANSITION_INSTALL_DIR").is_some() {
+        return default.filter(|path| is_electron_installation(path));
     }
+    windows::inno_installations().chain(default).find(|path| is_electron_installation(path))
+}
+
+fn resume_electron(exe: &Path) -> Result<(), String> {
+    let mut command = Command::new(exe);
+    if let Some(parent) = exe.parent() { command.current_dir(parent); }
+    let mut child = command.spawn().map_err(|error| format!("无法重新打开旧 CoReader：{error}"))?;
+    std::thread::sleep(Duration::from_millis(900));
+    if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+        return Err(format!("旧 CoReader 重新启动后退出（{status}）。"));
+    }
+    Ok(())
+}
+
+fn switch_electron_shortcuts(old: &Path, target: &Path) -> Result<(), String> {
+    let powershell = PathBuf::from(env::var_os("SystemRoot").ok_or("无法定位 Windows 系统目录。")?)
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let result = Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("switch-shortcuts.ps1")])
+        .env("COREADER_SHORTCUT_OLD", old)
+        .env("COREADER_SHORTCUT_NEW", target.join("CoReader-Rust-Test.exe"))
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|error| format!("无法更新 CoReader 快捷方式：{error}"))?;
+    if !result.status.success() {
+        return Err(format!("无法更新 CoReader 快捷方式：{}", String::from_utf8_lossy(&result.stderr).trim()));
+    }
+    Ok(())
 }
 
 fn main() {
@@ -415,21 +462,44 @@ fn main() {
     let res = if do_uninstall {
         uninstall(&target_dir, silent)
     } else if from_electron {
-        let result = legacy_data_dir().ok_or_else(|| "未找到旧 Electron 论文库。".to_owned())
-            .and_then(|source| {
+        let parent = windows::ParentProcess::current();
+        let legacy = electron_installation(parent.as_ref());
+        let parent = parent.filter(|parent| is_electron_installation(&parent.exe));
+        let result = (|| {
+                if let Some(parent) = &parent {
+                    if !parent.wait(Duration::from_secs(30)).map_err(|error| error.to_string())? {
+                        return Err("旧 CoReader 仍在运行。关闭旧窗口后可重新尝试更新。".into());
+                    }
+                }
+                let source = legacy_data_dir().ok_or("未找到旧 Electron 论文库。")?;
                 if !source.join("library.sqlite").is_file() { return Err("旧 Electron 论文库缺少数据库。".into()); }
-                install(&exe, &target_dir, silent, false, wait_pid)?;
-                migrate_legacy_installation(&target_dir, &source)
-            });
-        if let Err(error) = &result {
-            let _ = fs::write(target_dir.join("electron-transition-error.txt"), error);
-            resume_electron();
-        } else {
-            let _ = fs::remove_file(target_dir.join("electron-transition-error.txt"));
+                install(&exe, &target_dir, silent, false, wait_pid, || migrate_legacy_installation(&target_dir, &source))
+            })();
+        let receipt = target_dir.join("electron-transition-error.txt");
+        match result {
+            Ok(()) => {
+                let _ = fs::remove_file(&receipt);
+                if let Some(old) = legacy.as_deref() {
+                    if let Err(error) = switch_electron_shortcuts(old, &target_dir) {
+                        let _ = fs::write(receipt, error);
+                    }
+                }
+                Ok(())
+            }
+            Err(mut error) => {
+                let stopped = parent.as_ref().is_none_or(|parent| parent.wait(Duration::ZERO).unwrap_or(false));
+                if stopped {
+                    let restart = legacy.as_deref().ok_or_else(|| "找不到可重新打开的旧 CoReader。".to_owned())
+                        .and_then(resume_electron);
+                    if let Err(restart_error) = restart { error.push_str(&format!("\n{restart_error}")); }
+                }
+                let _ = fs::create_dir_all(&target_dir);
+                let _ = fs::write(receipt, &error);
+                Err(error)
+            }
         }
-        result
     } else {
-        install(&exe, &target_dir, silent, relaunch || !silent, wait_pid)
+        install(&exe, &target_dir, silent, relaunch || !silent, wait_pid, || Ok(()))
     };
     if let Err(e) = res {
         eprintln!("错误: {e}");

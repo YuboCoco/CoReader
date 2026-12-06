@@ -24,8 +24,10 @@ use tauri_plugin_dialog::DialogExt;
 
 struct Reader {
     library: Library,
+    transition_ready: Option<PathBuf>,
     pdfium: Pdfium,
     pdfium_worker_experiment: bool,
+    pdfium_advanced_settings: bool,
     media: MediaServer,
     models: ModelCenter,
     local: LocalInference,
@@ -90,6 +92,16 @@ fn reader_offline_model_cancel(reader: State<'_, Arc<Reader>>) -> bool {
 async fn reader_library(reader: State<'_, Arc<Reader>>) -> Result<Vec<Paper>, String> {
     let reader = reader.inner().clone();
     background(move || reader.library.list()).await
+}
+
+#[tauri::command]
+async fn reader_window_ready(reader: State<'_, Arc<Reader>>) -> Result<(), String> {
+    let Some(path) = reader.transition_ready.clone() else { return Ok(()) };
+    let library = reader.library.clone();
+    background(move || {
+        library.paper_library()?;
+        std::fs::write(path, b"ready").map_err(|error| format!("无法确认升级后的论文库已启动：{error}"))
+    }).await
 }
 
 #[tauri::command]
@@ -270,7 +282,7 @@ async fn reader_pdfium_open(
     let reader = reader.inner().clone();
     let workers = match workers.unwrap_or(1) {
         1 => 1,
-        2 if reader.pdfium_worker_experiment => 2,
+        2 if reader.pdfium_advanced_settings => 2,
         _ => return Err("当前配置不支持该 PDFium 工作进程数量".into()),
     };
     background(move || reader.pdfium.open(reader.library.document_path(&id)?, workers)).await
@@ -356,6 +368,7 @@ fn dispatch_phase1_rust(reader: &Reader, action: &str, data: &Value) -> Option<R
             "mediaAccess": reader.media.access_token,
             "backend": "rust",
             "pdfiumWorkerExperiment": reader.pdfium_worker_experiment,
+            "pdfiumAdvancedSettings": reader.pdfium_advanced_settings,
         }))),
         "recent" => Some(reader.library.recent().map(Value::Array)),
         "library-list" => Some(reader.library.paper_library()),
@@ -1044,13 +1057,16 @@ fn main() {
     let tasks = TaskManager::new(library.clone(), models.clone(), local.clone());
     let updates = UpdateManager::default();
     let webview_data = library.root().join("webview");
+    let pdfium_worker_experiment = is_preview
+        && std::env::var("COREADER_PDFIUM_WORKER_EXPERIMENT").is_ok_and(|value| value == "1");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(Reader {
             library,
+            transition_ready: std::env::var_os("COREADER_TRANSITION_READY").map(PathBuf::from),
             pdfium: Pdfium::default(),
-            pdfium_worker_experiment: is_preview
-                && std::env::var("COREADER_PDFIUM_WORKER_EXPERIMENT").is_ok_and(|value| value == "1"),
+            pdfium_worker_experiment,
+            pdfium_advanced_settings: cfg!(windows) || pdfium_worker_experiment,
             media,
             models,
             local,
@@ -1091,13 +1107,11 @@ fn main() {
                     ));
                 }
             });
-            if let Some(path) = std::env::var_os("COREADER_TRANSITION_READY") {
-                std::fs::write(path, b"ready")?;
-            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             reader_library,
+            reader_window_ready,
             reader_open,
             reader_position,
             reader_install_update,

@@ -47,6 +47,7 @@ function nativeBounds(page, { canvas, viewport, transform, pageColors, isEditing
 }
 
 export function createPdfiumRaster({ api, viewer, paperId, RenderingCancelledException, onFailure }) {
+  const advancedSettings = api.advancedSettings ?? api.workerExperiment;
   let session;
   let installed = false;
   let disposed = false;
@@ -127,7 +128,7 @@ export function createPdfiumRaster({ api, viewer, paperId, RenderingCancelledExc
         }
       }
     }
-    if (!session || api.workerExperiment) return;
+    if (!session || api.workerExperiment || prefetch || session.workers === 2) return;
     clearTimeout(scrollTimer);
     scrollTimer = setTimeout(() => {
       scrollTimer = null;
@@ -358,7 +359,7 @@ export function createPdfiumRaster({ api, viewer, paperId, RenderingCancelledExc
     };
     pending.add(job);
     task.promise = Promise.race([cancellation, rendering]);
-    if (api.workerExperiment && (visible.has(view.id) || viewer.currentPageNumber === view.id)) {
+    if (advancedSettings && (visible.has(view.id) || viewer.currentPageNumber === view.id)) {
       geometry = { bounds, viewport: view.viewport ?? options.viewport };
     }
     const cached = prefetch && takePrefetched(bounds);
@@ -416,24 +417,27 @@ export function createPdfiumRaster({ api, viewer, paperId, RenderingCancelledExc
     updateViewport,
     invalidatePrefetch,
     setPrefetch(enabled) {
-      const next = Boolean(api.workerExperiment && enabled);
+      const next = Boolean(advancedSettings && enabled);
       if (prefetch === next) return;
       prefetch = next;
       scrollTop = viewer.container?.scrollTop ?? 0;
       if (!prefetch) clearPrefetch();
-      else updateViewport();
+      else {
+        clearTimeout(scrollTimer);
+        scrollTimer = null;
+        updateViewport();
+      }
     },
     setEnabled(enabled, refresh = true, workerCount = 1) {
-      const workers = api.workerExperiment && workerCount === 2 ? 2 : 1;
+      const workers = advancedSettings && workerCount === 2 ? 2 : 1;
       if (disposed || (enabled === requested && (!enabled || workers === session?.workers))) return;
       requested = enabled;
       close(session);
+      clearTimeout(scrollTimer);
+      scrollTimer = null;
       if (enabled) {
         if (!installed) install();
         session = { workers };
-      } else {
-        clearTimeout(scrollTimer);
-        scrollTimer = null;
       }
       if (!refresh) return;
       for (const view of views()) {

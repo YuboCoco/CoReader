@@ -70,7 +70,8 @@ export async function installTauriReader() {
       url.searchParams.set('access', info.mediaAccess);
       return url.href;
     },
-    pdfium: { ...api.pdfium, workerExperiment: info.pdfiumWorkerExperiment === true },
+    pdfium: { ...api.pdfium, workerExperiment: info.pdfiumWorkerExperiment === true,
+      advancedSettings: info.pdfiumAdvancedSettings === true || info.pdfiumWorkerExperiment === true },
     offlineModels: {
       list: () => invoke('reader_offline_models'),
       download: (id) => invoke('reader_offline_model_download', { id }),
@@ -200,7 +201,7 @@ export async function installTauriReader() {
       };
     },
     migrateElectronData: (sourceDir) => api.cardCall('migrate-electron-data', { sourceDir }),
-    windowReady: async () => true,
+    windowReady: () => invoke('reader_window_ready'),
     chooseAlbumFolder: () => invoke('reader_pick_media_folder', { kind: 'album' }),
     listAlbumFolder: (folder = '') => api.cardCall('album-folder-list', { folder }),
     chooseAmbientFolder: () => invoke('reader_pick_media_folder', { kind: 'ambient' }),

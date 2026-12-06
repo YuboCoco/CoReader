@@ -161,7 +161,7 @@ test('a scroll preview remains on the same canvas until full-resolution pixels a
   assert.deepEqual(calls.map(({ height }) => height), [896, 1200]);
 });
 
-test('the isolated dual-worker experiment sends full bounds on two separate slots', async () => {
+test('the dual-worker setting sends full bounds on two separate slots', async () => {
   const container = new EventTarget();
   const views = Array.from({ length: 3 }, (_, index) => ({
     pdfPage: {
@@ -175,7 +175,7 @@ test('the isolated dual-worker experiment sends full bounds on two separate slot
   const adapter = createPdfiumRaster({
     viewer: { container, pagesCount: views.length, getPageView: index => views[index] },
     api: {
-      workerExperiment: true,
+      advancedSettings: true,
       async open(_id, workers) { assert.equal(workers, 2); return 'token'; },
       render(_token, _id, bounds, slot) {
         calls.push({ slot, height: bounds.height });
@@ -226,7 +226,7 @@ test('directional prefetch respects the bitmap byte limit and serves a matching 
   const adapter = createPdfiumRaster({
     viewer, paperId: 'paper',
     api: {
-      workerExperiment: true,
+      advancedSettings: true,
       open: async () => 'token',
       render: async (_token, _id, bounds) => {
         calls.push(bounds.page + 1);

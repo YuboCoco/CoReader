@@ -94,7 +94,7 @@ async function buildInstaller(version, label, appExe) {
     return lower === 'llama-server.exe' || lower.endsWith('.dll') || lower.startsWith('license');
   });
 
-  const product = label === 'release-candidate' ? 'CoReader-Rust' : 'CoReader-Rust-Test';
+  const product = label === 'electron-transition' ? 'CoReader' : label === 'release-candidate' ? 'CoReader-Rust' : 'CoReader-Rust-Test';
   const outFile = join(outDir, `${product}-${version}-Setup-win-x64.exe`);
   const stubBytes = readFileSync(stubExe);
   const ws = createWriteStream(outFile);
@@ -150,10 +150,13 @@ async function buildInstaller(version, label, appExe) {
 
 mkdirSync(outDir, { recursive: true });
 const rcVersion = process.env.COREADER_RUST_RC_VERSION;
-if (rcVersion) {
-  if (!/^\d+\.\d+\.\d+-rc\.[1-9]\d*$/.test(rcVersion)) throw new Error('Expected a Rust release candidate version.');
-  if (!process.env.COREADER_RUST_APP_EXE_A) throw new Error('Set COREADER_RUST_APP_EXE_A to the release candidate binary.');
-  const installer = await buildInstaller(rcVersion, 'release-candidate', appExeA);
+const transitionVersion = process.env.COREADER_RUST_TRANSITION_VERSION;
+if (rcVersion || transitionVersion) {
+  if (rcVersion && transitionVersion) throw new Error('Select either the release candidate or Electron transition package.');
+  if (rcVersion && !/^\d+\.\d+\.\d+-rc\.[1-9]\d*$/.test(rcVersion)) throw new Error('Expected a Rust release candidate version.');
+  if (transitionVersion && !/^\d+\.\d+\.\d*$/.test(transitionVersion)) throw new Error('Expected a stable version number for the Electron updater.');
+  if (!process.env.COREADER_RUST_APP_EXE_A) throw new Error('Set COREADER_RUST_APP_EXE_A to the Rust application binary.');
+  const installer = await buildInstaller(rcVersion || transitionVersion, rcVersion ? 'release-candidate' : 'electron-transition', appExeA);
   writeFileSync(join(outDir, 'SHA256SUMS.txt'), `${installer.sha256}  ${relative(outDir, installer.file)}\n`, 'utf8');
   console.log(JSON.stringify({ installers: [installer] }, null, 2));
 } else {

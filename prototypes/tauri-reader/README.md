@@ -14,13 +14,15 @@ npm run dev:tauri-preview
 
 启动脚本创建或复用 `node_modules/.coreader-tauri-preview/default/` 内的测试库，内含随项目提供的 *Attention Is All You Need*。如果要测试其他文档，可以在启动命令后用 `--` 传入本地 PDF 路径，文件会导入该测试库。Rust 宿主要求数据目录含有预览专用标记，WebView 配置也保存在此目录下。
 
-仅在隔离预览中设置 `COREADER_PDFIUM_WORKER_EXPERIMENT=1`，即可在「设置 → 显示设置」切换 PDFium 单、双 worker。该模式的两种配置均直接绘制原分辨率，关闭低清滚动预览。
+Windows Rust 版可在「设置 → 显示设置」切换 PDFium 单、双 worker，以及独立开启「PDFium 高清预渲染」。默认单 worker、关闭预渲染。双 worker 或开启高清预渲染时直接绘制原分辨率。空闲 worker 沿当前方向预绘最多三页，独立位图缓存最多 64 MiB。反向滚动、缩放或切换文档会清理旧任务和缓存。
 
-同一实验模式下可启用「PDFium 高清预渲染」。空闲 worker 沿滚动方向预绘最多三页，独立位图缓存最多 64 MiB。反向滚动、缩放或切换文档会清理旧预渲染任务和缓存。该选项默认关闭。
+隔离预览仍可设置 COREADER_PDFIUM_WORKER_EXPERIMENT=1，用于比较关闭低清滚动预览时的表现。
 
 Rust 安装包内保留离线推理引擎。发布模型时，将 `release/runtime/haidass/` 下的两个 GGUF 权重及对应许可证作为 `offline-models-v1` Release 的独立附件。设置中的下载按固定文件名和 SHA-256 校验，保存在用户数据目录的 `translation-models/`，安装包覆盖升级不会替换该目录。
 
-Windows 过渡测试包接受旧 Electron 应用内更新传入的 `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS`。它使用独立的安装目录和数据目录，调用 Rust 的 `--migrate-electron` 校验并合并旧库，然后启动 Rust 窗口。迁移失败时会在 Rust 安装目录写入 `electron-transition-error.txt`，并尝试启动旧 Electron。正式发布前还需验证线上更新清单和旧版回启。
+Windows 过渡包接受旧 Electron 应用内更新传入的 `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS`。安装器优先识别发起更新的进程，旧进程已退出时再从 Inno Setup 注册信息及默认目录寻找原版。它在独立的安装和数据目录中校验并合并旧库。只有 React 界面已启动且 Rust 能读取论文库，安装器才确认升级完成，并切换原先指向 Electron 的 Windows 快捷方式。任何安装、迁移或启动失败都会回滚 Rust 安装文件，保留原库、重新打开旧 Electron，并写入 `electron-transition-error.txt`。
+
+构建此候选包时，将 `COREADER_APP_VERSION` 与 `COREADER_RUST_TRANSITION_VERSION` 设为同一稳定版本号，将 `COREADER_RUST_APP_EXE_A` 指向 Release 模式编译的 Rust 宿主，并运行 `scripts/package-rust-test-win.mjs`。过渡包沿用旧更新器支持的 `CoReader-<version>-Setup-win-x64.exe` 文件名。用于隔离验收的稳定版本号无需发布到 GitHub；旧版启动的 Chromium 可以用专属本机 TLS 测试源检查同样的更新契约。
 
 Windows x64 的 Rust 预发布版采用独立安装和数据目录。安装后先关闭旧版和预发布版，再从 PowerShell 手动迁移旧库。
 

@@ -355,18 +355,18 @@ function DisplaySettings({ api = window.reader, value, onChange, highlightedSect
         <label>首选 PDF 渲染引擎
           <select aria-label="PDF 渲染引擎" value={value.pdfRendererPreference === 'pdfjs' ? 'pdfjs' : 'pdfium'}
             onChange={(event) => onChange({ pdfRendererPreference: event.target.value })}>
-            <option value="pdfium">{api.pdfium.workerExperiment ? 'PDFium' : 'PDFium 单 worker（默认）'}</option>
+            <option value="pdfium">{api.pdfium.advancedSettings ? 'PDFium' : 'PDFium 单 worker（默认）'}</option>
             <option value="pdfjs">PDF.js</option>
           </select>
         </label>
-        {api.pdfium.workerExperiment && value.pdfRendererPreference !== 'pdfjs' && <label>PDFium 工作进程数
+        {api.pdfium.advancedSettings && value.pdfRendererPreference !== 'pdfjs' && <label>PDFium 工作进程数
           <select value={value.pdfiumWorkerCount === 2 ? '2' : '1'}
             onChange={(event) => onChange({ pdfiumWorkerCount: Number(event.target.value) })}>
             <option value="1">单 worker</option>
             <option value="2">双 worker</option>
           </select>
         </label>}
-        {api.pdfium.workerExperiment && value.pdfRendererPreference !== 'pdfjs' && <label>PDFium 高清预渲染
+        {api.pdfium.advancedSettings && value.pdfRendererPreference !== 'pdfjs' && <label>PDFium 高清预渲染
           <input className="elr-glass-switch" type="checkbox" role="switch" checked={value.pdfiumPrefetch === true}
             onChange={(event) => onChange({ pdfiumPrefetch: event.target.checked })} />
         </label>}
