@@ -1,8 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { connectionNames } from '../model-capabilities.mjs';
 import { AccountConnections } from './account-connections.jsx';
 import { ModelSettings } from './settings.jsx';
-import { glassTintPreference } from './liquid-glass.mjs';
+import { glassTintPreference, primeGlassSurface } from './liquid-glass.mjs';
 import {
   chooseBingSaveDir,
   getBingWallpaperState,
@@ -26,6 +26,8 @@ import {
   writeReaderSettings,
 } from './reader-view.js';
 import { reduceMotion } from './surface-motion.js';
+import { notifyOfflineModelsChanged, useOfflineModels } from './offline-models.js';
+import { StableLabel } from './stable-label.jsx';
 
 export function ModelCenter({ api = window.reader, version, availableUpdate, initialTab = 'models', initialSection = '', navigationKey = 0, onUpdateFound, onClose, onSave, onConnectionsChange, onReplayTour }) {
   const dialog = useRef(null);
@@ -43,6 +45,7 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
   const [display, setDisplay] = useState(() => readReaderSettings());
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMessage, setUpdateMessage] = useState('');
+  const offline = useOfflineModels(api?.offlineModels);
 
   async function checkUpdateNow() {
     if (checkingUpdate) return;
@@ -69,9 +72,15 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
     if (mounted.current) setConnections((previous) => ({ ...previous, [connection.provider]: connection }));
   }
 
+  useLayoutEffect(() => {
+    const node = dialog.current;
+    node.showModal();
+    primeGlassSurface(node);
+    return () => { if (node.open) node.close(); };
+  }, []);
+
   useEffect(() => {
     mounted.current = true;
-    dialog.current.showModal();
     api.getModel().then((config) => {
       if (mounted.current) setValue(config);
     }).catch((error) => {
@@ -218,16 +227,18 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
     </div>
     <section id="model-center-panel-models" role="tabpanel" aria-labelledby="model-center-tab-models" className="model-center-pane" hidden={tab !== 'models'}>
       {problem && <p className="model-center-error" role="alert">{problem}</p>}
-      <AccountConnections api={api} connections={connections} onUpdate={update} onRefresh={(provider, force) => provider === 'chatgpt'
+      <AccountConnections api={api} connections={connections} glassEnabled={display.glassEnabled !== false} tone={tone} onUpdate={update} onRefresh={(provider, force) => provider === 'chatgpt'
         ? useAccount(() => api.chatgptStatus(), 'refresh') : refresh(provider, force)}
         chatgpt={{ account, pending: accountPending, problem: accountProblem,
           onLogin: (id) => useAccount(() => api.chatgptLogin(id), 'login'),
           onCancel: () => api.chatgptCancel().catch(() => {}),
           onSelect: (id) => useAccount(() => api.chatgptSelect(id), 'select'),
           onSignOut: () => useAccount(() => api.chatgptLogout(), 'logout') }} />
-      {value ? <ModelSettings api={api} value={value} connections={connections} updating={Boolean(updating || accountPending)} onSave={onSave} />
-        : !problem && <p className="model-center-loading" role="status">正在读取模型配置…</p>}
-      {api?.offlineModels && <OfflineModelDownloads service={api.offlineModels} />}
+      {value ? <ModelSettings api={api} value={value} connections={connections} offlineModels={api?.offlineModels ? offline.data?.models ?? [] : undefined} updating={Boolean(updating || accountPending)} onSave={onSave} />
+        : !problem && <div className="model-center-loading" role="status" aria-label="正在读取模型配置">
+          {[0, 1, 2].map((row) => <div key={row} aria-hidden="true"><span /><span /><span /></div>)}
+        </div>}
+      {api?.offlineModels && <OfflineModelDownloads service={api.offlineModels} offline={offline} />}
     </section>
     <section id="model-center-panel-display" role="tabpanel" aria-labelledby="model-center-tab-display" className="model-center-pane" hidden={tab !== 'display'}>
       <DisplaySettings api={api} value={display} onChange={updateDisplay} highlightedSection={highlightedSection} />
@@ -238,48 +249,54 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
   </dialog>;
 }
 
-function OfflineModelDownloads({ service }) {
-  const [data, setData] = useState({ models: [], active: null });
-  const [progress, setProgress] = useState(null);
+function OfflineModelDownloads({ service, offline }) {
+  const { data, progress, refresh } = offline;
+  const [pending, setPending] = useState('');
   const [problem, setProblem] = useState('');
-  useEffect(() => {
-    let active = true;
-    const stop = service.subscribe((event) => {
-      if (!active) return;
-      if (event.done) service.list().then((value) => { if (active) setData(value); }).catch(() => {});
-      else setProgress(event);
-    });
-    service.list().then((value) => { if (active) setData(value); },
-      (error) => { if (active) setProblem(error?.message || String(error)); });
-    return () => { active = false; stop(); };
-  }, [service]);
-  async function download(id) {
+  async function run(action, call) {
     setProblem('');
-    setProgress(null);
-    setData((previous) => ({ ...previous, active: id }));
-    try { await service.download(id); }
+    setPending(action);
+    try { await call(); }
     catch (error) {
       const message = error?.message || String(error);
       if (message !== 'CANCELED') setProblem(message);
     } finally {
-      try { setData(await service.list()); }
-      catch { setData((previous) => ({ ...previous, active: null })); }
+      await refresh();
+      notifyOfflineModelsChanged();
+      setPending('');
     }
   }
+  const busy = Boolean(pending || data?.active);
+  const displayDir = data?.dir?.replace(/^\\\\\?\\UNC\\/i, () => '\\\\').replace(/^\\\\\?\\([A-Za-z]:\\)/, '$1');
   return <div className="display-setting-group offline-model-downloads">
     <h3>离线翻译模型</h3>
-    {data.models.map((model) => {
-      const running = data.active === model.id;
+    {displayDir && <div className="bing-wallpaper-dir-setting offline-model-directory">
+      <div className="bing-wallpaper-dir-head">
+        <span>模型保存目录</span>
+        <div className="offline-model-actions">
+          <button type="button" disabled={busy} onClick={() => void run('choose', service.chooseDir)}>更改目录</button>
+          <button type="button" disabled={Boolean(pending)} onClick={() => void run('open', service.openDir)}>打开目录</button>
+          <button type="button" disabled={busy || data.isDefault} onClick={() => void run('reset', service.resetDir)}>恢复默认</button>
+        </div>
+      </div>
+      <div className="bing-wallpaper-dir-path" title={displayDir}>{displayDir}</div>
+    </div>}
+    {data?.models.map((model) => {
+      const running = data.active === model.id || pending === model.id;
       return <div className="display-setting-row" key={model.id}>
-        <span>{model.name}<span className="setting-current-value">
-          {Math.round(model.bytes / 1048576).toLocaleString('zh-CN')} MiB · {model.installed ? '已安装'
-            : running ? (progress?.id === model.id ? '下载 ' + progress.percent + '%' : '正在下载…') : '未安装'}
+        <span>{model.name}{model.installed && <span className="offline-model-installed">已安装</span>}<span className="setting-current-value">
+          {Math.round(model.bytes / 1048576).toLocaleString('zh-CN')} MiB{!model.installed && <> · {running ? <>下载 <span className="stable-percent">{progress?.id === model.id ? progress.percent : 0}%</span></> : '未安装'}</>}
         </span></span>
-        {running ? <button type="button" onClick={() => service.cancel().catch(() => setProblem('无法取消下载。'))}>取消下载</button>
-          : !model.installed && <button type="button" disabled={Boolean(data.active)} onClick={() => void download(model.id)}>下载</button>}
+        <div className="offline-model-actions">
+          <button type="button" disabled={!running && (busy || (model.installed && model.removable === false))}
+            onClick={() => running ? service.cancel().catch(() => setProblem('无法取消下载。'))
+              : model.installed ? void run('remove', () => service.remove(model.id)) : void run(model.id, () => service.download(model.id))}>
+            <StableLabel busy={running}>{running ? '取消下载' : model.installed ? '卸载' : '下载'}</StableLabel>
+          </button>
+        </div>
       </div>;
     })}
-    {problem && <p role="alert" className="model-center-error">{problem}</p>}
+    <div className="form-feedback-slot">{(problem || offline.problem) && <p role="alert" className="model-center-error">{problem || offline.problem}</p>}</div>
   </div>;
 }
 
@@ -606,7 +623,7 @@ function BingWallpaperSettings({ value, onChange, highlighted = false }) {
           </div>
           <div className="bing-wallpaper-actions">
             <button type="button" aria-pressed={favorited} disabled={!active || savingFav} onClick={handleToggleFavorite}>
-              {savingFav ? '保存中…' : favorited ? '★ 已收藏' : '☆ 收藏并下载'}
+              <StableLabel busy={savingFav}>{savingFav ? '保存中…' : favorited ? '★ 已收藏' : '☆ 收藏并下载'}</StableLabel>
             </button>
             {selectedDate && (
               <button type="button" onClick={() => onChange({ bingWallpaperDate: '' })}>跟随今日</button>
@@ -616,7 +633,7 @@ function BingWallpaperSettings({ value, onChange, highlighted = false }) {
             </button>
           </div>
         </div>
-        {favStatus && <p className="bing-wallpaper-status" role="status">{favStatus}</p>}
+        <div className="form-feedback-slot">{favStatus && <p className="bing-wallpaper-status" role="status">{favStatus}</p>}</div>
         {wallpaper.favorites.length > 0 && (
           <div className="elr-segmented-control" role="group" aria-label="壁纸列表切换">
             <button type="button" aria-pressed={!showingFavorites} onClick={() => setGalleryMode('recent')}>

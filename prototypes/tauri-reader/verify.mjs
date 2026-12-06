@@ -55,7 +55,12 @@ const originalNotes = readDb((db) => db.prepare('SELECT * FROM notes').all());
 
 function readDb(callback) {
   const db = new DatabaseSync(dbPath, { readOnly: true });
-  try { return callback(db); } finally { db.close(); }
+  try {
+    db.exec('PRAGMA busy_timeout = 3000');
+    return callback(db);
+  } finally {
+    db.close();
+  }
 }
 
 async function waitFor(check, label) {
@@ -198,6 +203,9 @@ await windowWith(dll, async (page, pid) => {
   const body = panel.getByRole('textbox', { name: '笔记正文' });
   await body.getByText('旧笔记正文').waitFor();
   assert.equal(await body.locator('strong').textContent(), '旧笔记正文');
+  assert.equal(await body.getAttribute('contenteditable'), 'false');
+  assert.equal(await title.count(), 0);
+  await panel.getByRole('button', { name: '编辑', exact: true }).click();
   await title.fill('Tauri 本文修改');
   await waitFor(async () => savedNote().title === 'Tauri 本文修改', 'paper note autosave');
   assert.deepEqual(JSON.parse(savedNote().body), legacy.body);
@@ -207,6 +215,7 @@ await windowWith(dll, async (page, pid) => {
   if (await backToList.isVisible()) await backToList.click();
   await panel.getByRole('button', { name: '全局笔记', exact: true }).click();
   await panel.locator('.elr-notes-item').filter({ hasText: 'Tauri 本文修改' }).click();
+  await panel.getByRole('button', { name: '编辑', exact: true }).click();
   await title.fill(sharedTitle);
   await waitFor(async () => savedNote().title === sharedTitle, 'global note autosave');
   const row = savedNote();
@@ -246,7 +255,7 @@ await windowWith(dll, async (page) => {
   const notebook = page.locator('.pl-notes-main');
   await notebook.locator('.elr-notes-item').filter({ hasText: sharedTitle }).click();
   const title = notebook.getByRole('textbox', { name: '笔记标题' });
-  assert.equal(await title.inputValue(), sharedTitle);
+  await notebook.getByRole('heading', { name: sharedTitle }).waitFor();
   await notebook.locator('.elr-notes-source-link').filter({ hasText: '第 2 页' }).click();
   await waitForPage(page, 2, noteRaster);
   assert.equal(Number((await page.locator('.elr-reader-page').textContent()).split('/')[0]), 2);
@@ -261,6 +270,65 @@ await windowWith(dll, async (page) => {
   await notebook.getByRole('textbox', { name: '笔记正文' }).fill('隔离临时正文');
   await waitFor(async () => readDb(db => db.prepare('SELECT preview FROM notes WHERE id=?').get(created.id).preview === '隔离临时正文'),
     'new note body autosave');
+  const body = notebook.getByRole('textbox', { name: '笔记正文' });
+  for (const label of ['插入图片', '插入链接']) {
+    assert.equal(await notebook.locator('.elr-notes-format-insert button[aria-label="' + label + '"] svg').count(), 1);
+    assert.equal(await notebook.locator('.elr-notes-more-formats button[aria-label="' + label + '"] svg').count(), 1);
+  }
+  await body.evaluate(async (element) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1000;
+    canvas.height = 700;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#2657a9';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    const clipboard = new DataTransfer();
+    clipboard.items.add(new File([blob], 'isolated.png', { type: 'image/png' }));
+    element.dispatchEvent(new ClipboardEvent('paste', { clipboardData: clipboard, bubbles: true, cancelable: true }));
+  });
+  const pasted = body.locator('img[alt="isolated.png"]');
+  await pasted.waitFor();
+  await waitFor(async () => await pasted.evaluate((image) => image.naturalWidth > 0), 'decoded clipboard image');
+  const imageSize = await pasted.evaluate((image) => {
+    window.fixtureNoteImage = image;
+    const { width, height } = image.getBoundingClientRect();
+    return { width, height, naturalWidth: image.naturalWidth, opacity: getComputedStyle(image).opacity };
+  });
+  assert.equal(imageSize.naturalWidth, 1000);
+  assert.equal(imageSize.opacity, '1');
+  assert.ok(imageSize.width <= 460 && imageSize.height <= 260 && Math.abs(imageSize.width / imageSize.height - 10 / 7) < .02);
+  await title.fill('隔离临时全局笔记 修订');
+  await title.fill('隔离临时全局笔记');
+  assert.equal(await pasted.evaluate((image) => image === window.fixtureNoteImage && image.complete), true);
+  const insertLink = notebook.getByRole('button', { name: '插入链接', exact: true });
+  if (!await insertLink.isVisible()) await notebook.getByRole('button', { name: '更多格式', exact: true }).click();
+  await insertLink.click();
+  const targetLink = 'https://example.invalid/note-link';
+  await notebook.getByLabel('链接地址').fill(targetLink);
+  await notebook.getByRole('button', { name: '保存链接', exact: true }).click();
+  const link = body.locator(`a[href="${targetLink}"]`);
+  await link.waitFor({ timeout: 5000 }).catch(async (error) => {
+    const state = await body.evaluate((element) => ({
+      contents: element.editor?.getJSON(), selection: element.editor?.state.selection.toJSON(),
+    }));
+    throw new Error(`Could not find inserted note link: ${JSON.stringify(state)}`, { cause: error });
+  });
+  await page.evaluate(() => {
+    window.noteLinkClicks = [];
+    window.reader.openLink = async (href) => { window.noteLinkClicks.push(href); };
+  });
+  await link.click();
+  assert.deepEqual(await page.evaluate(() => window.noteLinkClicks), []);
+  await link.click({ modifiers: ['Control'] });
+  assert.deepEqual(await page.evaluate(() => window.noteLinkClicks), [targetLink]);
+  await notebook.getByRole('button', { name: '完成', exact: true }).click();
+  await notebook.getByRole('heading', { name: '隔离临时全局笔记' }).waitFor();
+  assert.equal(await body.getAttribute('contenteditable'), 'false');
+  assert.equal(await pasted.evaluate((image) => image === window.fixtureNoteImage && image.complete), true);
+  await link.click();
+  assert.deepEqual(await page.evaluate(() => window.noteLinkClicks), [targetLink, targetLink]);
+  console.log('Notes: decoded and size-limited clipboard image, stable photo node through edits and read mode, and link clicks');
   await notebook.getByRole('button', { name: '笔记操作' }).click();
   await notebook.getByRole('button', { name: '删除笔记', exact: true }).click();
   await notebook.getByRole('button', { name: '确认删除' }).click();
@@ -268,6 +336,7 @@ await windowWith(dll, async (page) => {
   console.log('Restart: saved note, global-to-original page jump, new note and delete');
 
   await notebook.locator('.elr-notes-item').filter({ hasText: sharedTitle }).click();
+  await notebook.getByRole('button', { name: '编辑', exact: true }).click();
   await title.waitFor();
   await page.evaluate(() => {
     const timer = window.setTimeout.bind(window);
@@ -280,7 +349,7 @@ await windowWith(dll, async (page) => {
   await globalNotebook(page);
   await notebook.locator('.elr-notes-item').filter({ hasText: sharedTitle }).click();
   await notebook.getByText('已恢复未保存的草稿，请点击重试。').waitFor();
-  assert.equal(await title.inputValue(), draftTitle);
+  await notebook.getByRole('heading', { name: draftTitle }).waitFor();
   await notebook.getByRole('button', { name: '重试', exact: true }).click();
   await waitFor(async () => savedNote().title === draftTitle, 'recovered draft save');
   console.log('Unsaved draft restored on reload and saved to its original record');

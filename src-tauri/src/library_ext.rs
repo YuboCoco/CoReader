@@ -1249,6 +1249,12 @@ impl Library {
         Ok(())
     }
 
+    pub fn remove_setting(&self, key: &str) -> Result<(), String> {
+        self.connection()?.execute("DELETE FROM settings WHERE key = ?1", [key])
+            .map_err(|_| "无法清空配置。")?;
+        Ok(())
+    }
+
     pub fn set_settings(&self, values: &[(String, Value)]) -> Result<(), String> {
         let mut db = self.connection()?;
         let tx = db

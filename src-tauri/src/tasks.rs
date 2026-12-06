@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PAGE_BREAK: &str = "[[COREADER_PAGE_BREAK]]";
+const MATH_FORMAT: &str = r"数学符号和公式使用 KaTeX 兼容 LaTeX，行内 $...$，独立公式 $$...$$，多行使用 \begin{aligned}...\end{aligned}，勿用反引号或 Unicode 上下标代替。";
+const AGENT_PROMPT: &str = "你是严谨的论文阅读助手，只能依据提供的论文原文作答，不得编造不存在的结论。PDF 文本若丢失上下标或分式，只在上下文能支持时还原，否则说明不确定。";
 const VALID_ROUTES: &[&str] = &[
     "translate",
     "agent",
@@ -247,10 +249,13 @@ impl TaskManager {
                 let prompt = format!(
                     "术语：{term}\n上下文：{surrounding}\n\n请用简洁准确的简体中文解释该学术术语在本文语境下的含义与作用。"
                 );
+                let term_system = format!(
+                    "你是严谨的英文学术论文阅读助手，请用简体中文解释术语。{MATH_FORMAT}"
+                );
                 let res = self.models.complete_model(
                     &sel,
                     &key,
-                    "你是严谨的英文学术论文阅读助手，请用简体中文解释术语。",
+                    &term_system,
                     &json!(prompt),
                     None,
                     Some(cancel),
@@ -274,47 +279,63 @@ impl TaskManager {
             "figure" | "formula" => {
                 let paper = input.get("paper").and_then(Value::as_str).unwrap_or("");
                 let page = input.get("page").and_then(Value::as_u64).unwrap_or(1);
-                let caption = input
-                    .get("formula")
-                    .or_else(|| input.get("caption"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let kind = visual_kind(route, input);
+                let formula = input["formula"].as_str().unwrap_or_default();
+                let caption = input["caption"].as_str().unwrap_or_default();
                 let context = input
                     .get("context")
                     .or_else(|| input.get("text"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let image = input.get("image").and_then(Value::as_str);
-                let sys = if route == "formula" {
-                    "你是学术论文公式解析专家，请用简体中文清晰解释公式含义、各符号定义与推导直觉，使用标准 LaTeX（行内 $...$，块级 $$...$$）。"
-                } else {
-                    "你是学术论文图表解析专家，请用简体中文详细解读该图表展示的核心方法/实验结果与关键结论。"
-                };
-                let user = format!("页码：第 {page} 页\n标题/公式：{caption}\n页面上下文：{context}");
+                if route == "figure" && image.is_none_or(|value| !valid_visual_image(value, 4_000_000)) {
+                    return Ok(json!({"ok": false, "code": "figure-image"}));
+                }
+                if image.is_some() && (sel.images == "no" || (sel.images == "auto" && sel.provider == "deepseek"
+                    && !sel.model.starts_with("deepseek-flash") && !sel.model.starts_with("deepseek-v4-flash")
+                    && !sel.model.starts_with("deepseek-v4.1-flash"))) {
+                    return Ok(json!({"ok": false, "code": "figure-model"}));
+                }
+                let sys = visual_prompt(kind);
+                let context: String = context.chars().take(2600).collect();
+                let formula_hint: String = formula.chars().take(4000).collect();
+                let title: String = caption.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+                let user = format!("页码：第 {page} 页\n图注：{title}\n提取文字（仅供参考）：{formula_hint}\n页面上下文：{context}");
                 let out = self.models.complete_model(
                     &sel,
                     &key,
-                    sys,
+                    &sys,
                     &json!(user),
                     image,
                     Some(cancel),
                     Some(4096),
-                )?;
+                );
+                let out = match out {
+                    Err(error) if image.is_some() && visual_capability_error(&error) =>
+                        return Ok(json!({"ok": false, "code": "figure-model"})),
+                    result => result?,
+                };
                 let meta = make_meta(&out.actual_model);
+                let latex = (kind == "formula").then(|| leading_latex(&out.text)).flatten();
+                let preview = input["preview"].as_str().filter(|value| valid_visual_image(value, 140_000));
                 let record = json!({
                     "id": job_id,
                     "page": page,
-                    "kind": route,
+                    "kind": kind,
                     "text": out.text,
-                    "title": caption.chars().take(300).collect::<String>(),
+                    "title": title,
+                    "caption": title,
+                    "formula": formula_hint,
+                    "latex": latex,
                     "position": input.get("position").cloned().unwrap_or(Value::Null),
-                    "preview": image.unwrap_or(""),
+                    "preview": preview,
                     "metadata": meta,
                 });
                 self.library.save_research(paper, "figure", job_id, &record)?;
                 let mut reply = meta;
                 reply["ok"] = json!(true);
                 reply["text"] = json!(out.text);
+                reply["latex"] = json!(latex);
                 Ok(reply)
             }
             "summary" => {
@@ -328,10 +349,13 @@ impl TaskManager {
                 let max_direct_chars = (sel.context_window * 2).clamp(24_000, 180_000);
                 let (summary_text, actual_model, mode, chunks_total, failed_chunks) =
                     if body.chars().count() <= max_direct_chars {
+                        let direct_system = format!(
+                            "你是资深学术论文精读专家。请用结构化简体中文 Markdown 输出论文深度分析，涵盖：1) 研究问题与核心贡献；2) 方法架构与关键设计；3) 实验设置、主要结果与消融发现；4) 局限性与启发。{MATH_FORMAT}"
+                        );
                         let out = self.models.complete_model(
                             &sel,
                             &key,
-                            "你是资深学术论文精读专家。请用结构化简体中文 Markdown 输出论文深度分析，涵盖：1) 研究问题与核心贡献；2) 方法架构与关键设计；3) 实验设置、主要结果与消融发现；4) 局限性与启发。公式使用标准 LaTeX。",
+                            &direct_system,
                             &json!(format!("以下是论文正文内容：\n\n{body}")),
                             None,
                             Some(cancel),
@@ -357,10 +381,11 @@ impl TaskManager {
                                 "这是论文第 {}/{total} 段正文，请提炼关键研究动机、方法细节、公式与实验数据（简体中文要点）：\n\n{chunk}",
                                 idx + 1
                             );
+                            let chunk_system = format!("你是学术论文分段提炼助手。{MATH_FORMAT}");
                             match self.models.complete_model(
                                 &sel,
                                 &key,
-                                "你是学术论文分段提炼助手。",
+                                &chunk_system,
                                 &json!(prompt),
                                 None,
                                 Some(cancel),
@@ -374,7 +399,7 @@ impl TaskManager {
                                     match self.models.complete_model(
                                         &sel,
                                         &key,
-                                        "你是学术论文分段提炼助手。",
+                                        &chunk_system,
                                         &json!(prompt),
                                         None,
                                         Some(cancel),
@@ -393,10 +418,13 @@ impl TaskManager {
                         }
                         Self::set_progress(job, cancel, "synthesizing", "正在汇总生成完整论文分析…");
                         let combined = notes.join("\n\n");
+                        let synth_system = format!(
+                            "你是资深学术论文精读专家。请基于分段提炼笔记综合撰写一份完整的简体中文 Markdown 论文分析报告。{MATH_FORMAT}"
+                        );
                         let synth = self.models.complete_model(
                             &sel,
                             &key,
-                            "你是资深学术论文精读专家。请基于分段提炼笔记综合撰写一份完整的简体中文 Markdown 论文分析报告。",
+                            &synth_system,
                             &json!(combined),
                             None,
                             Some(cancel),
@@ -406,6 +434,7 @@ impl TaskManager {
                     };
                 let meta = make_meta(&actual_model);
                 let record = json!({
+                    "format": "detailed-markdown",
                     "text": summary_text,
                     "mode": mode,
                     "coverage": { "total": chunks_total, "completed": chunks_total.saturating_sub(failed_chunks) },
@@ -429,7 +458,7 @@ impl TaskManager {
         let override_sel = input.get("translationModel").filter(|v| v.is_object());
         let is_parallel = input.get("parallel").and_then(Value::as_bool).unwrap_or(false)
             || input.get("parallelParts").is_some();
-        let center_pref = if override_sel.is_none() {
+        let mut center_pref = if override_sel.is_none() {
             if is_parallel {
                 self.models
                     .parallel_translation_preference()
@@ -440,6 +469,25 @@ impl TaskManager {
         } else {
             Value::Null
         };
+        let missing_local = |preference: &Value| {
+            preference.get("mode").and_then(Value::as_str) == Some("local")
+                && !preference.get("model").and_then(Value::as_str)
+                    .and_then(|id| self.local.model_path(id)).is_some()
+        };
+        if is_parallel && missing_local(&center_pref) {
+            center_pref = self.models.translation_preference();
+        }
+        if missing_local(&center_pref) {
+            let question = self.models.current_config();
+            if question.get("model").and_then(Value::as_str).is_some_and(|model| !model.is_empty())
+                && question.get("provider").and_then(Value::as_str).is_some_and(|provider| self.models.has_connection(provider)) {
+                center_pref = json!({"mode":"configured"});
+            } else if let Some(model) = crate::local_inference::OFFLINE_MODELS.iter().find(|model| self.local.model_path(model.id).is_some()) {
+                center_pref = json!({"mode":"local", "model":model.id});
+            } else {
+                return Err("请先下载离线模型或选择在线翻译模型。".into());
+            }
+        }
 
         let local_model = if let Some(ov) = override_sel {
             if ov.get("provider").and_then(Value::as_str) == Some("local") {
@@ -968,7 +1016,7 @@ impl TaskManager {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let mode = input.get("mode").and_then(Value::as_str).unwrap_or("full");
+        let mode = if input["scope"] == "page" || input["mode"] == "page" { "page" } else { "full" };
         let current_page = input.get("page").and_then(Value::as_u64).unwrap_or(1);
 
         let snippets = select_relevant_pages(&pages, question, mode, current_page);
@@ -982,7 +1030,7 @@ impl TaskManager {
                 format!(
                     "问：{}\n答：{}",
                     t.get("question").and_then(Value::as_str).unwrap_or(""),
-                    t.get("answer").and_then(Value::as_str).unwrap_or("")
+                    t.get("text").or_else(|| t.get("answer")).and_then(Value::as_str).unwrap_or("")
                 )
             })
             .collect::<Vec<_>>()
@@ -995,7 +1043,7 @@ impl TaskManager {
         let out = self.models.complete_model(
             sel,
             key,
-            "你是严谨的论文阅读助手，只能依据提供的论文原文作答，不得编造不存在的结论。",
+            &format!("{AGENT_PROMPT} {MATH_FORMAT}"),
             &json!(prompt),
             None,
             Some(cancel),
@@ -1007,13 +1055,56 @@ impl TaskManager {
             "answer": out.text.trim(),
             "mode": mode,
             "page": current_page,
-            "citations": extract_page_citations(&out.text, pages.len()),
+            "citations": extract_page_citations(&out.text, input["pageCount"].as_u64().unwrap_or(0) as usize),
+            "quotes": input["quotes"].as_array().map(|items| items.iter().take(6).collect::<Vec<_>>()).unwrap_or_default(),
             "followUps": [],
             "metadata": make_meta(&out.actual_model),
         });
         let saved = self.library.append_agent_turn(paper, &turn)?;
         Ok(json!({ "ok": true, "turn": saved }))
     }
+}
+
+fn visual_kind<'a>(route: &str, input: &'a Value) -> &'a str {
+    if route == "formula" { return "formula"; }
+    match input["kind"].as_str() {
+        Some(kind @ ("table" | "formula")) => kind,
+        _ => "figure",
+    }
+}
+
+fn visual_prompt(kind: &str) -> String {
+    let prompt = match kind {
+        "table" => "解释论文表格的目的、行列含义、指标与主要比较。区分可见数值与附近文字的陈述。",
+        "formula" => "解释论文公式。提供截图时以图像为准，提取文本仅供参考，可能丢失上下标、分式或矩阵。能可靠辨认时，首先用独立的 $$ ... $$ 完整还原公式，再分步解释各符号、含义和在论文中的作用。无法可靠还原时明确说明。",
+        _ => "解释论文插图的子图、图例、坐标轴、主要发现和在论文中的作用。区分图像证据与作者的陈述。",
+    };
+    format!("{prompt} 用简体中文 Markdown。仅依据图像（如有）和附近上下文。不猜测看不清的数值、标签或符号。{MATH_FORMAT}")
+}
+
+fn valid_visual_image(value: &str, max: usize) -> bool {
+    value.len() <= max && value.split_once(";base64,").is_some_and(|(mime, bytes)| {
+        let content = bytes.trim_end_matches('=');
+        matches!(mime, "data:image/png" | "data:image/jpeg") && !content.is_empty() && bytes.len() % 4 == 0
+            && bytes.len() - content.len() <= 2
+            && content.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'+' | b'/'))
+    })
+}
+
+fn visual_capability_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    ["does not support image", "does not support vision", "image inputs are not supported",
+        "only supports text", "unsupported image input", "image_url is not supported", "不支持图像输入", "不支持图片输入"]
+        .iter().any(|message| lower.contains(message))
+}
+
+fn leading_latex(text: &str) -> Option<&str> {
+    let value = text.trim();
+    let value = value.strip_prefix("```markdown").or_else(|| value.strip_prefix("```md")).unwrap_or(value).trim_start();
+    let (body, close) = value.strip_prefix("$$").map(|body| (body, "$$"))
+        .or_else(|| value.strip_prefix(r"\[").map(|body| (body, r"\]")))?;
+    let latex = body.split_once(close)?.0.trim();
+    (!latex.is_empty() && latex.len() <= 8192).then_some(latex)
 }
 
 fn is_uuid_like(s: &str) -> bool {
@@ -1218,6 +1309,24 @@ fn extract_page_citations(answer: &str, max_page: usize) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_routes_distinguish_formula_table_and_figure() {
+        for (kind, expected) in [("table", "行列"), ("formula", "图像为准"), ("figure", "子图")] {
+            let actual = visual_kind("figure", &json!({"kind": kind})).to_string();
+            assert_eq!(actual, kind);
+            let prompt = visual_prompt(&actual);
+            assert!(prompt.contains(expected) && prompt.contains("$$...$$") && prompt.contains(r"\begin{aligned}"));
+        }
+        assert_eq!(visual_kind("formula", &json!({"kind": "table"})), "formula");
+        assert_eq!(leading_latex("$$x_{i}$$\n解释"), Some("x_{i}"));
+        assert_eq!(leading_latex("从 $100 到 $200"), None);
+        assert!(valid_visual_image("data:image/jpeg;base64,YQ==", 100));
+        assert!(!valid_visual_image("data:image/svg+xml;base64,YQ==", 100));
+        assert!(visual_capability_error("The model does not support image inputs"));
+        assert!(!visual_capability_error("Network request timed out"));
+        assert!(AGENT_PROMPT.contains("丢失上下标") && MATH_FORMAT.contains("勿用反引号"));
+    }
 
     #[test]
     fn body_only_paper_truncates_references_after_15_percent() {

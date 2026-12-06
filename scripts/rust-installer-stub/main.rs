@@ -3,7 +3,8 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -79,6 +80,40 @@ fn replace_file_from_stage(staged: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|e| format!("替换文件 {} 失败: {e}", dest.display()))
 }
 
+fn safe_install_entry(root: &Path, name: &str) -> Result<(), String> {
+    let mut resolved = root.to_path_buf();
+    if name.is_empty() || name.contains(':') || name.split(['/', '\\']).any(|part| part.is_empty() || part.ends_with(['.', ' '])) {
+        return Err(format!("非法安装路径: {name}"));
+    }
+    for component in Path::new(name).components() {
+        let Component::Normal(part) = component else { return Err(format!("非法安装路径: {name}")) };
+        resolved.push(part);
+        match resolved.symlink_metadata() {
+            Ok(metadata) if metadata.file_attributes() & 0x400 != 0 => return Err(format!("安装路径包含重解析点: {name}")),
+            Ok(_) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(format!("无法检查安装路径 {name}: {error}")),
+        }
+    }
+    Ok(())
+}
+
+fn obsolete_files(target: &Path, next: &[String]) -> Result<Vec<String>, String> {
+    let previous = match fs::read_to_string(target.join("install-manifest.txt")) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("无法读取旧安装清单: {error}")),
+    };
+    let next: BTreeSet<_> = next.iter().map(|entry| entry.replace('\\', "/").to_lowercase()).collect();
+    let mut old = BTreeSet::new();
+    for entry in previous.lines().filter(|entry| !entry.is_empty()) {
+        safe_install_entry(target, entry)?;
+        let key = entry.replace('\\', "/");
+        if !next.contains(&key.to_lowercase()) && target.join(entry).is_file() { old.insert(key); }
+    }
+    Ok(old.into_iter().collect())
+}
+
 fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid: Option<u32>, verify: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     if let Some(pid) = wait_pid {
         // Wait briefly for the launching app process to exit before replacing files
@@ -120,9 +155,7 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
             file.read_exact(&mut path_bytes)
                 .map_err(|e| e.to_string())?;
             let rel = String::from_utf8(path_bytes).map_err(|_| "归档路径编码无效。")?;
-            if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
-                return Err(format!("非法安装路径: {rel}"));
-            }
+            safe_install_entry(target_dir, &rel)?;
             let file_size = read_u64_le(&mut file)?;
             let staged_path = stage_dir.join(&rel);
             if let Some(parent) = staged_path.parent() {
@@ -168,6 +201,13 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
     }
     let mut commit_files = staged_files.clone();
     commit_files.push("install-manifest.txt".to_string());
+    let obsolete = match obsolete_files(target_dir, &commit_files) {
+        Ok(files) => files,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(error);
+        }
+    };
 
     // Phase 2: Back up all existing target files (including install-manifest.txt) that will be replaced
     fs::create_dir_all(&rollback_dir).map_err(|e| {
@@ -176,7 +216,7 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
     })?;
     let mut backed_up: Vec<String> = Vec::new();
     let backup_res = (|| -> Result<(), String> {
-        for rel in &commit_files {
+        for rel in commit_files.iter().chain(&obsolete) {
             let existing = target_dir.join(rel);
             if existing.is_file() {
                 let bak = rollback_dir.join(rel);
@@ -201,20 +241,20 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
     // on ANY failure, roll back ALL changes and clean up stage/rollback directories!
     let mut replaced: Vec<String> = Vec::new();
     let mut added_new: Vec<String> = Vec::new();
+    let mut removed_old = Vec::new();
     let backed_up_set: BTreeSet<&str> = backed_up.iter().map(String::as_str).collect();
     let mut commit_err: Option<String> = None;
 
     for rel in &commit_files {
         let staged_path = stage_dir.join(rel);
         let dest = target_dir.join(rel);
+        if backed_up_set.contains(rel.as_str()) {
+            replaced.push(rel.clone());
+        } else {
+            added_new.push(rel.clone());
+        }
         match replace_file_from_stage(&staged_path, &dest) {
-            Ok(()) => {
-                if backed_up_set.contains(rel.as_str()) {
-                    replaced.push(rel.clone());
-                } else {
-                    added_new.push(rel.clone());
-                }
-            }
+            Ok(()) => {},
             Err(e) => {
                 commit_err = Some(e);
                 break;
@@ -223,14 +263,23 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
     }
 
     if commit_err.is_none() {
-        commit_err = verify().err();
+        commit_err = (|| {
+            for rel in &obsolete {
+                let file = target_dir.join(rel);
+                fs::OpenOptions::new().write(true).open(&file)
+                    .map_err(|e| format!("旧文件被占用或拒绝访问 {}: {e}", file.display()))?;
+                fs::remove_file(&file).map_err(|e| format!("无法清理旧安装文件 {}: {e}", file.display()))?;
+                removed_old.push(rel);
+            }
+            verify()
+        })().err();
     }
     if let Some(err) = commit_err {
         // Atomic rollback: restore every replaced file and remove every newly added file
         for rel in &added_new {
             let _ = fs::remove_file(target_dir.join(rel));
         }
-        for rel in &replaced {
+        for rel in replaced.iter().chain(removed_old.into_iter()) {
             let bak = rollback_dir.join(rel);
             let dest = target_dir.join(rel);
             if bak.is_file() {
@@ -246,6 +295,9 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
     // Phase 4: Clean temporary directories
     let _ = fs::remove_dir_all(&stage_dir);
     let _ = fs::remove_dir_all(&rollback_dir);
+    for rel in &obsolete {
+        if let Some(parent) = target_dir.join(rel).parent() { prune_empty_parents(parent, target_dir); }
+    }
 
     if !silent {
         println!(
@@ -266,11 +318,8 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
 
 fn prune_empty_parents(dir: &Path, stop_at: &Path) {
     let mut cur = dir.to_path_buf();
-    while cur.starts_with(stop_at) {
+    while cur != stop_at && cur.starts_with(stop_at) {
         if fs::remove_dir(&cur).is_err() {
-            break;
-        }
-        if cur == stop_at {
             break;
         }
         let Some(parent) = cur.parent() else {
@@ -504,5 +553,68 @@ fn main() {
     if let Err(e) = res {
         eprintln!("错误: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (PathBuf, PathBuf, PathBuf) {
+        let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = env::temp_dir().join(format!("coreader-installer-test-{}-{id}", std::process::id()));
+        let target = root.join("install");
+        fs::create_dir_all(target.join("runtime/haidass")).unwrap();
+        fs::write(target.join("runtime/haidass/engine.bin"), b"old").unwrap();
+        fs::write(target.join("install-manifest.txt"), "runtime/haidass/engine.bin\n").unwrap();
+        fs::write(target.join("keep.txt"), b"user file").unwrap();
+        let payload = root.join("archive.dat");
+        let rel = b"runtime/translation/engine.bin";
+        let mut archive = File::create(&payload).unwrap();
+        archive.write_all(&5u32.to_le_bytes()).unwrap();
+        archive.write_all(b"0.2.5").unwrap();
+        archive.write_all(&1u32.to_le_bytes()).unwrap();
+        archive.write_all(&(rel.len() as u32).to_le_bytes()).unwrap();
+        archive.write_all(rel).unwrap();
+        archive.write_all(&3u64.to_le_bytes()).unwrap();
+        archive.write_all(b"new").unwrap();
+        archive.write_all(&0u64.to_le_bytes()).unwrap();
+        archive.write_all(MAGIC).unwrap();
+        (root, target, payload)
+    }
+
+    #[test]
+    fn upgrade_cleans_obsolete_files_and_preserves_unlisted_files() {
+        let (root, target, payload) = fixture();
+        install(&payload, &target, true, false, None, || Ok(())).unwrap();
+        assert!(!target.join("runtime/haidass").exists());
+        assert_eq!(fs::read(target.join("runtime/translation/engine.bin")).unwrap(), b"new");
+        assert!(target.join("keep.txt").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_verification_restores_obsolete_files_and_manifest() {
+        let (root, target, payload) = fixture();
+        assert!(install(&payload, &target, true, false, None, || Err("test failure".into())).is_err());
+        assert_eq!(fs::read(target.join("runtime/haidass/engine.bin")).unwrap(), b"old");
+        assert_eq!(fs::read_to_string(target.join("install-manifest.txt")).unwrap(), "runtime/haidass/engine.bin\n");
+        assert!(!target.join("runtime/translation/engine.bin").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn locked_obsolete_file_aborts_and_restores_previous_install() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (root, target, payload) = fixture();
+        let obsolete = target.join("runtime/haidass/engine.bin");
+        let locked = fs::OpenOptions::new().read(true).share_mode(1).open(&obsolete).unwrap();
+        let error = install(&payload, &target, true, false, None, || panic!("must not verify a partial installation")).unwrap_err();
+        assert!(error.contains("旧文件被占用"));
+        drop(locked);
+        assert_eq!(fs::read(obsolete).unwrap(), b"old");
+        assert_eq!(fs::read_to_string(target.join("install-manifest.txt")).unwrap(), "runtime/haidass/engine.bin\n");
+        assert!(!target.join("runtime/translation/engine.bin").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -76,6 +76,10 @@ export async function installTauriReader() {
       list: () => invoke('reader_offline_models'),
       download: (id) => invoke('reader_offline_model_download', { id }),
       cancel: () => invoke('reader_offline_model_cancel'),
+      chooseDir: () => invoke('reader_offline_model_choose_dir'),
+      resetDir: () => invoke('reader_offline_model_reset_dir'),
+      openDir: () => invoke('reader_offline_model_open_dir'),
+      remove: (id) => invoke('reader_offline_model_delete', { id }),
       subscribe(callback) {
         let disposed = false;
         let unlisten;

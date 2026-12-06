@@ -12,6 +12,7 @@ import List from 'kubai-icons-react/duotone/icons/list';
 import Search from 'kubai-icons-react/duotone/icons/search';
 import Table from 'kubai-icons-react/duotone/icons/table';
 import { animateCoverTransition, fittedImageRect } from './surface-motion.js';
+import { watchFloatingSurface } from './floating-surface.js';
 import appIcon from '../../assets/coreader-cr.png';
 import wordmark from '../../assets/coreader-wordmark-duo.png';
 import { ensurePdfJs, indexPaper, postReader, readStore, readerDesktop, renderPaperCover, writeStore } from './desktop-runtime.js';
@@ -228,13 +229,19 @@ function PaperTagPicker({ catalog, selected, onChange, onCreate, busy }) {
   const triggerRef = useRef(null);
   const searchRef = useRef(null);
   const listRef = useRef(null);
+  const panelRef = useRef(null);
   const full = selected.length >= 64;
   const query = normalize(filter.trim());
   const filtered = query ? catalog.filter((tag) => normalize(tag).includes(query)) : catalog;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
-    requestAnimationFrame(() => searchRef.current?.focus());
+    const node = panelRef.current;
+    node.showPopover({ source: triggerRef.current });
+    const unwatch = watchFloatingSurface(node, triggerRef.current, { matchWidth: true, dismiss: () => {
+      if (node.matches(':popover-open')) node.hidePopover();
+    } });
+    const focus = requestAnimationFrame(() => searchRef.current?.focus({ preventScroll: true }));
     const onPointerDown = (event) => {
       if (!wrapRef.current?.contains(event.target)) {
         setOpen(false);
@@ -242,7 +249,12 @@ function PaperTagPicker({ catalog, selected, onChange, onCreate, busy }) {
       }
     };
     document.addEventListener('pointerdown', onPointerDown, true);
-    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      cancelAnimationFrame(focus);
+      unwatch();
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      if (node.matches(':popover-open')) node.hidePopover();
+    };
   }, [open]);
 
   function closePanel(focusTrigger = false) {
@@ -316,7 +328,8 @@ function PaperTagPicker({ catalog, selected, onChange, onCreate, busy }) {
           <span>{triggerText}</span>
           <span className="pl-menu-caret" aria-hidden="true" />
         </button>
-        {open && <div className="pl-tag-combobox" onKeyDown={onPanelKeyDown}>
+        {open && <div ref={panelRef} popover="auto" className="pl-tag-combobox" onKeyDown={onPanelKeyDown}
+          onToggle={(event) => { if (event.newState === 'closed') closePanel(); }}>
           <input ref={searchRef} type="search" className="pl-tag-search" value={filter}
             role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="pl-existing-tag-listbox"
             aria-label="搜索已有标签" placeholder="搜索标签…"
@@ -374,12 +387,11 @@ function CategoryMenu({ entry, dismiss, create, remove }) {
   useLayoutEffect(() => {
     const node = menu.current;
     node.showPopover({ source: entry.trigger });
-    const { width, height } = node.getBoundingClientRect();
-    const fit = (point, size, limit) => Math.max(8, Math.min(point, limit - size - 8));
-    node.style.left = fit(entry.x, width, window.innerWidth) + 'px';
-    node.style.top = fit(entry.y, height, window.innerHeight) + 'px';
+    const unwatch = watchFloatingSurface(node, entry.trigger, { point: entry, dismiss: () => {
+      if (node.matches(':popover-open')) node.hidePopover();
+    } });
     node.querySelector('button').focus({ preventScroll: true });
-    return () => { if (node.matches(':popover-open')) node.hidePopover(); };
+    return () => { unwatch(); if (node.matches(':popover-open')) node.hidePopover(); };
   }, [entry]);
 
   function close() {
@@ -476,7 +488,7 @@ function LibraryDialog({ title, cancel, submit, busy, issue, children, action = 
           <div key={editing ? 'edit' : 'view'} className="pl-details-fields">{children}{error}</div>
           {footer}
         </div>
-      </> : <><h2>{title}</h2>{children}{error}{footer}</>}
+      </> : <><h2>{title}</h2><div className="pl-dialog-body">{children}{error}</div>{footer}</>}
     </form>
   </dialog>;
 }
@@ -868,6 +880,9 @@ export function PaperLibrary({
     onDrop={(event) => { if (event.dataTransfer.types.includes('Files')) acceptDrop(event, active?.id || null); }}
     onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDrop(null); }}
     onDragEnd={() => setDrop(null)}>
+    {tone?.trim() === 'elr-tone-prism-light' && <div className="elr-sunlit-aura" aria-hidden="true">
+      {[1, 2, 3].map((id) => <span key={id} className={'elr-sunlit-aura-orb is-' + id} />)}
+    </div>}
     <aside className="pl-sidebar" aria-label="论文分类">
       <div className="pl-brand">
         <img src={appIcon} alt="" width={29} height={29} />
@@ -904,7 +919,7 @@ export function PaperLibrary({
               {updateState?.stage === 'installing'
                 ? '正在安装更新…'
                 : updateState?.stage === 'downloading'
-                  ? (updateState.progress?.total > 0 ? `正在下载 ${updateState.progress.percent}%` : '正在下载更新…')
+                  ? (updateState.progress?.total > 0 ? <>正在下载 <span className="stable-percent">{updateState.progress.percent}%</span></> : '正在下载更新…')
                   : `有新版本 v${availableUpdate.version}`}
             </button>
           ) : (
@@ -957,8 +972,10 @@ export function PaperLibrary({
           </button>
         </div>
       </div>
-      {notice && <div className="pl-feedback" role="status">{notice}</div>}
-      {(error && !editor || readerError) && <div className="pl-error pl-feedback" role="alert">{error && !editor ? error : readerError}</div>}
+      <div className="pl-feedback-slot">
+        {notice && <div className="pl-feedback" role="status">{notice}</div>}
+        {(error && !editor || readerError) && <div className="pl-error pl-feedback" role="alert">{error && !editor ? error : readerError}</div>}
+      </div>
       {selecting && visible.length > 0 && <div className="pl-selection">
         <label><input type="checkbox" checked={picked.length === visible.length}
           ref={(node) => { if (node) node.indeterminate = picked.length > 0 && picked.length !== visible.length; }}

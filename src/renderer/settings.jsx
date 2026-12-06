@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { StableLabel } from './stable-label.jsx';
 import { availableEfforts, connectionNames, defaultLocalTranslationModel, effortLabels, localTranslationModels } from '../model-capabilities.mjs';
 
 const localTranslation = 'local';
@@ -45,7 +46,7 @@ function EffortSelect({ name, selection, entry, onChange, inherited }) {
   </select>;
 }
 
-export function ModelSettings({ value, connections, updating, onSave, api = window.reader }) {
+export function ModelSettings({ value, connections, offlineModels, updating, onSave, api = window.reader }) {
   const [question, setQuestion] = useState(value.model ? value : null);
   const [translation, setTranslation] = useState(value.translation);
   const [parallel, setParallel] = useState(value.parallelTranslation ?? null);
@@ -54,19 +55,25 @@ export function ModelSettings({ value, connections, updating, onSave, api = wind
   const [status, setStatus] = useState(null);
   const [pending, setPending] = useState('');
   const hasModels = Object.values(connections).some((item) => item.models.length > 0);
+  const installed = new Set(offlineModels?.filter((item) => item.installed).map((item) => item.id));
+  const availableLocalOptions = new Map([...localOptions].filter(([, id]) => offlineModels === undefined || installed.has(id)));
+  const selectedLocal = (selection) => [...availableLocalOptions].find(([, id]) => id === (selection?.model || defaultLocalTranslationModel));
   const loading = Object.keys(connections).length < Object.keys(connectionNames).length;
   const questionEntry = taskModel(connections, question);
   const translationEntry = translation.mode === 'separate' ? taskModel(connections, translation) : null;
   const parallelEntry = parallel?.mode === 'separate' ? taskModel(connections, parallel) : null;
   const questionChoice = questionEntry ? { ...question, model: questionEntry.id } : null;
+  const translationLocal = translation.mode === localTranslation ? selectedLocal(translation) : null;
+  const fallbackLocal = availableLocalOptions.values().next().value;
   const translationChoice = translationEntry ? { ...translation, model: translationEntry.id }
-    : translation.mode === followQuestion && questionEntry ? { mode: followQuestion }
-      : { mode: localTranslation, model: translation.mode === localTranslation ? translation.model ?? defaultLocalTranslationModel : defaultLocalTranslationModel };
-  const translationOption = translationChoice.mode === localTranslation
-    ? [...localOptions].find(([, id]) => id === translationChoice.model)?.[0] || localTranslation
-    : modelKey(translationChoice) || translationChoice.mode;
+    : translationLocal ? { mode: localTranslation, model: translationLocal[1] }
+      : questionEntry && (offlineModels !== undefined || translation.mode === followQuestion) ? { mode: followQuestion }
+        : fallbackLocal ? { mode: localTranslation, model: fallbackLocal } : null;
+  const translationOption = translationChoice?.mode === localTranslation
+    ? selectedLocal(translationChoice)?.[0] ?? ''
+    : modelKey(translationChoice) || translationChoice?.mode || '';
   const parallelOption = parallel?.mode === localTranslation
-    ? [...localOptions].find(([, id]) => id === parallel.model)?.[0] || localTranslation
+    ? selectedLocal(parallel)?.[0] ?? ''
     : parallelEntry ? modelKey(parallel) : '';
 
   async function submit(action) {
@@ -111,18 +118,19 @@ export function ModelSettings({ value, connections, updating, onSave, api = wind
           <div className="model-picker">
             <select id="translation-model" value={translationOption} onChange={(event) => {
               const selected = event.target.value;
-              const localModel = localOptions.get(selected);
+              const localModel = availableLocalOptions.get(selected);
               const model = fromOption(connections, selected);
               setTranslation(localModel ? { mode: localTranslation, model: localModel }
                 : model ? { ...model, mode: 'separate' } : { mode: followQuestion });
               setStatus(null);
             }}>
-              {[...localOptions].map(([option, id]) => <option key={id} value={option}>{localTranslationModels[id].label}（离线）</option>)}
+              <option value="" disabled>{hasModels ? '选择翻译模型' : '请下载离线模型或连接在线账号'}</option>
+              {[...availableLocalOptions].map(([option, id]) => <option key={id} value={option}>{localTranslationModels[id].label}（离线）</option>)}
               {questionEntry && <option value={followQuestion}>跟随问答模型</option>}
               <ConnectedOptions connections={connections} />
             </select>
             <EffortSelect name="翻译推理强度" selection={translationChoice} entry={translationEntry} onChange={setTranslation}
-              inherited={translationChoice.mode === followQuestion ? '随问答模型' : undefined} />
+              inherited={translationChoice?.mode === followQuestion ? '随问答模型' : undefined} />
           </div>
         </div>
         <div className="model-task">
@@ -130,14 +138,14 @@ export function ModelSettings({ value, connections, updating, onSave, api = wind
           <div className="model-picker">
             <select id="parallel-translation-model" value={parallelOption} onChange={(event) => {
               const selected = event.target.value;
-              const localModel = localOptions.get(selected);
+              const localModel = availableLocalOptions.get(selected);
               const model = fromOption(connections, selected);
               setParallel(localModel ? { mode: localTranslation, model: localModel }
                 : model ? { ...model, mode: 'separate' } : null);
               setStatus(null);
             }}>
               <option value="">跟随通用翻译</option>
-              {[...localOptions].map(([option, id]) => <option key={id} value={option}>{localTranslationModels[id].label}（离线）</option>)}
+              {[...availableLocalOptions].map(([option, id]) => <option key={id} value={option}>{localTranslationModels[id].label}（离线）</option>)}
               <ConnectedOptions connections={connections} />
             </select>
             <EffortSelect name="对照翻译推理强度" selection={parallel} entry={parallelEntry} onChange={setParallel}
@@ -146,21 +154,23 @@ export function ModelSettings({ value, connections, updating, onSave, api = wind
         </div>
       </div>
       <details className="advanced-config"><summary>高级设置</summary>
-        {questionChoice && <>
+        <div className="advanced-config-content">
+        <div className="model-advanced-conditional" data-visible={Boolean(questionChoice)} inert={!questionChoice}>
+        <div>
           <label>上下文窗口（tokens）
-            <input type="number" min="4096" max="4000000" value={questionChoice.contextWindow ?? ''}
+            <input type="number" min="4096" max="4000000" value={questionChoice?.contextWindow ?? ''}
               placeholder="留空自动设置" onChange={(event) => setQuestion({ ...questionChoice, contextWindow: event.target.value })} />
           </label>
           <div className="setting-field-group">
             <span id="model-images-label" className="setting-field-label">图像输入</span>
             <div className="elr-segmented-control" role="group" aria-labelledby="model-images-label">
               {[['auto', '自动'], ['yes', '开启'], ['no', '关闭']].map(([id, text]) => (
-                <button key={id} type="button" aria-pressed={(questionChoice.images || 'auto') === id}
+                <button key={id} type="button" aria-pressed={(questionChoice?.images || 'auto') === id}
                   onClick={() => setQuestion({ ...questionChoice, images: id })}>{text}</button>
               ))}
             </div>
           </div>
-        </>}
+        </div></div>
         <label>OpenAlex API Key（可选）
           <input type="password" autoComplete="off" value={openAlexKey} onChange={(event) => setOpenAlexKey(event.target.value)}
             placeholder={value.hasOpenAlexKey ? '已保存，留空继续使用' : '用于整理参考文献'} />
@@ -168,14 +178,19 @@ export function ModelSettings({ value, connections, updating, onSave, api = wind
         {value.hasOpenAlexKey && <label className="check-label">
           <input type="checkbox" checked={clearOpenAlex} onChange={(event) => setClearOpenAlex(event.target.checked)} />清除 OpenAlex 密钥
         </label>}
+        </div>
       </details>
     </fieldset>
     <footer className="dialog-actions">
-      {status && <p role={status.error ? 'alert' : 'status'} className={status.error ? 'form-error' : 'form-ok'}>{status.text}</p>}
-      <button className="model-test-action" type="button" disabled={Boolean(!questionEntry || pending || updating)} onClick={() => submit('test')}>
-        {pending === 'test' ? '测试中…' : '测试问答模型'}
-      </button>
-      <button className="primary" type="submit" disabled={Boolean(pending || updating || loading)}>{pending === 'save' ? '保存中…' : '保存设置'}</button>
+      <div className="form-feedback-slot">{status && <p role={status.error ? 'alert' : 'status'} className={status.error ? 'form-error' : 'form-ok'}>{status.text}</p>}</div>
+      <div className="model-settings-actions">
+        <button className="model-test-action" type="button" disabled={Boolean(!questionEntry || pending || updating)} onClick={() => submit('test')}>
+          <StableLabel busy={pending === 'test'}>{pending === 'test' ? '测试中…' : '测试问答模型'}</StableLabel>
+        </button>
+        <button className="primary" type="submit" disabled={Boolean(pending || updating || loading)}>
+          <StableLabel busy={pending === 'save'}>{pending === 'save' ? '保存中…' : '保存设置'}</StableLabel>
+        </button>
+      </div>
     </footer>
   </form>;
 }

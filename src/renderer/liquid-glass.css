@@ -56,7 +56,6 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
   }
 
   html:root :is(.elr-card-menu, .elr-card-layout-menu, .elr-card-font-menu, .elr-theme-menu):not([data-elr-liquid]),
-  html:root .settings.model-center[open][data-settings-glass]:not([data-elr-liquid]),
   html:root .elr-sec:is([data-elr-docked-card], [data-elr-floating-card]):not([data-elr-liquid]),
   html:root .elr-view :is(.elr-reader-capsule, .elr-reading-round, .elr-find, .elr-pdf-outline,
     .elr-workspace-tab, .elr-zoom-menu, .elr-reader-options, .elr-parallel-actions):not([data-elr-liquid]) {
@@ -66,6 +65,13 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
     backdrop-filter: blur(16px) saturate(var(--elr-glass-saturation));
     box-shadow: inset 0 1px 0 color-mix(in srgb, var(--elr-glass-rim-light) 52%, transparent),
       inset 0 -1px 0 var(--elr-glass-rim-shade);
+  }
+
+  html:root .settings:is(.model-center, .connection-detail)[open][data-settings-glass]:not([data-elr-liquid]) {
+    background: radial-gradient(ellipse at top left, light-dark(rgb(255 255 255 / .3), rgb(255 255 255 / .1)), transparent 55%),
+      light-dark(rgb(255 255 255 / .22), rgb(20 20 24 / .38));
+    backdrop-filter: blur(2px) saturate(1.7);
+    box-shadow: inset 0 1px 0 var(--elr-glass-rim-light), inset 0 -1px 0 var(--elr-glass-rim-shade);
   }
 
   /* The curtain stays the same size while the two tinted panes move over it. */

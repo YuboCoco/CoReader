@@ -26,6 +26,9 @@
   position: fixed;
   inset: 0 auto auto 0;
   width: min(352px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  overscroll-behavior: contain;
   padding: 16px;
   box-sizing: border-box;
   border: 1px solid var(--dsw-alias-border-l2);

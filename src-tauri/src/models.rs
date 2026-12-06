@@ -7,10 +7,12 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod codebuddy;
 
 pub const DEFAULT_LOCAL_TRANSLATION_MODEL: &str = "hy-mt2-1.8b";
 
@@ -120,6 +122,7 @@ pub struct CompletionResult {
 struct CachedDirectory {
     fetched: Instant,
     models: Vec<Value>,
+    account_name: Option<String>,
 }
 
 #[derive(Default)]
@@ -474,6 +477,12 @@ impl ModelCenter {
             return Ok(json!({ "provider": provider, "connected": false, "models": [] }));
         }
 
+        if provider == "workbuddy" {
+            self.discover_workbuddy_models(true)?;
+            self.library.set_setting("workbuddy-connected", &json!(true))?;
+            return self.model_connection(provider, false);
+        }
+
         let mut stored = self.provider_config(provider);
         let obj = stored.as_object_mut().ok_or("服务商配置无效。")?;
         if let Some(ep) = input.get("endpoint").and_then(Value::as_str) {
@@ -493,14 +502,6 @@ impl ModelCenter {
             if obj.get("model").and_then(Value::as_str).unwrap_or("").is_empty() {
                 obj.insert("model".into(), json!(m));
             }
-        }
-        if provider == "workbuddy" {
-            let connected = input
-                .get("connected")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            self.library
-                .set_setting("workbuddy-connected", &json!(connected))?;
         }
         let saved_val = Value::Object(obj.clone());
         self.library
@@ -530,6 +531,16 @@ impl ModelCenter {
             .to_string();
         let mut models = Vec::new();
         let mut problem = String::new();
+        let mut account_name = None;
+        if connected && provider == "workbuddy" {
+            match self.discover_workbuddy_models(refresh) {
+                Ok(directory) => {
+                    models = directory.models;
+                    account_name = directory.account_name;
+                }
+                Err(error) => problem = error,
+            }
+        }
         if connected && is_api_provider(provider) {
             match self.discover_api_models(provider, &profile, refresh) {
                 Ok(list) => models = list,
@@ -561,6 +572,7 @@ impl ModelCenter {
         if !verified_model.is_empty() {
             out["verifiedModel"] = json!(verified_model);
         }
+        if let Some(name) = account_name { out["accountName"] = json!(name); }
         if !problem.is_empty() {
             out["problem"] = json!(problem);
             out["error"] = json!(problem);
@@ -574,6 +586,23 @@ impl ModelCenter {
             .filter_map(|(p, _)| self.model_connection(p, false).ok())
             .collect();
         Value::Array(items)
+    }
+
+    fn discover_workbuddy_models(&self, refresh: bool) -> Result<codebuddy::Directory, String> {
+        if let Ok(mut cache) = self.directories.lock() {
+            if refresh {
+                cache.remove("workbuddy");
+            } else if let Some(hit) = cache.get("workbuddy").filter(|hit| hit.fetched.elapsed() < Duration::from_secs(300)) {
+                return Ok(codebuddy::Directory { models: hit.models.clone(), account_name: hit.account_name.clone() });
+            }
+        }
+        let directory = codebuddy::discover(&self.library.root().join("codebuddy-work"))?;
+        if let Ok(mut cache) = self.directories.lock() {
+            cache.insert("workbuddy".into(), CachedDirectory {
+                fetched: Instant::now(), models: directory.models.clone(), account_name: directory.account_name.clone(),
+            });
+        }
+        Ok(directory)
     }
 
     fn discover_api_models(
@@ -671,6 +700,7 @@ impl ModelCenter {
                 CachedDirectory {
                     fetched: Instant::now(),
                     models: models.clone(),
+                    account_name: None,
                 },
             );
         }
@@ -915,7 +945,7 @@ impl ModelCenter {
         max_tokens: Option<u32>,
     ) -> Result<CompletionResult, String> {
         if sel.provider == "workbuddy" {
-            return self.complete_workbuddy(sel, system, user_content, cancel);
+            return codebuddy::complete(&self.library.root().join("codebuddy-work"), sel, system, user_content, image_data_url, cancel);
         }
         if sel.provider == "claude" {
             return self.complete_claude(sel, key, system, user_content, image_data_url, cancel, max_tokens);
@@ -1237,48 +1267,6 @@ impl ModelCenter {
         Ok(CompletionResult {
             text,
             actual_model: actual,
-        })
-    }
-
-    fn complete_workbuddy(
-        &self,
-        sel: &ModelSelection,
-        system: &str,
-        user_content: &Value,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<CompletionResult, String> {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err("已取消生成。".into());
-        }
-        let prompt = format!("{system}\n\n{}", user_content.as_str().unwrap_or(""));
-        let mut cmd = Command::new("codebuddy");
-        cmd.args(["-p", "--model", &sel.model])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| "未找到本机 CodeBuddy / WorkBuddy CLI，请先安装并登录。".to_string())?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(prompt.as_bytes());
-        }
-        let output = child.wait_with_output().map_err(|_| "CLI 调用失败。")?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("CodeBuddy CLI 调用失败：{}", err.trim()));
-        }
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if text.is_empty() {
-            return Err("CodeBuddy CLI 未返回有效文本。".into());
-        }
-        Ok(CompletionResult {
-            text,
-            actual_model: sel.model.clone(),
         })
     }
 

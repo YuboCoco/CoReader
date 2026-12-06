@@ -1,11 +1,10 @@
-import { analysisBudget, readAnalysisMarkdown } from './paper-analysis.js';
+import { analysisBudget } from './paper-analysis.js';
 import { analyzeFigure, analyzePaper, resolveReferenceBatch, referenceFields, referenceWindow } from './research.mjs';
 import { makeMessages } from './model.mjs';
 import { localTranslationModels } from './model-capabilities.mjs';
 import { parallelTranslationInstruction, parallelTranslationSource, readParallelTranslation } from './parallel-translation.mjs';
 
 const limitByAction = { '/translate': 6000, '/term': 200, '/formula': 4000, '/summary': 12000000 };
-const formulaPrompt = '结合提供的英文论文文字，用简体中文解释公式的含义、符号、论文中的作用和实现要点。用 Markdown 与 LaTeX。区分已知与推测，不猜测未说明的符号。';
 
 function string(value, max) {
   return typeof value === 'string' ? value.trim().slice(0, max) : '';
@@ -43,7 +42,7 @@ export async function runReaderRequest(path, body, signal, { modelCall, modelInf
     const text = await analyzeFigure(modelCall, {
       ...body, context: [string(body.caption, 900), string(body.context, 1600)].filter(Boolean).join('\n'),
     }, signal);
-    return { ok: true, text: readAnalysisMarkdown(text.text), ...metadata() };
+    return { ok: true, text: text.text, latex: text.latex, ...metadata() };
   }
   if (path === '/summary') {
     if (typeof body.text !== 'string' || body.text.length > limitByAction[path]
@@ -61,12 +60,14 @@ export async function runReaderRequest(path, body, signal, { modelCall, modelInf
   }
 
   const selected = string(body[path === '/translate' ? 'text' : path === '/term' ? 'term' : 'formula'], limitByAction[path]);
-  if (!selected) throw new Error('请在文中选中内容。');
   const context = string(body.surrounding || body.context, path === '/term' ? 3600 : 2400);
   if (path === '/formula') {
-    return { ok: true, text: await modelCall(formulaPrompt, selected + (context ? '\n\n上下文：\n' + context : ''),
-      { signal, maxTokens: Math.min(8192, analysisBudget(modelInfo).maxTokens) }), ...metadata?.() };
+    if (!selected && !context) throw new Error('请在文中选中内容。');
+    const result = await analyzeFigure(modelCall, { ...body, kind: 'formula', image: undefined, formula: selected, context }, signal,
+      Math.min(8192, analysisBudget(modelInfo).maxTokens));
+    return { ok: true, text: result.text, latex: result.latex, ...metadata?.() };
   }
+  if (!selected) throw new Error('请在文中选中内容。');
   const [system, user] = makeMessages(path === '/term' ? 'term' : 'translation', selected, context);
   const text = await modelCall(system.content, user.content, { signal, maxTokens: 8192 });
   return { ok: true, text, ...(path === '/term' ? { term: selected } : {}) };

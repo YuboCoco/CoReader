@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { floatingViewport } from './floating-surface.js';
 import appIcon from '../../assets/coreader-cr.png';
 import { readReaderSettings, subscribeReaderSettings, writeReaderSettings } from './reader-view.js';
 import './onboarding-tour.css';
@@ -147,22 +148,22 @@ function detectEnvironment() {
 }
 
 function computeTooltipPosition(targetRect, cardW, cardH, centerInViewport = false) {
-  const pad = 16;
-  const gap = 14;
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+  const { left, top, right, bottom } = floatingViewport();
+  const gap = 8;
+  const fitLeft = (value) => Math.max(left, Math.min(right - cardW, value));
+  const fitTop = (value) => Math.max(top, Math.min(bottom - cardH, value));
 
   if (centerInViewport) {
     return {
-      left: Math.max(pad, (vw - cardW) / 2),
-      top: Math.max(pad, Math.min(vh - cardH - pad, (vh - cardH) / 2)),
+      left: fitLeft((left + right - cardW) / 2),
+      top: fitTop((top + bottom - cardH) / 2),
     };
   }
 
   if (!targetRect) {
     return {
-      left: Math.max(pad, (vw - cardW) / 2),
-      top: Math.max(pad, Math.min(vh - cardH - pad, vh * 0.28)),
+      left: fitLeft((left + right - cardW) / 2),
+      top: fitTop(top + (bottom - top) * 0.28),
     };
   }
 
@@ -175,8 +176,8 @@ function computeTooltipPosition(targetRect, cardW, cardH, centerInViewport = fal
   ];
 
   for (const c of candidates) {
-    const clampedLeft = Math.max(pad, Math.min(vw - cardW - pad, c.left));
-    const clampedTop = Math.max(pad, Math.min(vh - cardH - pad, c.top));
+    const clampedLeft = fitLeft(c.left);
+    const clampedTop = fitTop(c.top);
     const overlapsX = clampedLeft < targetRect.right + 6 && clampedLeft + cardW > targetRect.left - 6;
     const overlapsY = clampedTop < targetRect.bottom + 6 && clampedTop + cardH > targetRect.top - 6;
     if (!(overlapsX && overlapsY)) {
@@ -188,8 +189,8 @@ function computeTooltipPosition(targetRect, cardW, cardH, centerInViewport = fal
   const centerInsideLeft = targetRect.left + (targetRect.width - cardW) / 2;
   const openInsideTop = targetRect.top + Math.max(120, (targetRect.height - cardH) * 0.44);
   return {
-    left: Math.max(pad, Math.min(vw - cardW - pad, centerInsideLeft)),
-    top: Math.max(pad, Math.min(vh - cardH - pad, openInsideTop)),
+    left: fitLeft(centerInsideLeft),
+    top: fitTop(openInsideTop),
   };
 }
 
@@ -363,9 +364,18 @@ export function OnboardingTour({ active, onFinish }) {
     if (hoveredSubSelector && step.id === 'workspace-head') return;
     const card = cardRef.current;
     const centerDemo = step.id === 'drag' && !waitingMode;
-    const cardW = card?.offsetWidth || (centerDemo ? 500 : 352);
-    const cardH = card?.offsetHeight || (centerDemo ? 340 : 220);
-    setCardPos(computeTooltipPosition(targetRect, cardW, cardH, centerDemo));
+    const position = () => {
+      const { top, bottom } = floatingViewport();
+      if (card) card.style.maxHeight = Math.max(1, bottom - top) + 'px';
+      const cardW = card?.offsetWidth || (centerDemo ? 500 : 352);
+      const cardH = card?.offsetHeight || (centerDemo ? 340 : 220);
+      setCardPos(computeTooltipPosition(targetRect, cardW, cardH, centerDemo));
+    };
+    position();
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(position) : null;
+    if (card) observer?.observe(card);
+    window.addEventListener('resize', position);
+    return () => { observer?.disconnect(); window.removeEventListener('resize', position); };
   }, [active, targetRect, stepIndex, waitingMode, isDone, hoveredSubSelector, step.id]);
 
   if (!active) return null;

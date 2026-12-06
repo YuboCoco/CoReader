@@ -93,6 +93,7 @@
   gap: 12px;
 }
 .elr-agent-model-menu:popover-open { display: grid; }
+.elr-agent-model-menu { max-inline-size: calc(100vw - 32px); max-block-size: calc(100dvh - 32px); margin-block: 8px; }
 .elr-agent-model-choice { position: relative; border-radius: var(--radius-sm); background: var(--dsw-alias-bg-layer-2); }
 .elr-agent-model-choice:focus-within { outline: 2px solid var(--dsw-alias-brand-primary); }
 .elr-agent-model-choice > span {
@@ -178,3 +179,5 @@
   .elr-agent-compose > .elr-agent-quotes { overscroll-behavior: contain; }
   .elr-agent-send { flex-basis: 100%; }
 }
+.elr-agent-feed, .elr-agent-compose > .elr-agent-quotes { scrollbar-gutter: stable; }
+.elr-agent-error-slot { min-block-size: 1.5em; max-block-size: 3em; overflow: auto; }

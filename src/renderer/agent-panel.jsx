@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { readingAgentLimits } from '../reading-agent.mjs';
+import { normalizeReadingTurn, readingAgentLimits } from '../reading-agent.mjs';
 import { availableEfforts, effortLabels } from '../model-capabilities.mjs';
 import { EmptySkeleton, EmptyState } from './empty-state.jsx';
 import './agent-panel.css';
@@ -179,7 +179,7 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
     if (!active || turns !== null) return;
     let alive = true;
     services.agentHistory(paper).then((history) => {
-      if (alive) setTurns(history);
+      if (alive) setTurns(history.filter((turn) => turn && typeof turn === 'object').map(normalizeReadingTurn));
     }).catch((error) => {
       if (alive) setIssue(error.message || '读取 Agent 对话失败。');
     });
@@ -249,7 +249,8 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
       controller.signal.throwIfAborted();
       if (!response.ok) throw new Error(response.error || 'Agent 问答失败。');
       if (running.current !== job) return;
-      setTurns((previous) => [...previous, response.turn]);
+      if (!response.turn) throw new Error('阅读助手未返回可展示的回答。');
+      setTurns((previous) => [...previous, normalizeReadingTurn(response.turn)]);
     } catch (error) {
       if (running.current === job && !controller.signal.aborted) setIssue(error.message || 'Agent 问答失败。');
     } finally {
@@ -289,10 +290,10 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
           <div className="elr-agent-meta" role="status">{phases[pending.phase]}</div>
           {pending.text && <div className="elr-agent-stream">{pending.text}</div>}
         </article>}
-        {issue && (turns === null ? (
+        {issue && turns === null ? (
           <EmptyState size="card" icon="alert" title="无法读取对话记录"
             primaryAction={{ label: '重试', retry: true, onClick: () => { setIssue(''); setRetryLoad((attempt) => attempt + 1); } }} />
-        ) : <div className="elr-agent-error" role="alert">{issue}</div>)}
+        ) : <div className="elr-agent-error-slot">{issue && <div className="elr-agent-error" role="alert">{issue}</div>}</div>}
       </div>
       {pending && pending.phase !== 'stopping' && <span className="elr-card-beam" aria-hidden="true" />}
     </div>

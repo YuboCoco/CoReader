@@ -5,6 +5,22 @@ import { createChatGPTAuth, verifyIdentity } from '../src/chatgpt.mjs';
 import { complete, modelSelection } from '../src/model.mjs';
 import { analyzePaper, analyzeFigure, organizeReferences, referenceWindow, resolveReferenceBatch } from '../src/research.mjs';
 
+test('visual analysis sends formula context with the image and handles text-only fallback', async () => {
+  const answer = '$$x_i = \\frac{a}{b}$$\n\n定义见正文。';
+  const image = 'data:image/png;base64,YQ==';
+  for (const withImage of [true, false]) {
+    const result = await analyzeFigure(async (system, user) => {
+      assert.match(system, /以图像为准.*独立的 \$\$ .*KaTeX/);
+      const text = withImage ? user[0].text : user;
+      assert.match(text, /提取文字.*xi=a\/b/s);
+      assert.match(text, /附近文字.*TimesNet/s);
+      if (withImage) assert.equal(user[1].image_url.url, image);
+      return answer;
+    }, { kind: 'formula', page: 5, formula: 'xi=a/b', context: 'TimesNet', image: withImage ? image : undefined });
+    assert.equal(result.latex, 'x_i = \\frac{a}{b}');
+  }
+});
+
 const signal = new AbortController().signal;
 
 test('complete paper coverage and saved notes survive a synthesis failure', async () => {

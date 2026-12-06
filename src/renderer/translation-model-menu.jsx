@@ -1,10 +1,11 @@
-import React, { useId } from 'react';
+import React, { useEffect, useId } from 'react';
 import { availableEfforts, effortLabels } from '../model-capabilities.mjs';
 import './translation-model-menu.css';
 
 export function TranslationModelMenu({ providers, model, entry, onChange, t, embedded = false, disabled = false,
-  title = t('popup.model'), followLabel = t('popup.followModel'), effectiveLabel }) {
+  title = t('popup.model'), followLabel = t('popup.followModel'), effectiveLabel, onOpen }) {
   const id = useId();
+  useEffect(() => { if (embedded) void onOpen?.(); }, [embedded, onOpen]);
   const selectionLabel = entry?.name || followLabel;
   const efforts = entry && model.provider !== 'local' ? availableEfforts(model.provider, entry.id, entry) : null;
   const effort = efforts?.ids.includes(model.reasoningEffort) ? model.reasoningEffort : 'default';
@@ -30,6 +31,7 @@ export function TranslationModelMenu({ providers, model, entry, onChange, t, emb
       <span>{selectionLabel}</span><i aria-hidden="true" />
     </button>}
     <div id={id} popover={embedded ? undefined : 'auto'} role={embedded ? undefined : 'dialog'} aria-label={embedded ? undefined : title}
+      onToggle={embedded ? undefined : (event) => { if (event.newState === 'open') void onOpen?.(); }}
       className={embedded ? 'elr-parallel-model-options' : 'elr-agent-model-menu elr-translation-model-menu'}>
       <div className="elr-translation-model-options" role="radiogroup" aria-label={title}>
         {effectiveLabel && <div className="elr-translation-model-group">后续翻译模型 · {effectiveLabel}</div>}

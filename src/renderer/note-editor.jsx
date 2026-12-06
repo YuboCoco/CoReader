@@ -1,13 +1,14 @@
-import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { EditorContent, Extension, Node, NodeViewWrapper, ReactNodeViewRenderer, useEditor, useEditorState } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
-import { Selection, TextSelection } from '@tiptap/pm/state';
+import { NodeSelection, Selection, TextSelection } from '@tiptap/pm/state';
 import { BackgroundColor, Color, FontSize, TextStyle } from '@tiptap/extension-text-style';
 import Subscript from '@tiptap/extension-subscript';
 import Superscript from '@tiptap/extension-superscript';
 import { noteAlignments, noteBackgrounds, noteColors, noteHeadingLevels, noteIndentLimit, noteLineHeights, noteLink, noteNumberingStyles, noteSizes } from '../note-content.mjs';
 import { flushNote, noteDraft, restoreNote, stageNote, subscribeNotes } from './note-drafts.mjs';
 import { noteMarkdown } from './note-markdown.mjs';
+import { noteImages } from './note-image-cache.mjs';
 
 const palette = ['红', '橙', '绿', '蓝', '紫'];
 const backgroundNames = ['黄', '橙', '绿', '蓝', '紫'];
@@ -239,21 +240,33 @@ const extensions = [
 ];
 
 function NoteImageView({ node, extension }) {
-  const [source, setSource] = useState('');
-  const [failed, setFailed] = useState(false);
+  const id = node.attrs.id;
+  return <NoteImageContent key={extension.options.noteId + ':' + id} id={id} alt={node.attrs.alt} options={extension.options} />;
+}
+
+function NoteImageContent({ id, alt, options }) {
+  const key = options.noteId + ':' + id;
+  const [source, setSource] = useState(() => noteImages.get(key));
+  const [state, setState] = useState('loading');
+  const image = useRef(null);
+  const load = useRef(options.load);
+  load.current = options.load;
   useEffect(() => {
+    if (noteImages.get(key) && source) return;
     let closed = false;
-    setFailed(false);
-    setSource('');
-    extension.options.load(node.attrs.id).then(
-      (url) => { if (!closed) setSource(url); },
-      () => { if (!closed) setFailed(true); },
+    noteImages.load(key, () => load.current(id)).then(
+      (url) => { if (!closed) url ? setSource(url) : setState('failed'); },
+      () => { if (!closed) setState('failed'); },
     );
     return () => { closed = true; };
-  }, [node.attrs.id, extension.options]);
+  }, [key, id, source]);
+  useLayoutEffect(() => {
+    if (image.current?.complete && image.current.naturalWidth > 0) setState('loaded');
+  }, [source]);
   return <NodeViewWrapper as="figure" className="elr-note-image" contentEditable={false}>
-    {source && !failed ? <img src={source} alt={node.attrs.alt || '笔记图片'} onError={() => setFailed(true)} />
-      : <span role="status">{failed ? '图片无法加载' : '正在加载图片…'}</span>}
+    {source && state !== 'failed' ? <img ref={image} src={source} alt={alt || '笔记图片'}
+      data-loaded={state === 'loaded' ? '' : undefined} onLoad={() => setState('loaded')} onError={() => setState('failed')} />
+      : <span role="status">{state === 'failed' ? '图片无法加载' : '正在加载图片…'}</span>}
   </NodeViewWrapper>;
 }
 
@@ -361,6 +374,29 @@ function NoteCodeBlockIcon() {
   </svg>;
 }
 
+function NoteImageIcon() {
+  return <svg className="elr-notes-format-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+    strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="2.5" y="3" width="15" height="14" rx="2" /><circle cx="7" cy="7.5" r="1.25" />
+    <path d="m3 14 3.5-3 2.5 2 3.5-4 4.5 4.5" />
+  </svg>;
+}
+
+function NoteLinkIcon() {
+  return <svg className="elr-notes-format-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+    strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="m8.25 6.75 2.25-2.25a3.54 3.54 0 0 1 5 5l-2.25 2.25m-1.5 1.5L9.5 15.5a3.54 3.54 0 0 1-5-5l2.25-2.25m1 4 4.5-4.5" />
+  </svg>;
+}
+
+const imageTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+
+function pastedImages(clipboard) {
+  const items = Array.from(clipboard?.items ?? []).filter((item) => item.kind === 'file' && imageTypes.includes(item.type))
+    .map((item) => item.getAsFile()).filter(Boolean);
+  return items.length ? items : Array.from(clipboard?.files ?? []).filter((file) => imageTypes.includes(file.type));
+}
+
 function Toolbar({ editor, onImage, onLink }) {
   const menuId = useId();
   const menu = useRef(null);
@@ -434,9 +470,11 @@ function Toolbar({ editor, onImage, onLink }) {
     {button(fromMenu ? '代码段' : <NoteCodeBlockIcon />, '代码段', (chain) => chain.toggleCodeBlock(), state.codeBlock, undefined, fromMenu)}
     {button(fromMenu ? '插入分割线' : '―', '插入分割线', (chain) => chain.setHorizontalRule(), undefined, undefined, fromMenu)}
     <button type="button" aria-label="插入图片" title="插入图片" onMouseDown={(event) => event.preventDefault()}
-      onClick={() => { if (fromMenu) menu.current?.hidePopover(); onImage(); }}>{fromMenu ? '插入图片' : '图片'}</button>
+      onClick={() => { if (fromMenu) menu.current?.hidePopover(); onImage(); }}>{fromMenu
+        ? <span className="elr-notes-list-label"><NoteImageIcon />插入图片</span> : <NoteImageIcon />}</button>
     <button type="button" aria-label="插入链接" title="插入或编辑链接" onMouseDown={(event) => event.preventDefault()}
-      onClick={() => { if (fromMenu) menu.current?.hidePopover(); onLink(); }}>{fromMenu ? '插入链接' : '链接'}</button>
+      onClick={() => { if (fromMenu) menu.current?.hidePopover(); onLink(); }}>{fromMenu
+        ? <span className="elr-notes-list-label"><NoteLinkIcon />插入链接</span> : <NoteLinkIcon />}</button>
   </>;
   const textExtras = (fromMenu) => <>
     {button(fromMenu ? 'x² 上标' : 'x²', '上标', (chain) => state.sup ? chain.unsetSuperscript() : chain.unsetSubscript().setSuperscript(), state.sup, undefined, fromMenu)}
@@ -488,11 +526,12 @@ function Toolbar({ editor, onImage, onLink }) {
 }
 
 export default function NoteEditor({ notes, record, page, canLocate, onSource, global, onMembership, onDelete, onBack,
-  resumeRef, focusTitle, onTitleFocus }) {
+  resumeRef, initialEditing = false, focusTitle, onTitleFocus }) {
   const [initial] = useState(() => restoreNote(record));
   const bodyRef = useRef(initial.body);
   const [title, setTitle] = useState(initial.title);
   const [linkedPage, setLinkedPage] = useState(initial.page);
+  const [isEditing, setIsEditing] = useState(initialEditing);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
@@ -507,25 +546,65 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
   const inputSurface = useRef(null);
   const [, redraw] = useState(0);
   const composing = useRef(false);
+  const insertingImages = useRef(false);
   const updateBody = (body) => {
     bodyRef.current = body;
     stageNote(notes, record, { body });
   };
+  const noteExtensions = useMemo(() => [...extensions,
+    NoteImage.configure({ noteId: record.id, load: (id) => notes.imageData(record.id, id) })], [notes, record.id]);
   const editor = useEditor({
-    extensions: [...extensions, NoteImage.configure({ load: (id) => notes.imageData(record.id, id) })],
-    content: initial.body, shouldRerenderOnTransaction: false,
+    extensions: noteExtensions,
+    content: initial.body, editable: isEditing, shouldRerenderOnTransaction: false,
     editorProps: {
       attributes: { role: 'textbox', 'aria-label': '笔记正文', 'aria-multiline': 'true',
         'data-placeholder': '在这里写下笔记…', spellcheck: 'false' },
       transformPastedHTML: sanitizePaste,
-      handleClick(_view, _position, event) {
-        const href = noteLink(event.target.closest?.('a')?.getAttribute('href'));
-        if (!href) return false;
-        if (event.ctrlKey || event.metaKey) window.reader.openLink(href).catch(() => setIssue('无法打开链接。'));
+      handlePaste(view, event) {
+        if (!view.editable) return false;
+        const files = pastedImages(event.clipboardData);
+        if (!files.length) return false;
         event.preventDefault();
-        return event.ctrlKey || event.metaKey;
+        insertImages(files);
+        return true;
+      },
+      handleTextInput(view, _from, _to, text) {
+        if (!view.editable) return false;
+        const { selection } = view.state;
+        if (!(selection instanceof NodeSelection) || selection.node.type.name !== 'noteImage') return false;
+        const paragraph = view.state.schema.nodes.paragraph?.create(null, text ? view.state.schema.text(text) : null);
+        if (!paragraph) return false;
+        const insertAt = selection.to;
+        const tr = view.state.tr.insert(insertAt, paragraph);
+        tr.setSelection(TextSelection.create(tr.doc, insertAt + 1 + text.length));
+        view.dispatch(tr.scrollIntoView());
+        return true;
+      },
+      handleKeyDown(view, event) {
+        if (!view.editable || event.isComposing || event.keyCode === 229) return false;
+        const { selection } = view.state;
+        if (!(selection instanceof NodeSelection) || selection.node.type.name !== 'noteImage') return false;
+        if (event.key !== 'Enter') return false;
+        const paragraph = view.state.schema.nodes.paragraph?.create();
+        if (!paragraph) return false;
+        event.preventDefault();
+        const insertAt = event.shiftKey ? selection.from : selection.to;
+        const tr = view.state.tr.insert(insertAt, paragraph);
+        tr.setSelection(TextSelection.create(tr.doc, insertAt + 1));
+        view.dispatch(tr.scrollIntoView());
+        return true;
       },
       handleDOMEvents: {
+        click(view, event) {
+          const link = event.target.closest?.('a');
+          if (!link) return false;
+          event.preventDefault();
+          const href = noteLink(link.getAttribute('href'));
+          if (href && (!view.editable || event.ctrlKey || event.metaKey)) {
+            window.reader.openLink(href).catch(() => setIssue('无法打开链接。'));
+          }
+          return true;
+        },
         compositionstart: () => { composing.current = true; return false; },
         compositionend: (view) => {
           composing.current = false;
@@ -538,6 +617,9 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
       if (!composing.current && transaction.docChanged) updateBody(value.getJSON());
     },
   });
+  useLayoutEffect(() => {
+    if (editor && editor.isEditable !== isEditing) editor.setEditable(isEditing, false);
+  }, [editor, isEditing]);
   useEffect(() => subscribeNotes(() => redraw((value) => value + 1)), []);
   useEffect(() => () => { void flushNote(notes, record.id).catch(() => {}); }, [notes, record.id]);
   useEffect(() => { if (confirming) cancelDelete.current?.focus(); }, [confirming]);
@@ -547,10 +629,10 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
   };
   useLayoutEffect(() => () => inputSurface.current?.removeAttribute('data-elr-note-input'), []);
   useLayoutEffect(() => {
-    if (!focusTitle) return;
+    if (!focusTitle || !isEditing) return;
     titleRef.current?.focus({ preventScroll: true });
     onTitleFocus(false);
-  }, [focusTitle, onTitleFocus]);
+  }, [focusTitle, isEditing, onTitleFocus]);
   useLayoutEffect(() => {
     const content = contentRef.current;
     if (!editor || !content) return;
@@ -579,7 +661,34 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
     try { await action(); } catch (error) { setIssue(error.message); } finally { setBusy(false); }
   }
   const flush = () => flushNote(notes, record.id);
-  return <section className="elr-notes-detail"
+  async function insertImageFile(file) {
+    if (!imageTypes.includes(file.type)) throw new Error('请选择 PNG、JPEG、GIF 或 WebP 图片。');
+    if (file.size > 8 * 1024 * 1024) throw new Error('图片不能超过 8 MiB。');
+    const encoded = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(',')[1]);
+      reader.onerror = () => reject(new Error('无法读取图片。'));
+      reader.readAsDataURL(file);
+    });
+    if (editor.isDestroyed || !editor.isEditable) return;
+    const id = await notes.addImage(record.id, encoded);
+    noteImages.put(record.id + ':' + id, 'data:' + file.type + ';base64,' + encoded);
+    if (!editor.isDestroyed && editor.isEditable) {
+      editor.chain().focus().insertContent([
+        { type: 'noteImage', attrs: { id, alt: file.name || '粘贴的图片' } },
+        { type: 'paragraph' },
+      ]).run();
+    }
+  }
+  function insertImages(files) {
+    if (!editor?.isEditable || insertingImages.current) return;
+    insertingImages.current = true;
+    void perform(async () => {
+      try { for (const file of files) await insertImageFile(file); }
+      finally { insertingImages.current = false; }
+    });
+  }
+  return <section className={'elr-notes-detail' + (isEditing ? '' : ' is-reading')}
     onFocusCapture={(event) => {
       if (!event.target.matches(noteInputSelector)) return;
       const surface = event.currentTarget.closest(noteSurfaceSelector);
@@ -596,7 +705,7 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
     onKeyDownCapture={(event) => {
     if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
     const openMenu = Array.from(event.currentTarget.querySelectorAll('.elr-notes-popover:popover-open')).at(-1);
-    if (!openMenu && !event.target.closest('.tiptap')) return;
+    if (!openMenu && (!isEditing || !event.target.closest('.tiptap'))) return;
     event.preventDefault();
     event.stopPropagation();
     if (openMenu) openMenu.hidePopover();
@@ -615,6 +724,15 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
           ? (!global && <span className="elr-notes-membership">已加入全局</span>)
           : <button type="button" className="elr-notes-accent" disabled={busy}
             onClick={() => perform(async () => { await flush(); await onMembership(record.id, true); })}>加入全局</button>)}
+        <button type="button" className="elr-notes-accent" disabled={busy || !editor} onClick={() => {
+          if (!isEditing) { setIsEditing(true); return; }
+          void perform(async () => {
+            await flush();
+            setLinkAddress(null);
+            setIsEditing(false);
+            clearInputSurface();
+          });
+        }}>{isEditing ? '完成' : '编辑'}</button>
         <button type="button" className="elr-notes-actions-trigger" aria-label="笔记操作" title="笔记操作"
           popoverTarget={actionId} aria-haspopup="dialog" onClick={() => { setConfirming(false); setExported(false); }}>⋯</button>
         <div id={actionId} ref={actionMenu} className="elr-notes-popover elr-notes-action-menu"
@@ -643,38 +761,31 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
           </>}
         </div>
       </div>
-      {(issue || draft?.error) && <div className="elr-notes-editor-issue" role="alert">
+      <div className="elr-notes-editor-issue-slot">{(issue || draft?.error) && <div className="elr-notes-editor-issue" role="alert">
         <span>{issue || draft.error}</span>
         {draft?.error && <button type="button" disabled={busy} onClick={() => perform(flush)}>重试</button>}
-      </div>}
+      </div>}</div>
     </header>
-    <Toolbar editor={editor} onImage={() => fileInput.current?.click()}
-      onLink={() => setLinkAddress(editor.getAttributes('link').href || '')} />
-    <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden
+    {isEditing && <Toolbar editor={editor} onImage={() => fileInput.current?.click()}
+      onLink={() => setLinkAddress(editor.getAttributes('link').href || '')} />}
+    {isEditing && <input ref={fileInput} type="file" accept={imageTypes.join(',')} hidden
       onChange={(event) => {
         const file = event.target.files[0];
         event.target.value = '';
-        if (!file || !editor) return;
-        void perform(async () => {
-          if (file.size > 8 * 1024 * 1024) throw new Error('图片不能超过 8 MiB。');
-          const encoded = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result).split(',')[1]);
-            reader.onerror = () => reject(new Error('无法读取图片。'));
-            reader.readAsDataURL(file);
-          });
-          const id = await notes.addImage(record.id, encoded);
-          if (!editor.isDestroyed) editor.chain().focus().insertContent({ type: 'noteImage', attrs: { id, alt: file.name } }).run();
-        });
-      }} />
-    {linkAddress !== null && <form className="elr-note-link-form" aria-label="笔记链接" onSubmit={(event) => {
+        if (file) insertImages([file]);
+      }} />}
+    {isEditing && linkAddress !== null && <form className="elr-note-link-form" aria-label="笔记链接" onSubmit={(event) => {
       event.preventDefault();
       const href = noteLink(linkAddress.trim());
       if (!href) { setIssue('请输入有效的 HTTP 或 HTTPS 链接。'); return; }
+      const selection = editor.state.selection;
+      const link = { type: 'text', text: href, marks: [{ type: 'link', attrs: { href } }] };
       const chain = editor.chain().focus();
       if (editor.isActive('link')) chain.extendMarkRange('link').setLink({ href }).run();
-      else if (!editor.state.selection.empty) chain.setLink({ href }).run();
-      else chain.insertContent({ type: 'text', text: href, marks: [{ type: 'link', attrs: { href } }] }).run();
+      else if (selection instanceof NodeSelection) {
+        chain.insertContentAt(selection.to, { type: 'paragraph', content: [link] }).run();
+      } else if (!selection.empty) chain.setLink({ href }).run();
+      else chain.insertContent(link).run();
       setIssue('');
       setLinkAddress(null);
     }}>
@@ -689,7 +800,7 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
     </form>}
     <div className="elr-notes-content" ref={contentRef}>
       <div className="elr-notes-document">
-        <textarea ref={titleRef} className="elr-notes-title" rows={1} maxLength={200} aria-label="笔记标题" placeholder="输入笔记标题" value={title}
+        {isEditing ? <textarea ref={titleRef} className="elr-notes-title" rows={1} maxLength={200} aria-label="笔记标题" placeholder="输入笔记标题" value={title}
           onKeyDown={(event) => {
             if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229) return;
             event.preventDefault();
@@ -699,13 +810,13 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
             const next = event.target.value.replace(/[\r\n]+/g, ' ');
             setTitle(next);
             stageNote(notes, record, { title: next });
-          }} />
+          }} /> : <h2 className="elr-notes-title">{title.trim() || '未命名笔记'}</h2>}
         {record.paper && <div className="elr-notes-source">
           <button type="button" className="elr-notes-source-link" disabled={busy} title={record.paperTitle}
             onClick={() => perform(async () => { await flush(); await onSource({ ...record, page: linkedPage }); })}>
             <span>{record.paperTitle}</span>{linkedPage && <span className="elr-notes-page">第 {linkedPage} 页</span>}
           </button>
-          {canLocate && <button type="button" className="elr-notes-link-page" onClick={() => {
+          {isEditing && canLocate && <button type="button" className="elr-notes-link-page" onClick={() => {
             const next = linkedPage === page ? null : page;
             setLinkedPage(next);
             stageNote(notes, record, { page: next });

@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { watchFloatingSurface } from './floating-surface.js';
 import { createPortal } from 'react-dom';
 import { postReader, readStore, writeStore } from './desktop-runtime.js';
 import { blockForAnchor, chapterRange, embeddedOutline, flattenOutline, outlineAt, outlineFromHeadings, paragraphBlocks,
@@ -1469,28 +1470,42 @@ function ParallelParagraphMenu({ entry, dismiss, actionsDisabled, onTranslate, o
   }, [entry]);
   useLayoutEffect(() => {
     const node = menu.current;
-    const layout = () => {
-      node.dataset.direction = 'right';
-      const mainWidth = actions.current.offsetWidth;
-      const fit = (point, size, limit) => Math.max(8, Math.min(point, limit - size - 8));
-      let x = fit(entry.x, mainWidth, window.innerWidth);
-      if (configuring) {
-        const fullWidth = node.offsetWidth;
-        if (fullWidth > window.innerWidth - 16) {
-          node.dataset.direction = 'page';
-        } else if (x + fullWidth > window.innerWidth - 8) {
-          node.dataset.direction = 'left';
-          x -= fullWidth - mainWidth;
-        }
-      }
-      node.style.left = fit(x, node.offsetWidth, window.innerWidth) + 'px';
-      node.style.top = fit(entry.y, node.offsetHeight, window.innerHeight) + 'px';
-    };
-    layout();
-    const focus = configuring ? models.current.querySelector('button') : actions.current.querySelector('button:not(:disabled)');
+    const unwatch = watchFloatingSurface(node, entry.trigger, { point: entry, dismiss: () => {
+      if (node.matches(':popover-open')) node.hidePopover();
+    } });
+    const focus = actions.current?.querySelector('button:not(:disabled)');
     focus?.focus({ preventScroll: true });
-    window.addEventListener('resize', layout);
-    return () => window.removeEventListener('resize', layout);
+    return unwatch;
+  }, [entry]);
+  useLayoutEffect(() => {
+    const node = menu.current;
+    const sub = models.current;
+    const parent = actions.current;
+    if (!configuring || !sub || !parent || !node) {
+      if (node) delete node.dataset.direction;
+      return;
+    }
+    const parentRect = parent.getBoundingClientRect();
+    const subW = sub.offsetWidth;
+    const subH = sub.offsetHeight;
+    const vw = window.innerWidth || 1200;
+    const vh = window.innerHeight || 800;
+    const margin = 8;
+    const gap = 6;
+    let left;
+    if (vw - parentRect.right - gap - margin >= subW) {
+      left = parentRect.right + gap;
+    } else if (parentRect.left - gap - margin >= subW) {
+      left = parentRect.left - gap - subW;
+    } else {
+      left = Math.max(margin, vw - margin - subW);
+    }
+    const top = Math.max(margin, Math.min(parentRect.top, vh - margin - subH));
+    if (left < parentRect.right && left + subW > parentRect.left) node.dataset.direction = 'page';
+    else delete node.dataset.direction;
+    sub.style.left = left + 'px';
+    sub.style.top = top + 'px';
+    sub.querySelector('button')?.focus({ preventScroll: true });
   }, [entry, configuring]);
   function close(action) {
     menu.current.hidePopover();
@@ -1664,7 +1679,7 @@ function TranslationSheet({ page, result, mode, getAssets, sheetHeights, selecte
               {saved ? <div className="elr-paragraph-translation" lang="zh-CN">{saved.text}</div>
                 : (busy || mode !== 'compare') && <p className="elr-paragraph-placeholder">{busy ? '翻译中…' : '待翻译'}</p>}
               {!saved && mode === 'compare' && <p className="elr-paragraph-excerpt" lang="en">{block.text}</p>}
-              {error && <p className="elr-paragraph-error" role="alert">{error}</p>}
+              <div className="elr-paragraph-error-slot">{error && <p className="elr-paragraph-error" role="alert">{error}</p>}</div>
             </article>;
       })}
     {unmatched.length > 0 && <details className="preview-unmatched-translations">

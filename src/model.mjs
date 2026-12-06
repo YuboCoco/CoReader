@@ -68,7 +68,7 @@ function imageMode(value) {
 export function makeMessages(operation, source, context) {
   const instructions = {
     translation: '将选中的学术英语准确译成简体中文。保留段落、专名、数字和公式，术语保持一致。只输出译文。',
-    term: '用简体中文解释选中的英文论文术语。优先根据标为「选中段落」的文字判断词义，相邻段落只作补充。没有段落标注时，根据提供的语境判断词义。先用一句话下定义，再说明它在本文中的作用。只有当上下文明确信息时，才给出论文特定解释；仍有歧义时说明哪些含义可能相关。',
+    term: '用简体中文解释选中的英文论文术语。优先根据标为「选中段落」的文字判断词义，相邻段落只作补充。没有段落标注时，根据提供的语境判断词义。先用一句话下定义，再说明它在本文中的作用。只有当上下文明确信息时，才给出论文特定解释；仍有歧义时说明哪些含义可能相关。数学符号和公式使用 KaTeX 兼容 LaTeX，行内 $...$，独立公式 $$...$$，多行使用 \\begin{aligned}...\\end{aligned}，勿用反引号或 Unicode 上下标代替。',
     test: 'Reply with OK.',
   };
   const label = operation === 'translation' ? '待翻译原文' : '术语';

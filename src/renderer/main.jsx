@@ -10,6 +10,7 @@ import { ModelCenter } from './model-center.jsx';
 import { OnboardingTour, WelcomeDialog, shouldStartOnboarding } from './onboarding-tour.jsx';
 import startupLight from '../../assets/coreader-startup-light.webm?url';
 import startupDark from '../../assets/coreader-startup-dark.webm?url';
+import { installFloatingSurfaces } from './floating-surface.js';
 import './reader.css';
 import './liquid-glass.css';
 import './cursors.css';
@@ -271,6 +272,7 @@ function App({ issue: startupIssue, onReady }) {
 
   useEffect(() => {
     let active = true;
+    const removeFloatingSurfaces = installFloatingSurfaces();
     const applyRenderingMode = (software) => {
       if (active) document.documentElement.toggleAttribute('data-elr-software-rendering', software === true);
     };
@@ -309,7 +311,7 @@ function App({ issue: startupIssue, onReady }) {
     const showError = (event) => setIssue(event.detail);
     const linkClick = (event) => {
       const link = event.target.closest?.('a[href]');
-      if (!link || !/^https?:\/\//i.test(link.href)) return;
+      if (!link || link.closest('.elr-notes-body-editor') || !/^https?:\/\//i.test(link.href)) return;
       event.preventDefault();
       api.openLink(link.href).catch((error) => setIssue(error.message));
     };
@@ -317,6 +319,7 @@ function App({ issue: startupIssue, onReady }) {
     document.addEventListener('click', linkClick, true);
     return () => {
       active = false;
+      removeFloatingSurfaces();
       unsubscribeRendering?.();
       unsubscribeUpdate();
       window.removeEventListener('reader-storage-error', showError);

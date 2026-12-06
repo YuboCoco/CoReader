@@ -1,6 +1,7 @@
 // The reader surface comes from the English Literature Reader plug-in.
 // Native Windows storage and model requests are provided by desktop-runtime.js.
 import React from 'react';
+import { leadingLatex, renderFigureMarkdown, renderFormulaHeader, renderInline, renderMarkdown } from './reader-markdown.mjs';
 import { createPortal, flushSync } from 'react-dom';
 import { NotesPanel } from './notes-panel.jsx';
 import { CardPreview } from './card-preview.jsx';
@@ -66,9 +67,12 @@ import { blockForAnchor, equationNumber, paragraphBlocks, paragraphTermContext, 
   visualCaptionLabel, visualCaptionPattern as FIGURE_LABEL_RE } from './pdf-reading.mjs';
 import { blockAtPoint, mediaCrop, viewportBounds } from './pdf-media.mjs';
 import { readPdfPageText, referenceReadingOrder } from './pdf-page-text.mjs';
-import { captureHighlightAnchors, HIGHLIGHT_COLORS, highlightAnchors, highlightSurface } from './pdf-mark-geometry.mjs';
+import { captureHighlightAnchors, HIGHLIGHT_COLORS, highlightAnchors, highlightSurface, mergeSelectionLineRects } from './pdf-mark-geometry.mjs';
 import { readingAgentLimits } from '../reading-agent.mjs';
 import { availableEfforts, effortLabels, localTranslationModels } from '../model-capabilities.mjs';
+import { useOfflineModels } from './offline-models.js';
+import { floatingViewport, watchFloatingSurface } from './floating-surface.js';
+import { StableLabel } from './stable-label.jsx';
 
 const h = React.createElement;
 
@@ -198,9 +202,15 @@ function loadFigureHistory(id, legacy) {
   return typeof previous?.text === 'string' && previous.text.trim() ? [{ ...previous, id: 'legacy' }] : [];
 }
 function persistFigureHistory(id, entries) {
-  const saved = writeStore(FIGURES_PREFIX + id, entries);
+  let previewBytes = 650 * 1024;
+  const compact = entries.map((entry) => {
+    if (!entry.preview) return entry;
+    previewBytes -= entry.preview.length;
+    return previewBytes >= 0 ? entry : { ...entry, preview: undefined };
+  });
+  const saved = writeStore(FIGURES_PREFIX + id, compact);
   if (saved) unsavedFigureHistory.delete(id);
-  else unsavedFigureHistory.set(id, entries);
+  else unsavedFigureHistory.set(id, compact);
   return saved;
 }
 function figurePagePosition(page, viewport, crop) {
@@ -212,6 +222,15 @@ function figurePagePosition(page, viewport, crop) {
   const start = toOriginal(crop.x, crop.y);
   const end = toOriginal(crop.x + crop.w, crop.y + crop.h);
   return { x: Math.min(start[0], end[0]) / original.width, y: Math.min(start[1], end[1]) / original.height };
+}
+function selectionFormulaCrop(rects, viewport) {
+  const inlinePad = 8 / viewport.width;
+  const blockPad = 9 / viewport.height;
+  const x = Math.max(0, Math.min(...rects.map((item) => item.x)) - inlinePad);
+  const y = Math.max(0, Math.min(...rects.map((item) => item.y)) - blockPad);
+  const right = Math.min(1, Math.max(...rects.map((item) => item.x + item.w)) + inlinePad);
+  const bottom = Math.min(1, Math.max(...rects.map((item) => item.y + item.h)) + blockPad);
+  return { x, y, w: right - x, h: bottom - y };
 }
 function figureOrderLabel(caption) {
   const label = visualCaptionLabel(caption)?.number;
@@ -725,7 +744,7 @@ const flushSnapshot = () => {
   dirtySnapshot.clear();
 };
 const scheduleSnapshot = () => {
-  if (dirtySnapshot.size && snapshotTimer === null) snapshotTimer = setTimeout(flushSnapshot, 150);
+  if (dirtySnapshot.size && snapshotTimer === null) snapshotTimer = setTimeout(flushSnapshot, 260);
 };
 const writeShared = (patch) => {
   for (const key of Object.keys(patch)) {
@@ -857,7 +876,7 @@ const CSS = [
   '.elr-seg + .elr-seg { border-left: 1px solid var(--dsw-alias-border-l1); }',
   // Active buttons use a brand tint + brand text: readable in both themes,
   // unlike a solid brand fill with hard-coded white text.
-  '.elr-seg.active { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); font-weight: 600; }',
+  '.elr-seg.active { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); }',
   '.elr-field { box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); border-radius: 6px; padding: 5px 8px; font-size: 12px; width: 150px; max-width: 100%; }',
   '.elr-body { position: relative; flex: 1; min-height: 0; display: flex; overflow: hidden; }',
   '.elr-body.dock-left > .elr-side { order: 0; }',
@@ -868,7 +887,7 @@ const CSS = [
   '.elr-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }',
   '.elr-side { --elr-sidebar-available: calc(100% - min(' + SIDE_READER_MIN_W + 'px, ' + (SIDE_READER_SHARE * 100) + '%) - ' + PANE_DIVIDER_SIZE + 'px); display: flex; flex-direction: column; box-sizing: border-box; min-width: min(' + SIDE_MIN + 'px, var(--elr-sidebar-available)); max-width: min(70%, var(--elr-sidebar-available)); min-height: 0; overflow: hidden; overscroll-behavior: contain; transition: transform var(--duration-md) var(--ease-out); }',
   '.elr-side[data-dual-columns] { min-width: min(' + SIDE_DUAL_MIN + 'px, var(--elr-sidebar-available)); max-width: var(--elr-sidebar-available); }',
-  '.elr-side.is-stowed { position: absolute; inset: 0 0 0 auto; transform: translateX(100%); transition: transform var(--duration-exit-md) var(--ease-in); pointer-events: none; }',
+  '.elr-side.is-stowed { position: absolute; inset: 0 0 0 auto; transform: translateX(100%); visibility: hidden; transition: transform var(--duration-exit-md) var(--ease-in), visibility 0s var(--duration-exit-md); pointer-events: none; }',
   '.elr-body.dock-left .elr-side.is-stowed { inset: 0 auto 0 0; transform: translateX(-100%); }',
   '.elr-body.dock-bottom .elr-side.is-stowed { inset: auto 0 0; transform: translateY(100%); }',
   // (v25 #3) The analysis column always stacks its tabs header above its body,
@@ -1020,7 +1039,7 @@ const CSS = [
   '.elr-btn { border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); border-radius: 7px; padding: 6px 12px; cursor: pointer; font-size: calc(12px + var(--elr-card-font-adjust, 0px)); }',
   '.elr-btn:hover:not(:disabled) { border-color: var(--dsw-alias-brand-primary); }',
   '.elr-btn:disabled { opacity: .55; cursor: not-allowed; }',
-  '.elr-btn.active { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); font-weight: 600; }',
+  '.elr-btn.active { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 18%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }',
   '.elr-btn.primary { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); font-weight: 600; }',
   '.elr-input, .elr-out { flex: 1 1 auto; min-height: 0; width: 100%; box-sizing: border-box; border: none; outline: none; resize: none; padding: 14px 16px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; line-height: 1.7; }',
   '.elr-out { white-space: pre-wrap; overflow: auto; overscroll-behavior: contain; }',
@@ -1092,7 +1111,7 @@ const CSS = [
   '.elr-content-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; background: var(--dsw-alias-bg-base); }',
   '.elr-content-tabs button { min-width: 0; padding: 5px 3px; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: calc(12px + var(--elr-card-font-adjust, 0px)); cursor: pointer; }',
   '.elr-content-tabs button:hover { color: var(--dsw-alias-label-primary); }',
-  '.elr-content-tabs button[aria-pressed="true"] { color: var(--dsw-alias-brand-primary); font-weight: 650; background: color-mix(in srgb, var(--dsw-alias-brand-primary) 17%, var(--dsw-alias-bg-layer-1)); }',
+  '.elr-content-tabs button[aria-pressed="true"] { color: var(--dsw-alias-brand-primary); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 17%, var(--dsw-alias-bg-layer-1)); }',
   '.elr-figure-sort { display: flex; align-items: center; gap: 8px; max-width: 100%; color: var(--dsw-alias-label-secondary); font-size: calc(12px + var(--elr-card-font-adjust, 0px)); }',
   '.elr-figure-sort > span { flex: none; }',
   '.elr-figure-sort > .elr-select { min-width: 0; }',
@@ -1117,10 +1136,10 @@ const CSS = [
   '.elr-markdown ol { list-style: decimal; margin-block: 6px; padding-inline-start: 24px; }',
   '.elr-markdown code { background: var(--dsw-alias-bg-layer-2); padding: 1px 4px; border-radius: 4px; }',
   // ---- v9 #2: rendered math and tables ----
-  '.elr-math-block { margin: 8px 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; padding: 2px 0 6px; scrollbar-width: thin; }',
+  '.elr-math-block { display: block; margin: 8px 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; padding: 2px 0 6px; scrollbar-width: thin; }',
   '.elr-math-block .elr-katex .katex { font-size: .96em; }',
   '.elr-math-inline { padding: 0 1px; }',
-  '.elr-katex-err { color: var(--dsw-alias-state-error-primary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: calc(11px + var(--elr-card-font-adjust, 0px)); word-break: break-all; }',
+  '.elr-math-source { color: var(--dsw-alias-label-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }',
   '.elr-table-wrap { margin: 8px 0; overflow-x: auto; }',
   '.elr-md-table { border-collapse: collapse; width: 100%; font-size: calc(12px + var(--elr-card-font-adjust, 0px)); }',
   '.elr-md-table th, .elr-md-table td { border: 1px solid var(--dsw-alias-border-l1); padding: 5px 8px; text-align: left; vertical-align: top; line-height: 1.6; }',
@@ -1344,7 +1363,7 @@ const CSS = [
   '.elr-pdf-container[data-elr-page-theme="ivory"] { --elr-paper-color: #faf8f1; }',
   '.elr-pdf-container[data-elr-page-dark] .pdfViewer .page, .elr-pdf-container[data-elr-page-dark] .pdfViewer .page .canvasWrapper { background-color: var(--elr-paper-color); }',
   '.elr-pdf-container[data-elr-page-dark] .pdfViewer .page { box-shadow: 0 2px 12px rgb(0 0 0 / .45), inset 0 0 0 1px rgb(255 255 255 / .08); }',
-  '.elr-pdf-container[data-elr-page-dark] .pdfViewer .page .canvasWrapper > canvas:not(.elr-hl-overlay):not(.elr-find-overlay) { filter: invert(1) hue-rotate(180deg) contrast(.94) brightness(.90); }',
+  '.elr-pdf-container[data-elr-page-dark] .pdfViewer .page .canvasWrapper > canvas:not(.elr-hl-overlay):not(.elr-find-overlay):not(.elr-selection-overlay) { filter: invert(1) hue-rotate(180deg) contrast(.94) brightness(.90); }',
   '.elr-pdf-container[data-elr-page-dark] .pdfViewer .page .canvasWrapper::before { background-color: var(--elr-paper-color); content: ""; position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; mix-blend-mode: lighten; border-radius: 2px; }',
   '.elr-pdf-container[data-elr-page-dark] .elr-hl-overlay, .elr-pdf-container[data-elr-page-dark] .elr-find-overlay { mix-blend-mode: screen; }',
   '.elr-pdf-container[data-elr-page-theme="dark-slate"] { --elr-paper-color: #1b2028; }',
@@ -1389,7 +1408,7 @@ const CSS = [
   // inside this tray the segments are separate pills, so drop the rule.
   '.elr-marks-filter .elr-seg + .elr-seg { border-left: none; }',
   '.elr-marks-filter .elr-seg:hover { color: var(--dsw-alias-label-primary); }',
-  '.elr-marks-filter .elr-seg.active { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); font-weight: 600; }',
+  '.elr-marks-filter .elr-seg.active { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); }',
   '.elr-body.dock-bottom .elr-marks-filter { align-self: flex-start; grid-template-columns: repeat(3, minmax(35px, 1fr)); max-width: calc(100% - var(--elr-card-inset)); }',
   '.elr-body.dock-bottom .elr-marks-filter .elr-seg { padding-block: 2px; }',
   '.elr-mark-item { display: grid; gap: 3px; box-sizing: border-box; min-width: 0; padding: 5px 7px 7px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: var(--dsw-alias-bg-layer-1); }',
@@ -1496,8 +1515,13 @@ const CSS = [
   // ---- v8 #3: formula explanation card ----
   '.elr-formula-card { position: fixed; z-index: 126; display: flex; flex-direction: column; padding: 9px 11px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 10px; background: var(--dsw-alias-bg-overlay); color: var(--dsw-alias-label-primary); box-shadow: 0 12px 32px rgba(0,0,0,.3); font-size: 12px; }',
   '.elr-formula-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--dsw-alias-label-secondary); font-size: 11px; cursor: move; user-select: none; }',
-  '.elr-formula-src { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; padding: 6px 8px; margin-bottom: 8px; max-height: 84px; overflow: auto; white-space: pre-wrap; word-break: break-word; }',
-  '.elr-formula-render { flex: 0 0 auto; max-height: 30vh; overflow: auto; padding: 8px 10px; margin-bottom: 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; background: var(--dsw-alias-bg-layer-1); }',
+  '.elr-formula-preview { min-width: 0; margin-block: 8px; }',
+  '.elr-formula-preview > details { margin: 6px auto; width: fit-content; max-width: 100%; }',
+  '.elr-formula-preview summary { color: var(--dsw-alias-label-secondary); cursor: pointer; }',
+  '.elr-formula-preview code { white-space: pre-wrap; overflow-wrap: anywhere; }',
+  '.elr-analysis-preview-image { display: block; inline-size: auto; block-size: auto; max-inline-size: min(100%, 640px); max-block-size: 240px; object-fit: contain; margin: 8px auto; border-radius: 8px; }',
+  '.elr-formula-preview .elr-analysis-preview-image { max-block-size: 190px; }',
+  '.elr-markdown pre { max-width: 100%; overflow: auto; white-space: pre; }',
   '.elr-formula-body { flex: 1 1 auto; min-height: 60px; overflow: auto; line-height: 1.7; white-space: normal; }',
   // ---- v8 #6/#7 rule definitions live with the rest of the layout above ----
   // ---- v4: minimize chip ----
@@ -1635,7 +1659,6 @@ const CSS = [
   '.elr-figure-entry, .elr-ref-entry { border-radius: 12px; border-color: color-mix(in srgb, var(--dsw-alias-border-l1) 82%, transparent); background: color-mix(in srgb, var(--dsw-alias-bg-base) 56%, transparent); box-shadow: 0 2px 10px rgba(20,28,45,.04); }',
   '.elr-figure-entry[data-kind="formula"] .elr-figure-entry-toggle { font-variant-numeric: tabular-nums; }',
   '.elr-figure-entry-toggle > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
-  '.elr-figure-entry .elr-formula-render { padding-block: 0 5px; overflow: auto; }',
   '.elr-pdf-wrap { background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 84%, transparent); }',
   '.elr-view :is(button, select, input, textarea):focus-visible { outline: 2px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 72%, transparent); outline-offset: 2px; }',
   '.elr-view :is(button, .elr-btn, .elr-tab, .elr-seg, .elr-icon-btn) { -webkit-tap-highlight-color: transparent; }',
@@ -1778,7 +1801,7 @@ const CSS = [
   '.elr-album-empty { margin: 0 var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); padding: var(--elr-card-content-gap); border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--elr-card-content-radius); background: var(--elr-card-content-bg); flex: 1 1 auto; min-height: 0; display: grid; place-items: center; }',
   '.elr-album-stage { position: relative; flex: 1 1 auto; min-height: 0; margin: 0 var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--elr-card-content-radius); background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 72%, transparent); overflow: hidden; cursor: pointer; contain: layout paint; }',
   '.elr-album-card.has-photos .elr-album-stage { margin: 0; border: 0; border-radius: 0; }',
-  '.elr-album-photo { position: absolute; inset: 0; width: 100%; height: 100%; display: block; object-fit: cover; user-select: none; }',
+  '.elr-album-photo { position: absolute; inset: 0; width: 100%; height: 100%; display: block; object-fit: cover; user-select: none; will-change: transform, opacity; }',
   '.elr-album-photo.is-entering { opacity: 0; pointer-events: none; z-index: 2; }',
   '.elr-album-photo.is-visible { opacity: 1; z-index: 1; }',
   '.elr-album-photo.is-leaving { z-index: 1; pointer-events: none; will-change: opacity, transform, filter; animation-fill-mode: both; }',
@@ -1981,7 +2004,7 @@ const CSS = [
   // merge at the rounded corners and follow the same light across every card.
   '.elr-sec[data-elr-docked-card]::after, .elr-sec[data-elr-floating-card]::after { content: ""; position: absolute; inset: 0; border-radius: calc(var(--elr-sec-radius) - 1px); pointer-events: none; z-index: 2; box-shadow: var(--elr-frosted-rim); }',
   '.elr-sec[data-elr-floating-card][data-elr-folding] { contain: layout; }',
-  '.elr-gesturing:not(.elr-card-dragging) :is(.elr-card-menu, .elr-capsule-popover, .elr-reader-capsule, .elr-toolbar) { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }',
+  '.elr-gesturing:not(.elr-card-dragging, .elr-column-motion) :is(.elr-card-menu, .elr-capsule-popover, .elr-reader-capsule, .elr-toolbar) { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }',
   '@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) { .elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card], .elr-drag-ghost { background: var(--dsw-alias-bg-layer-1); backdrop-filter: none; } }',
   '.elr-card-drop-placeholder { --elr-drop-accent: var(--dsw-alias-brand-primary, #2467ab); flex: 0 0 ' + CARD_HEADER_HEIGHT + 'px; min-height: ' + CARD_HEADER_HEIGHT + 'px; box-sizing: border-box; border: 2px solid var(--elr-drop-accent); border-radius: 15px; background: color-mix(in srgb, var(--elr-drop-accent) 24%, var(--dsw-alias-bg-layer-1)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--elr-drop-accent) 42%, transparent), 0 0 0 3px color-mix(in srgb, var(--elr-drop-accent) 24%, transparent), 0 5px 18px rgba(20,28,45,.16); }',
   '.elr-feature-column > .elr-sec.dragging { position: absolute; inset: 0 auto auto 0; visibility: hidden; pointer-events: none; }',
@@ -2015,268 +2038,7 @@ const ensurePdfJs = desktop.ensurePdfJs;
 // error node, which is what made "the formulas in the explanation still do not
 // render". Normalising the common offenders and retrying makes far more
 // expressions come out typeset.
-function normalizeTex(tex) {
-  let src = String(tex == null ? '' : tex);
-  src = src.replace(/[\u200b-\u200d\ufeff]/g, '').replace(/[\u3000\u00a0]/g, ' ');
-  src = src.replace(/\\mathbbm(?![a-zA-Z])/g, '\\mathbb');
-  src = src.replace(/\\bm(?![a-zA-Z])\s*\{/g, '\\boldsymbol{');
-  src = src.replace(/\\operatorname\*\s*\{/g, '\\operatorname{');
-  src = src.replace(/\\(?:label|tag|hspace\*?|phantom)\s*\{[^{}]*\}/g, '');
-  src = src.replace(/\\(?:nonumber|notag|displaystyle|textstyle)(?![a-zA-Z])/g, '');
-  src = src.replace(/\\mbox\s*\{/g, '\\text{');
-  src = src.replace(/\\eqref\s*\{[^{}]*\}/g, '');
-  // `\color{...}` and `\begin{figure}` style leftovers cannot be typeset.
-  src = src.replace(/\\begin\{(?:figure|table|tabular|center|flushleft|flushright)\}[\s\S]*?\\end\{\1\}/g, '');
-  return src;
-}
 
-// A KaTeX failure node is `<span class="katex-error" ...>`. Detecting it lets
-// us retry with the normalised source instead of showing raw TeX.
-const KATEX_FAILED_RE = /class="[^"]*\bkatex-error\b/;
-
-function renderMath(tex, display) {
-  const src0 = String(tex == null ? '' : tex).trim();
-  if (!src0) return null;
-  const katex = desktop.katex;
-  if (katex && typeof katex.renderToString === 'function') {
-    const attempts = [src0];
-    const normalized = normalizeTex(src0).trim();
-    if (normalized && normalized !== src0) attempts.push(normalized);
-    for (let i = 0; i < attempts.length; i++) {
-      try {
-        const html = katex.renderToString(attempts[i], {
-          displayMode: !!display,
-          throwOnError: false,
-          strict: 'ignore',
-          output: 'html',
-          trust: false,
-        });
-        if (!KATEX_FAILED_RE.test(html)) {
-          return h('span', {
-            className: 'elr-katex',
-            dangerouslySetInnerHTML: { __html: html },
-          });
-        }
-      } catch (_) {}
-    }
-  }
-  return h('code', { className: 'elr-katex-err' }, display ? '$$' + src0 + '$$' : '$' + src0 + '$');
-}
-
-// Cell text may itself contain math, bold or `code`, so cells go through
-// the same inline renderer as paragraphs.
-//
-// Both delimiter families are honoured because the model uses whichever it
-// prefers: `$…$` / `$$…$$` (TeX style) and `\(…\)` / `\[…\]` (LaTeX style).
-// Only handling dollars left `\(F\)` printed literally, which is unreadable.
-//
-// (v10 #2) The `\(…\)` body must be matched with a LAZY ANY-CHAR pattern, not
-// with `[^)]*?`: a formula such as `\(X_{(T+1):(T+S)}\)` contains closing
-// parentheses of its own, so the character-class version could never reach the
-// real `\)` terminator and the whole expression fell back to raw text. Lazy
-// matching still stops at the FIRST `\)` (or `\]`), which is the correct
-// behaviour for inline math.
-const INLINE_MATH_RE = /(\*\*[^*]+\*\*|`[^`]+`|\$\$[\s\S]+?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$[^$\n]+\$)/g;
-const INLINE_WITH_SOURCES = new RegExp(INLINE_MATH_RE.source + '|(\\[S\\d+\\])', 'g');
-function renderInline(text, source) {
-  // `$$…$$`, `\[…\]` and `\(…\)` are tried before `$…$`, otherwise the
-  // single-dollar pattern eats their inner pair and leaves the outer
-  // delimiters printed.
-  const parts = String(text == null ? '' : text).split(source ? INLINE_WITH_SOURCES : INLINE_MATH_RE);
-  const out = [];
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if (!part) continue;
-    if (part.length > 4 && part.slice(0, 2) === '**' && part.slice(-2) === '**') {
-      out.push(h('strong', { key: 'b' + i }, renderInline(part.slice(2, -2), source)));
-      continue;
-    }
-    if (part.length > 2 && part.charAt(0) === '`' && part.charAt(part.length - 1) === '`') {
-      const codeText = part.slice(1, -1);
-      if (/^\$\$[\s\S]+?\$\$$/.test(codeText) && /\\[a-zA-Z]+/.test(codeText)) {
-        out.push(h('span', { key: 'M' + i, className: 'elr-math-inline' }, renderMath(codeText.slice(2, -2), false)));
-        continue;
-      }
-      if (/^\$[^$\n]+\$$/.test(codeText) && /\\[a-zA-Z]+/.test(codeText)) {
-        out.push(h('span', { key: 'm' + i, className: 'elr-math-inline' }, renderMath(codeText.slice(1, -1), false)));
-        continue;
-      }
-      out.push(h('code', { key: 'c' + i }, codeText));
-      continue;
-    }
-    if (part.length > 4 && part.slice(0, 2) === '$$' && part.slice(-2) === '$$') {
-      out.push(h('span', { key: 'M' + i, className: 'elr-math-inline' }, renderMath(part.slice(2, -2), false)));
-      continue;
-    }
-    if (part.length > 4 && part.slice(0, 2) === '\\[' && part.slice(-2) === '\\]') {
-      out.push(h('span', { key: 'B' + i, className: 'elr-math-inline' }, renderMath(part.slice(2, -2), false)));
-      continue;
-    }
-    if (part.length > 4 && part.slice(0, 2) === '\\(' && part.slice(-2) === '\\)') {
-      out.push(h('span', { key: 'p' + i, className: 'elr-math-inline' }, renderMath(part.slice(2, -2), false)));
-      continue;
-    }
-    if (part.length > 2 && part.charAt(0) === '$' && part.charAt(part.length - 1) === '$') {
-      out.push(h('span', { key: 'm' + i, className: 'elr-math-inline' }, renderMath(part.slice(1, -1), false)));
-      continue;
-    }
-    const marker = source && /^\[(S\d+)\]$/.exec(part);
-    out.push(marker ? source(marker[1], 'cite' + i) || part : part);
-  }
-  return out;
-}
-
-const isTableSeparator = (line) => {
-  const s = String(line || '').trim();
-  if (!s) return false;
-  if (s.indexOf('|') < 0 && s.indexOf(' ') < 0) return false;
-  return /^\|?[\s:-]*-[\s:|-]*\|?$/.test(s) && (s.match(/-/g) || []).length >= 2;
-};
-const splitTableRow = (line) => {
-  let s = String(line || '').trim();
-  if (s.charAt(0) === '|') s = s.slice(1);
-  if (s.charAt(s.length - 1) === '|') s = s.slice(0, -1);
-  return s.split('|').map((cell) => cell.trim());
-};
-
-// (v9 #2) A formula selected out of a PDF arrives as BARE TeX — no `$…$`
-// delimiters — and often spans several lines:
-//
-//   $$X_{(T+1):(T+S)} = F(X_{1:T}, E_{1:T}) \in \mathbb{R}^{M \times S}$$
-//   X_{(T+1):(T+S)} = F(X_{1:T}, E_{1:T}) \in \mathbb{R}^{M \times S}
-//
-// Both have to end up typeset. Text that is already delimited (or is prose
-// with inline math) goes through the Markdown renderer; undelimited source is
-// wrapped in display math and handed to KaTeX directly.
-function renderFormulaPreview(text) {
-  const src = String(text == null ? '' : text).trim();
-  if (!src) return null;
-  // Both delimiter families count as "already delimited": `$$…$$`/`$…$`
-  // and the LaTeX pair `\[…\]`/`\(…\)` that the model also emits. The `\(…\)`
-  // body is matched with a lazy any-char pattern because the formula itself
-  // contains parentheses (`X_{(T+1):(T+S)}`), which the old `[^)]*?` version
-  // could never span.
-  const hasDisplay = src.indexOf('$$') >= 0 || src.indexOf('\\[') >= 0;
-  const hasInline = /\\\([\s\S]*?\\\)/.test(src) || /\$[^$\n]+\$/.test(src);
-  if (hasDisplay || hasInline) return renderMarkdown(src);
-  // Prose detection: a line of running English would be mangled by KaTeX,
-  // whereas a formula is mostly symbols, operators and backslash commands.
-  const words = src.split(/\s+/).filter((w) => w.length > 2 && /^[A-Za-z][A-Za-z'’-]*$/.test(w));
-  const prose = words.length > src.split(/\s+/).length * 0.55 && words.length > 6;
-  if (prose) return h('div', { className: 'elr-markdown' }, renderMarkdown(src));
-  // Strip a stray pair of delimiters, then typeset as display math.
-  let tex = src;
-  if (tex.slice(0, 2) === '$$' && tex.slice(-2) === '$$') tex = tex.slice(2, -2);
-  else if (tex.slice(0, 2) === '\\[' && tex.slice(-2) === '\\]') tex = tex.slice(2, -2);
-  else if (tex.charAt(0) === '$' && tex.charAt(tex.length - 1) === '$') tex = tex.slice(1, -1);
-  // Line breaks inside a formula are layout, not math: a PDF wraps a single
-  // expression across lines, so they collapse to one space. (`\\` would need
-  // an aligned/gathered environment and would render as a stray red token.)
-  tex = tex.split('\n').map((line) => line.trim()).filter(Boolean).join(' ');
-  return h('div', { className: 'elr-math-block' }, renderMath(tex, true));
-}
-
-// Block-level Markdown with the two additions the model actually emits:
-// `$$…$$` / `\[…\]` display math and GitHub-style pipe tables.
-function renderMarkdown(text, inline = renderInline) {
-  const lines = String(text || '').split('\n');
-  const nodes = [];
-  let list = null;
-  const flush = () => {
-    if (!list) return;
-    nodes.push(h(list.tag, { key: list.tag + nodes.length, start: list.start }, list.items));
-    list = null;
-  };
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    // Display math, possibly spanning several lines. Both `$$…$$` and the
-    // LaTeX pair `\[…\]` are supported: the model uses whichever it likes.
-    const trimmed = line.trim();
-    const opener = trimmed.startsWith('$$') ? '$$' : (trimmed.startsWith('\\[') ? '\\[' : '');
-    if (opener) {
-      const closer = opener === '$$' ? '$$' : '\\]';
-      const after = trimmed.slice(opener.length);
-      const closeAt = after.indexOf(closer);
-      if (closeAt >= 0) {
-        if (!after.slice(closeAt + closer.length).trim()) {
-          flush();
-          nodes.push(h('div', { key: 'dm' + i, className: 'elr-math-block' }, renderMath(after.slice(0, closeAt), true)));
-          continue;
-        }
-      } else {
-        flush();
-        const buf = after ? [after] : [];
-        let closed = false;
-        for (let j = i + 1; j < lines.length; j++) {
-          const row = lines[j];
-          const at = row.indexOf(closer);
-          if (at >= 0) {
-            if (row.slice(0, at).trim()) buf.push(row.slice(0, at));
-            i = j;
-            closed = true;
-            break;
-          }
-          buf.push(row);
-        }
-        nodes.push(h('div', { key: 'dm' + i, className: 'elr-math-block' }, renderMath(buf.join('\n'), true)));
-        if (!closed) i = lines.length;
-        continue;
-      }
-    }
-    // Pipe table: a header row followed by a separator row.
-    if (line.indexOf('|') >= 0 && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-      flush();
-      const head = splitTableRow(line);
-      const rows = [];
-      let j = i + 2;
-      for (; j < lines.length; j++) {
-        const row = lines[j];
-        if (!row.trim() || row.indexOf('|') < 0) break;
-        rows.push(splitTableRow(row));
-      }
-      i = j - 1;
-      nodes.push(h('div', { key: 'tb' + i, className: 'elr-table-wrap' },
-        h('table', { className: 'elr-md-table' },
-          h('thead', null, h('tr', null, head.map((cell, ci) =>
-            h('th', { key: 'h' + ci }, inline(cell))))),
-          h('tbody', null, rows.map((row, ri) =>
-            h('tr', { key: 'r' + ri }, row.map((cell, ci) =>
-              h('td', { key: 'c' + ci }, inline(cell))))))
-        )
-      ));
-      continue;
-    }
-    const heading = /^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/.exec(line);
-    if (heading) {
-      flush();
-      const level = Math.max(2, heading[1].length);
-      nodes.push(h('h' + level, { key: 'h' + i }, inline(heading[2].replace(/[ \t]+#+$/, ''))));
-      continue;
-    }
-    const bullet = line.match(/^\s*[-*]\s+(.*)$/);
-    const numbered = line.match(/^\s*(\d+)[.)]\s+(.*)$/);
-    if (bullet || numbered) {
-      const tag = bullet ? 'ul' : 'ol';
-      if (list?.tag !== tag) {
-        flush();
-        list = { tag, start: numbered ? Number(numbered[1]) : undefined, items: [] };
-      }
-      list.items.push(h('li', { key: 'li' + i }, inline(bullet ? bullet[1] : numbered[2])));
-      continue;
-    }
-    flush();
-    if (line.trim() === '') { nodes.push(h('div', { key: 'br' + i, style: { height: '6px' } })); continue; }
-    nodes.push(h('p', { key: 'p' + i, style: { margin: '4px 0' } }, inline(line)));
-  }
-  flush();
-  return nodes;
-}
-
-function renderFigureMarkdown(text) {
-  const source = text.trim();
-  const fenced = /^(`{3,}|~{3,})(?:markdown|md)?[ \t]*\r?\n([\s\S]*?)\r?\n\1$/i.exec(source);
-  return renderMarkdown(fenced ? fenced[2] : source);
-}
 
 function renderGenerationMetadata(record, selection, t) {
   const saved = record || {};
@@ -2453,17 +2215,19 @@ function createCardDragShell(host, box, radius, material, title) {
   return shell;
 }
 
-function cardTitlePosition(card, box) {
+function cardTitlePosition(card, box, folding = false) {
   const label = card.querySelector('.elr-card-shrink-title, .elr-drag-ghost-label, .elr-card-capsule-title, .elr-card-head-name.elr-card-label, .elr-card-head-name .elr-card-label');
   if (!label) return null;
   const range = document.createRange();
   range.selectNodeContents(label);
   const text = range.getBoundingClientRect();
   const clip = label.getBoundingClientRect();
+  const albumTitleHidden = card.querySelector(folding ? '.elr-album-card.has-photos' : '.elr-album-card.is-head-hidden');
   return {
     text: label.textContent,
     x: Math.min(text.right, clip.right) / 2 + Math.max(text.left, clip.left) / 2 - box.left,
-    y: (text.top + text.bottom) / 2 - box.top,
+    y: albumTitleHidden ? CARD_HEADER_HEIGHT / 2 : (text.top + text.bottom) / 2 - box.top,
+    hidden: Boolean(albumTitleHidden),
   };
 }
 
@@ -2483,19 +2247,7 @@ function animateCardTitle(shell, from, to, timing) {
 const RESIZE_EDGES = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
 
 function popupViewport() {
-  const viewport = window.visualViewport;
-  const x = (viewport && viewport.offsetLeft) || 0;
-  const y = (viewport && viewport.offsetTop) || 0;
-  const width = (viewport && viewport.width) || window.innerWidth || 1200;
-  const height = (viewport && viewport.height) || window.innerHeight || 800;
-  const chrome = window.getComputedStyle(document.documentElement);
-  const frameTop = parseFloat(chrome.getPropertyValue('--dsh-frame-chrome-top'));
-  const frameClearance = Number.isFinite(frameTop) ? frameTop : (parseFloat(chrome.getPropertyValue('--dsh-frame-top-clearance')) || 0);
-  const titleBar = document.fullscreenElement?.classList.contains('elr-view') ? 0 : frameClearance;
-  const gapX = Math.min(8, width / 4);
-  const gapY = Math.min(8, height / 4);
-  const bottom = y + height - gapY;
-  return { left: x + gapX, top: Math.min(bottom - 1, Math.max(y, titleBar) + gapY), right: x + width - gapX, bottom };
+  return floatingViewport();
 }
 
 function displayCardHeightLimit() {
@@ -2668,7 +2420,7 @@ function placeFunctionCard(box, open, viewport, minHeight) {
 }
 
 function termPopoverSpace(rect, bounds, card = rect, dock = 'right') {
-  const gap = 9;
+  const gap = 8;
   const width = Math.min(400, bounds.right - bounds.left);
   const height = Math.min(430, bounds.bottom - bounds.top);
   const centerX = rect.anchorX ?? (rect.left + rect.right) / 2;
@@ -2680,14 +2432,24 @@ function termPopoverSpace(rect, bounds, card = rect, dock = 'right') {
     const right = Math.max(0, Math.min(width, bounds.right - target.right - gap));
     const above = Math.max(0, Math.min(height, target.top - gap - bounds.top));
     const below = Math.max(0, Math.min(height, bounds.bottom - target.bottom - gap));
-    const x = clampPopup(centerX - width / 2, bounds.left, bounds.right - width);
+    const centeredX = centerX - width / 2;
+    const x = clampPopup(centeredX, bounds.left, bounds.right - width);
     const placements = {
       left: { width: left, maxHeight: height, x: target.left - gap - left },
       right: { width: right, maxHeight: height, x: target.right + gap },
       above: { width, maxHeight: above, x, edgeY: target.top - gap },
       below: { width, maxHeight: below, x, edgeY: target.bottom + gap },
     };
-    return sides.map((side) => ({ ...placements[side], side, centerX, centerY }));
+    const cornerX = [target.left - width + 24, target.right - 24]
+      .sort((a, b) => Math.abs(a - clampPopup(a, bounds.left, bounds.right - width))
+        - Math.abs(b - clampPopup(b, bounds.left, bounds.right - width)));
+    return sides.flatMap((side) => {
+      const main = { ...placements[side], side };
+      if (side === 'left' || side === 'right') return [main];
+      const corners = cornerX.map((left) => ({ ...main, x: clampPopup(left, bounds.left, bounds.right - width) }));
+      return Math.abs(x - centeredX) > 24 ? [...corners, main] : [main, ...corners];
+    })
+      .map((place) => ({ ...place, centerX, centerY }));
   };
   const hasRoom = (fit) => fit.width >= Math.min(250, width) && fit.maxHeight >= Math.min(145, height);
   const nearRow = candidates(rect);
@@ -2700,8 +2462,8 @@ function termPopoverSpace(rect, bounds, card = rect, dock = 'right') {
 function placePopupNearRect(box, rect, viewport) {
   if (!rect) return fitPopupBox(box, viewport);
   const h = Math.min(box.h, viewport.bottom - viewport.top);
-  const below = rect.bottom + 6;
-  const above = rect.top - 6;
+  const below = rect.bottom + 8;
+  const above = rect.top - 8;
   const spaceBelow = viewport.bottom - below;
   const spaceAbove = above - viewport.top;
   const y = spaceBelow >= h || (spaceAbove < h && spaceBelow >= spaceAbove) ? below : above - h;
@@ -3029,6 +2791,169 @@ function pdfGlyphAt(x, y) {
   return null;
 }
 
+function snapNonSpaceOffset(textNode, offset) {
+  const data = textNode?.data;
+  if (!data || !data.trim()) return -1;
+  const len = data.length;
+  const clamped = Math.max(0, Math.min(offset, len));
+  if (clamped < len && /\S/.test(data[clamped])) return clamped;
+  if (clamped > 0 && /\S/.test(data[clamped - 1])) return clamped;
+  let left = clamped - 1;
+  while (left >= 0 && !/\S/.test(data[left])) left--;
+  let right = clamped;
+  while (right < len && !/\S/.test(data[right])) right++;
+  const leftEdge = left >= 0 ? left + 1 : -1;
+  const rightEdge = right < len ? right : -1;
+  if (leftEdge >= 0 && rightEdge >= 0) {
+    return (clamped - leftEdge) <= (rightEdge - clamped) ? leftEdge : rightEdge;
+  }
+  return leftEdge >= 0 ? leftEdge : rightEdge;
+}
+
+function nearestPdfCaret(x, y, container, options = null) {
+  const strict = Boolean(options?.strict);
+  if (strict) {
+    const glyph = pdfGlyphAt(x, y);
+    if (!glyph?.node || (container && !container.contains(glyph.node))) return null;
+    const range = document.createRange();
+    range.setStart(glyph.node, glyph.first);
+    range.setEnd(glyph.node, glyph.end);
+    const rect = range.getBoundingClientRect();
+    const offset = x <= (rect.left + rect.right) / 2 ? glyph.first : glyph.end;
+    return { node: glyph.node, offset };
+  }
+  const caret = document.caretPositionFromPoint?.(x, y);
+  const caretNode = caret?.offsetNode;
+  if (caretNode?.nodeType === Node.TEXT_NODE && caretNode.data.trim()) {
+    const span = caretNode.parentElement?.closest('.textLayer span:not(.markedContent)');
+    if (span && (!container || container.contains(span))) {
+      const rect = span.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0
+        && x >= rect.left - 14 && x <= rect.right + 14
+        && y >= rect.top - 8 && y <= rect.bottom + 8) {
+        const snapped = snapNonSpaceOffset(caretNode, caret.offset);
+        if (snapped >= 0) return { node: caretNode, offset: snapped };
+      }
+    }
+  }
+  if (!container) return null;
+  const pageCache = options?.pageCache;
+  let pageEntries = pageCache?.get('__pages');
+  if (!pageEntries) {
+    const pages = container.querySelectorAll('.page[data-page-number]');
+    pageEntries = [];
+    for (let i = 0; i < pages.length; i++) {
+      const pageEl = pages[i];
+      pageEntries.push({ el: pageEl, rect: pageEl.getBoundingClientRect() });
+    }
+    if (pageCache) pageCache.set('__pages', pageEntries);
+  }
+  let targetPage = null;
+  for (let i = 0; i < pageEntries.length; i++) {
+    const pr = pageEntries[i].rect;
+    if (x >= pr.left && x <= pr.right && y >= pr.top && y <= pr.bottom) {
+      targetPage = pageEntries[i].el;
+      break;
+    }
+  }
+  if (!targetPage) return null;
+  let spanEntries = pageCache?.get(targetPage);
+  if (!spanEntries) {
+    const targetLayer = targetPage.querySelector('.textLayer');
+    if (!targetLayer) return null;
+    const spans = targetLayer.querySelectorAll('span:not(.markedContent)');
+    spanEntries = [];
+    for (let i = 0; i < spans.length; i++) {
+      const sp = spans[i];
+      const textNode = sp.firstChild;
+      if (!textNode || textNode.nodeType !== Node.TEXT_NODE || !textNode.data.trim()) continue;
+      const r = sp.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      spanEntries.push({ node: textNode, rect: r });
+    }
+    if (pageCache) pageCache.set(targetPage, spanEntries);
+  }
+  let best = null;
+  let bestDist = Infinity;
+  for (let i = 0; i < spanEntries.length; i++) {
+    const entry = spanEntries[i];
+    const r = entry.rect;
+    if (y < r.top - 6 || y > r.bottom + 6) continue;
+    const dx = x < r.left ? r.left - x : x > r.right ? x - r.right : 0;
+    if (dx > 28) continue;
+    const dy = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
+    const dist = dx + dy * 2;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = entry;
+    }
+  }
+  if (!best) return null;
+  const { node: textNode, rect: bestRect } = best;
+  let rawOffset;
+  if (x <= bestRect.left) rawOffset = 0;
+  else if (x >= bestRect.right) rawOffset = textNode.length;
+  else {
+    const range = document.createRange();
+    let lo = 0;
+    let hi = textNode.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      range.setStart(textNode, mid);
+      range.setEnd(textNode, Math.min(mid + 1, textNode.length));
+      const cr = range.getBoundingClientRect();
+      if ((cr.left + cr.right) / 2 < x) lo = mid + 1;
+      else hi = mid;
+    }
+    rawOffset = lo;
+  }
+  const snapped = snapNonSpaceOffset(textNode, rawOffset);
+  return snapped >= 0 ? { node: textNode, offset: snapped } : null;
+}
+
+function fillRoundedRect(ctx, x, y, w, h, radius) {
+  const rx = Math.round(x);
+  const ry = Math.round(y);
+  const rw = Math.max(1, Math.round(x + w) - rx);
+  const rh = Math.max(1, Math.round(y + h) - ry);
+  const r = Math.max(0, Math.min(radius, rw / 2, rh / 2));
+  if (r > 0 && typeof ctx.roundRect === 'function') {
+    ctx.beginPath();
+    ctx.roundRect(rx, ry, rw, rh, r);
+    ctx.fill();
+  } else {
+    ctx.fillRect(rx, ry, rw, rh);
+  }
+}
+
+function makeOrderedRange(aNode, aOffset, bNode, bOffset) {
+  if (!aNode?.isConnected || !bNode?.isConnected) return null;
+  const rA = document.createRange();
+  const rB = document.createRange();
+  try {
+    rA.setStart(aNode, Math.max(0, Math.min(aOffset, aNode.length ?? 0)));
+    rA.collapse(true);
+    rB.setStart(bNode, Math.max(0, Math.min(bOffset, bNode.length ?? 0)));
+    rB.collapse(true);
+    const out = document.createRange();
+    if (rA.compareBoundaryPoints(Range.START_TO_START, rB) <= 0) {
+      out.setStart(rA.startContainer, rA.startOffset);
+      out.setEnd(rB.startContainer, rB.startOffset);
+    } else {
+      out.setStart(rB.startContainer, rB.startOffset);
+      out.setEnd(rA.startContainer, rA.startOffset);
+    }
+    return out;
+  } catch (_) {
+    return null;
+  }
+}
+
+function rangeToPdfText(range) {
+  if (!range || range.collapsed) return '';
+  return selectionToText({ rangeCount: 1, getRangeAt: () => range, toString: () => range.toString() });
+}
+
 function includePdfEdgeGlyphs(selection, startGlyph, endGlyph) {
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return;
   const range = selection.getRangeAt(0);
@@ -3126,22 +3051,22 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
   }, [availableSet, selectedImages, state.images]);
 
   const resolvedFolder = state.folder || folder;
-  const hasPhotos = open && Boolean(resolvedFolder) && activeImages.length > 0;
+  const hasPhotos = Boolean(resolvedFolder) && activeImages.length > 0;
 
   const scheduleAutoHide = React.useCallback(() => {
     clearHideTimer();
-    if (!hasPhotos || pressingRef.current) return;
+    if (!open || !hasPhotos || pressingRef.current) return;
     hideTimerRef.current = setTimeout(() => {
       hideTimerRef.current = null;
       setHeadVisible(false);
     }, ALBUM_HEAD_HIDE_MS);
-  }, [clearHideTimer, hasPhotos]);
+  }, [clearHideTimer, hasPhotos, open]);
 
   const revealHead = React.useCallback(() => {
-    if (!hasPhotos) return;
+    if (!hasPhotos || !open) return;
     setHeadVisible(true);
     scheduleAutoHide();
-  }, [hasPhotos, scheduleAutoHide]);
+  }, [hasPhotos, open, scheduleAutoHide]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -3201,18 +3126,18 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
 
   React.useEffect(() => {
     clearHideTimer();
-    if (!hasPhotos) {
+    if (!hasPhotos || !open) {
       setHeadVisible(true);
       return undefined;
     }
     setHeadVisible(false);
     return undefined;
-  }, [clearHideTimer, hasPhotos]);
+  }, [clearHideTimer, hasPhotos, open]);
 
   React.useEffect(() => clearHideTimer, [clearHideTimer]);
 
   React.useEffect(() => {
-    if (!hasPhotos || activeImages.length <= 1) return undefined;
+    if (!open || !hasPhotos || activeImages.length <= 1) return undefined;
     const delayMs = normalizeAlbumInterval(intervalSec) * 1000;
     let id = null;
     const start = () => {
@@ -3234,7 +3159,7 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
       stop();
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [activeImages.length, advancePlayState, hasPhotos, intervalSec]);
+  }, [activeImages.length, advancePlayState, hasPhotos, intervalSec, open]);
 
   React.useEffect(() => {
     if (!picker) return undefined;
@@ -3331,62 +3256,79 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
     : -1;
   const activeName = hasPhotos ? activeImages[activeIdx] : '';
   const photoUrl = activeName ? albumFileUrl(resolvedFolder, activeName, 1200) : '';
-  const nextName = hasPhotos && nextIdx >= 0 ? activeImages[nextIdx] : '';
+  const nextName = open && hasPhotos && nextIdx >= 0 ? activeImages[nextIdx] : '';
   const nextPhotoUrl = nextName ? albumFileUrl(resolvedFolder, nextName, 1200) : '';
-  const [photoLayer, setPhotoLayer] = React.useState({ current: '', prev: '', ready: false, animating: false, dir: 'next', seq: 0 });
+  const [photoLayer, setPhotoLayer] = React.useState({
+    slots: ['', ''],
+    active: 0,
+    leaving: -1,
+    animating: false,
+    dir: 'next',
+    seq: 0,
+  });
   const fadeCleanupRef = React.useRef(null);
   const transitionRafRef = React.useRef(null);
-  const currentImgRef = React.useRef(null);
-
-  if (photoUrl !== photoLayer.current) {
-    const hasPrev = Boolean(photoLayer.current && photoUrl);
-    setPhotoLayer({
-      current: photoUrl,
-      prev: hasPrev ? photoLayer.current : '',
-      ready: !hasPrev,
-      animating: false,
-      dir: playState.dir || 'next',
-      seq: photoLayer.seq + 1,
-    });
-  }
-
-  const triggerPhotoReveal = React.useCallback((targetUrl, targetSeq) => {
-    if (transitionRafRef.current) cancelAnimationFrame(transitionRafRef.current);
-    transitionRafRef.current = requestAnimationFrame(() => {
-      transitionRafRef.current = null;
-      setPhotoLayer((prevState) => {
-        if (prevState.current !== targetUrl || prevState.seq !== targetSeq || prevState.ready) return prevState;
-        const shouldAnimate = Boolean(prevState.prev && prevState.prev !== targetUrl);
-        return { ...prevState, ready: true, animating: shouldAnimate };
-      });
-      if (fadeCleanupRef.current) clearTimeout(fadeCleanupRef.current);
-      fadeCleanupRef.current = setTimeout(() => {
-        fadeCleanupRef.current = null;
-        setPhotoLayer((prevState) => (
-          prevState.current === targetUrl && prevState.seq === targetSeq
-            ? { ...prevState, prev: '', animating: false }
-            : prevState
-        ));
-      }, ALBUM_TRANSITION_MS + 80);
-    });
-  }, []);
 
   React.useEffect(() => {
-    if (fadeCleanupRef.current) {
-      clearTimeout(fadeCleanupRef.current);
-      fadeCleanupRef.current = null;
+    if (!photoUrl) {
+      if (fadeCleanupRef.current) { clearTimeout(fadeCleanupRef.current); fadeCleanupRef.current = null; }
+      if (transitionRafRef.current) { cancelAnimationFrame(transitionRafRef.current); transitionRafRef.current = null; }
+      setPhotoLayer({ slots: ['', ''], active: 0, leaving: -1, animating: false, dir: 'next', seq: 0 });
+      return undefined;
     }
-    if (transitionRafRef.current) {
-      cancelAnimationFrame(transitionRafRef.current);
-      transitionRafRef.current = null;
+    let cancelled = false;
+    const commitPhoto = () => {
+      if (cancelled) return;
+      if (fadeCleanupRef.current) { clearTimeout(fadeCleanupRef.current); fadeCleanupRef.current = null; }
+      if (transitionRafRef.current) { cancelAnimationFrame(transitionRafRef.current); transitionRafRef.current = null; }
+      setPhotoLayer((prevState) => {
+        const currentUrl = prevState.slots[prevState.active];
+        if (currentUrl === photoUrl && !prevState.animating) return prevState;
+        if (!currentUrl) {
+          const nextSlots = [...prevState.slots];
+          nextSlots[prevState.active] = photoUrl;
+          return { ...prevState, slots: nextSlots, leaving: -1, animating: false, dir: playState.dir || 'next', seq: prevState.seq + 1 };
+        }
+        const nextActive = prevState.active === 0 ? 1 : 0;
+        const nextSlots = [...prevState.slots];
+        nextSlots[nextActive] = photoUrl;
+        const nextSeq = prevState.seq + 1;
+        transitionRafRef.current = requestAnimationFrame(() => {
+          transitionRafRef.current = null;
+          if (cancelled) return;
+          fadeCleanupRef.current = setTimeout(() => {
+            fadeCleanupRef.current = null;
+            setPhotoLayer((settled) => {
+              if (settled.seq !== nextSeq) return settled;
+              const cleaned = [...settled.slots];
+              if (settled.leaving >= 0 && settled.leaving !== settled.active) cleaned[settled.leaving] = '';
+              return { ...settled, slots: cleaned, leaving: -1, animating: false };
+            });
+          }, ALBUM_TRANSITION_MS + 80);
+        });
+        return {
+          slots: nextSlots,
+          active: nextActive,
+          leaving: prevState.active,
+          animating: true,
+          dir: playState.dir || 'next',
+          seq: nextSeq,
+        };
+      });
+    };
+    const loader = new Image();
+    loader.decoding = 'async';
+    loader.src = photoUrl;
+    if (loader.decode) {
+      void loader.decode().then(commitPhoto, commitPhoto);
+    } else if (loader.complete) {
+      commitPhoto();
+    } else {
+      loader.onload = commitPhoto;
+      loader.onerror = commitPhoto;
     }
-    if (!photoLayer.current || !photoLayer.prev) return undefined;
-    const img = currentImgRef.current;
-    if (img && img.complete && img.naturalWidth > 0) {
-      triggerPhotoReveal(photoLayer.current, photoLayer.seq);
-    }
-    return undefined;
-  }, [photoLayer.current, photoLayer.seq, triggerPhotoReveal]);
+    return () => { cancelled = true; };
+  }, [photoUrl, playState.dir]);
 
   React.useEffect(() => {
     if (!nextPhotoUrl) return undefined;
@@ -3395,10 +3337,6 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
     preload.src = nextPhotoUrl;
     return () => { preload.src = ''; };
   }, [nextPhotoUrl]);
-
-  const handleCurrentPhotoLoad = React.useCallback(() => {
-    triggerPhotoReveal(photoLayer.current, photoLayer.seq);
-  }, [photoLayer.current, photoLayer.seq, triggerPhotoReveal]);
 
   React.useEffect(() => () => {
     if (fadeCleanupRef.current) clearTimeout(fadeCleanupRef.current);
@@ -3488,7 +3426,7 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
   ), floatingHost) : null;
 
   return h('div', {
-    className: 'elr-album-card' + (hasPhotos ? ' has-photos' : '') + (hasPhotos && !headVisible ? ' is-head-hidden' : ''),
+    className: 'elr-album-card' + (open && hasPhotos ? ' has-photos' : '') + (open && hasPhotos && !headVisible ? ' is-head-hidden' : ''),
     onPointerDownCapture: handlePointerDownCapture,
     onClickCapture: revealHead,
     onFocusCapture: revealHead,
@@ -3501,26 +3439,23 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
       'data-dir': photoLayer.dir || 'next',
       inert: !open,
     },
-      photoLayer.prev && photoLayer.prev !== photoLayer.current ? h('img', {
-        key: 'prev-' + photoLayer.seq + '-' + photoLayer.prev,
-        src: photoLayer.prev,
-        alt: '',
-        'aria-hidden': true,
-        className: 'elr-album-photo ' + (photoLayer.animating ? 'is-leaving' : 'is-visible'),
-        decoding: 'async',
-        draggable: false,
-      }) : null,
-      photoLayer.current ? h('img', {
-        ref: currentImgRef,
-        key: 'cur-' + photoLayer.seq + '-' + photoLayer.current,
-        src: photoLayer.current,
-        alt: activeName,
-        className: 'elr-album-photo ' + (!photoLayer.ready ? 'is-entering' : (photoLayer.animating ? 'is-entering-active' : 'is-visible')),
-        decoding: 'async',
-        draggable: false,
-        onLoad: handleCurrentPhotoLoad,
-        onError: handleCurrentPhotoLoad,
-      }) : null,
+      [0, 1].map((slotIdx) => {
+        const src = photoLayer.slots[slotIdx];
+        if (!src) return null;
+        const isActive = slotIdx === photoLayer.active;
+        const isLeaving = slotIdx === photoLayer.leaving && photoLayer.animating;
+        if (!isActive && !isLeaving) return null;
+        const stateCls = isActive ? (photoLayer.animating ? 'is-entering-active' : 'is-visible') : 'is-leaving';
+        return h('img', {
+          key: 'slot-' + slotIdx,
+          src,
+          alt: isActive ? activeName : '',
+          'aria-hidden': isActive ? undefined : true,
+          className: 'elr-album-photo ' + stateCls,
+          decoding: 'sync',
+          draggable: false,
+        });
+      }),
       h('div', { className: 'elr-album-hud', onClick: (e) => e.stopPropagation() },
         h('span', { className: 'elr-album-hud-count' }, (activePos + 1) + ' / ' + activeImages.length),
         activeImages.length > 1 ? h('button', {
@@ -4401,11 +4336,21 @@ function Reader(props) {
   const openModelSettings = props.onModelSettings;
   const activeCatalog = catalog?.revision === props.modelRevision ? catalog : null;
   const [popupModel, setPopupModel] = React.useState(null);
+  const [selectionCopied, setSelectionCopied] = React.useState(false);
+  React.useEffect(() => {
+    if (!selectionCopied) return;
+    const timer = window.setTimeout(() => setSelectionCopied(false), 1400);
+    return () => window.clearTimeout(timer);
+  }, [selectionCopied]);
+  const offlineModels = useOfflineModels(window.reader?.offlineModels);
+  const installedOffline = window.reader?.offlineModels
+    ? offlinePopupModels.filter(({ id }) => offlineModels.data?.models.some((model) => model.id === id && model.installed))
+    : offlinePopupModels;
   const [parallelConfig, setParallelConfig] = React.useState(null);
   const [parallelModelSaving, setParallelModelSaving] = React.useState(false);
   const savingParallelModel = React.useRef(false);
   const popupModelProviders = [
-    { id: 'local', name: t('popup.offlineModels'), models: offlinePopupModels },
+    ...(installedOffline.length ? [{ id: 'local', name: t('popup.offlineModels'), models: installedOffline }] : []),
     ...(activeCatalog?.providers || []),
   ];
   const popupModelEntry = popupModelProviders.find((item) => item.id === popupModel?.provider)?.models
@@ -4489,6 +4434,7 @@ function Reader(props) {
   const [notice, setNotice] = React.useState(null);
   const [dragOver, setDragOver] = React.useState(false);
   const [hasPdf, setHasPdf] = React.useState(false);
+  const hasPaper = mode === 'pdf' ? hasPdf : Boolean(text.trim());
   const [pdfAnalysisReady, setPdfAnalysisReady] = React.useState(false);
   const [pdfTextBusy, setPdfTextBusy] = React.useState(false);
   const [pageCount, setPageCount] = React.useState(0);
@@ -4500,6 +4446,9 @@ function Reader(props) {
   const [nativeUrl, setNativeUrl] = React.useState('');
   const [popup, setPopup] = React.useState(null);
   const [selectionTools, setSelectionTools] = React.useState(null);
+  const selectionToolsElRef = React.useRef(null);
+  const startHandleRef = React.useRef(null);
+  const endHandleRef = React.useRef(null);
   const selectionPopupElement = React.useRef(null);
   const selectionPopupMotion = React.useRef(null);
   const selectionPopupTrigger = React.useRef(null);
@@ -4544,6 +4493,8 @@ function Reader(props) {
   const popupHorizontal = popupLayout === 'side-by-side';
   const summaryInfoId = React.useId();
   const [cardDrop, setCardDrop] = React.useState(null);
+  const [dockDragOver, setDockDragOver] = React.useState(false);
+  const previewDualColumns = dualColumns || (dock !== 'bottom' && Boolean(cardDrop?.split));
   const [mergePreview, setMergePreview] = React.useState(null);
   const [ghost, setGhost] = React.useState(null);
   const [noteBodyDeferred, setNoteBodyDeferred] = React.useState(false);
@@ -4583,11 +4534,56 @@ function Reader(props) {
   // shared state on pointerup, so one drag re-renders once instead of ~60 times.
   const sideTopElRef = React.useRef(null);
   const sideElRef = React.useRef(null);
+  const lastColumnMode = React.useRef(null);
+  const stopColumnMotion = React.useRef(null);
+  React.useLayoutEffect(() => {
+    const side = sideElRef.current;
+    const previous = lastColumnMode.current;
+    if (!side) { stopColumnMotion.current?.(); lastColumnMode.current = null; return; }
+    const changing = previous?.dual !== previewDualColumns || previous?.dock !== dock || previous?.stowed !== workspaceStowed;
+    if (changing) stopColumnMotion.current?.();
+    const current = side.getBoundingClientRect();
+    if (changing || !stopColumnMotion.current) lastColumnMode.current = { dock, dual: previewDualColumns, stowed: workspaceStowed, box: current };
+    if (!side || previous?.dock !== dock || previous.dual === previewDualColumns || dock === 'bottom'
+      || previous.stowed || workspaceStowed || side.closest('.is-resizing-panes') || reduceMotion()) return;
+    const before = cardPositionsBeforeMove.current;
+    const from = before?.panel ?? previous.box;
+    const delta = dock === 'left' ? from.right - current.right : from.left - current.left;
+    if (Math.abs(delta) < 1) return;
+    if (before) before.column = true;
+    side.classList.add('is-column-transitioning');
+    document.body.classList.add('elr-column-motion');
+    gestureStart();
+    const motion = side.animate([{ transform: `translate3d(${delta}px,0,0)` }, { transform: 'translate3d(0,0,0)' }],
+      { ...motionTiming('column', 'response'), fill: 'both' });
+    motion.id = 'elr-column-shift';
+    motion.currentTime = 0;
+    const finish = () => {
+      if (stopColumnMotion.current !== finish) return;
+      stopColumnMotion.current = null;
+      motion.cancel();
+      side.classList.remove('is-column-transitioning');
+      document.body.classList.remove('elr-column-motion');
+      gestureEnd();
+    };
+    stopColumnMotion.current = finish;
+    void motion.finished.then(finish, finish);
+  }, [dock, previewDualColumns, workspaceStowed, sideWidth, dualSideWidth, hasPaper]);
+  React.useEffect(() => {
+    const stop = () => stopColumnMotion.current?.();
+    window.addEventListener('resize', stop);
+    return () => { window.removeEventListener('resize', stop); stop(); };
+  }, []);
   const cardsBeforeFold = React.useRef(null);
   const cardFoldAnimations = React.useRef(new Map());
+  const cardFoldGestureActive = React.useRef(false);
 
   const cancelCardFolds = () => {
     for (const { finish } of cardFoldAnimations.current.values()) finish();
+    if (cardFoldGestureActive.current) {
+      cardFoldGestureActive.current = false;
+      gestureEnd();
+    }
   };
 
   const rememberCardFold = (keys) => {
@@ -4599,13 +4595,15 @@ function Reader(props) {
         const card = floatingHost.querySelector('[data-elr-floating-card="' + key + '"]')
           ?? (dock === 'bottom' ? null : grid?.querySelector('[data-elr-docked-card="' + key + '"]'));
         if (!card) continue;
-        const source = cardFoldAnimations.current.get(card)?.shell ?? card;
+        const running = cardFoldAnimations.current.get(card);
+        const source = running?.shell ?? card;
         const box = source.getBoundingClientRect();
-        const title = cardTitlePosition(source, box);
+        const label = running?.label?.getBoundingClientRect();
+        const title = label ? { x: label.left + label.width / 2 - box.left, y: label.top + label.height / 2 - box.top,
+          text: running.label.textContent, hidden: getComputedStyle(running.label).opacity === '0' } : cardTitlePosition(card, box);
         if (!title || !box.width || !box.height) continue;
         const style = getComputedStyle(card);
         cards.set(card, { box, title, collapsed: card.classList.contains('is-collapsed'),
-          radius: getComputedStyle(source).borderRadius,
           material: { ...cardPreviewMaterial(card, style),
             '--elr-card-grip-accent': style.getPropertyValue('--dsw-alias-brand-primary').trim() },
         });
@@ -4620,19 +4618,35 @@ function Reader(props) {
     if (!before) return;
     cardsBeforeFold.current = null;
     before.grid?.scrollTo({ ...before.scroll, behavior: 'instant' });
+    let started = false;
     for (const [card, from] of before.cards) {
       if (!card.isConnected || from.collapsed === card.classList.contains('is-collapsed')) continue;
       const to = card.getBoundingClientRect();
-      const title = cardTitlePosition(card, to);
-      if (!title) continue;
+      const title = cardTitlePosition(card, to, true);
+      if (!title || !to.height || !to.width) continue;
+      if (!started) {
+        started = true;
+        if (!cardFoldGestureActive.current) {
+          cardFoldGestureActive.current = true;
+          gestureStart(false);
+        }
+      }
       const timing = { duration: 200, easing: 'cubic-bezier(.22, 1, .36, 1)', fill: 'both' };
-      const shell = createCardDragShell(floatingHost, from.box, from.radius, from.material, from.title.text);
+      const shell = createCardDragShell(floatingHost, to, getComputedStyle(card).borderRadius, from.material, from.title.text);
       shell.classList.add('is-fold-preview');
-      const titleMotion = animateCardTitle(shell, from.title, title, timing);
+      const label = shell.firstElementChild;
+      label.classList.add('elr-fold-preview-label');
+      label.setAttribute('aria-hidden', 'true');
+      label.style.color = from.material.color;
+      shell.after(label);
+      const titleFrame = (box, point) => ({
+        transform: `translate3d(${box.left + point.x}px,${box.top + point.y}px,0) translate(-50%,-50%)`,
+        opacity: point.hidden ? 0 : 1,
+      });
+      const titleMotion = label.animate([titleFrame(from.box, from.title), titleFrame(to, title)], timing);
       const outline = shell.animate([
-        { width: from.box.width + 'px', height: from.box.height + 'px', transform: 'none', borderRadius: from.radius },
-        { width: to.width + 'px', height: to.height + 'px', transform: 'translate(' + (to.left - from.box.left) + 'px,' + (to.top - from.box.top) + 'px)',
-          borderRadius: getComputedStyle(card).borderRadius },
+        { transformOrigin: 'top left', transform: `translate3d(${from.box.left - to.left}px,${from.box.top - to.top}px,0) scale(${from.box.width / Math.max(1, to.width)},${from.box.height / Math.max(1, to.height)})` },
+        { transformOrigin: 'top left', transform: 'translate3d(0,0,0) scale(1)' },
       ], timing);
       card.setAttribute('data-elr-fold-preview', '');
       const finish = () => {
@@ -4642,8 +4656,13 @@ function Reader(props) {
         outline.cancel();
         titleMotion.cancel();
         shell.remove();
+        label.remove();
+        if (!cardFoldAnimations.current.size && cardFoldGestureActive.current) {
+          cardFoldGestureActive.current = false;
+          gestureEnd();
+        }
       };
-      cardFoldAnimations.current.set(card, { shell, finish });
+      cardFoldAnimations.current.set(card, { shell, label, finish });
       void outline.finished.then(finish, finish);
     }
   }, [selectionCardOpen, recentOpen, termsOpen, marksOpen, notesOpen, albumOpen, ambientOpen, clockOpen, analysisOpen, floatingHost]);
@@ -4664,7 +4683,8 @@ function Reader(props) {
     if (settling && draggedKey && ghostBox) {
       boxes.set(draggedKey, { left: ghostBox.x, top: ghostBox.y, width: ghostBox.w, height: ghostBox.h, scale: ghostScale });
     }
-    cardPositionsBeforeMove.current = { settling, draggedKey: settling ? draggedKey : null, boxes, anchoredKey };
+    cardPositionsBeforeMove.current = { settling, draggedKey: settling ? draggedKey : null, boxes, anchoredKey,
+      panel: sideElRef.current?.getBoundingClientRect() };
   };
 
   React.useLayoutEffect(() => {
@@ -4725,7 +4745,7 @@ function Reader(props) {
       const previous = before.boxes.get(key);
       if (!previous) return [];
       const current = card.getBoundingClientRect();
-      if (key === before.anchoredKey && Math.abs(previous.left - current.left) < 1
+      if (!before.column && key === before.anchoredKey && Math.abs(previous.left - current.left) < 1
         && Math.abs(previous.width - current.width) < 1 && Math.abs(previous.bottom - current.bottom) < 1) {
         if (Math.abs(previous.height - current.height) < 1) return [];
         const margin = parseFloat(getComputedStyle(card).marginBlockStart) || 0;
@@ -4739,7 +4759,7 @@ function Reader(props) {
       const prevTop = previous.top + (previous.height * (1 - scale)) / 2;
       const x = prevLeft - current.left;
       const y = prevTop - current.top;
-      const sizeChanged = before.settling && (key === before.draggedKey || key === before.resizedKey);
+      const sizeChanged = !before.column && before.settling && (key === before.draggedKey || key === before.resizedKey);
       const sx = sizeChanged
         ? (previous.width * scale) / Math.max(1, current.width)
         : 1;
@@ -4754,6 +4774,7 @@ function Reader(props) {
       || 'cubic-bezier(.22, 1.12, .36, 1)';
     const timing = reduced
       ? { duration: 0, easing: 'linear' }
+      : before.column ? motionTiming('column', 'response')
       : before.settling
         ? { duration: 240, easing: springEase }
         : motionTiming('sm', 'move');
@@ -4769,7 +4790,7 @@ function Reader(props) {
       running.set(card, animation);
       animation.onfinish = () => running.delete(card);
     }
-  }, [ghost, cardDrop, sectionOrder, featureCardColumns, dockRows, savedCardGroups]);
+  }, [ghost, cardDrop, cards, sectionOrder, featureCardColumns, dockRows, savedCardGroups, previewDualColumns]);
 
   React.useLayoutEffect(() => {
     if (!ghost || ghost.lifting) return;
@@ -5046,9 +5067,14 @@ function Reader(props) {
   };
   bodyRef.current = modelBody;
 
-  const translationRoute = (config, selection, question) => {
+  const translationRoute = (config, selection, question, allowFallback = false) => {
     if (!selection) return null;
-    if (selection.mode === 'local') return { provider: 'local', model: selection.model };
+    if (selection.mode === 'local') {
+      const local = installedOffline.find((item) => item.id === selection.model) || (allowFallback ? installedOffline[0] : null);
+      if (local) return { provider: 'local', model: local.id };
+      if (!allowFallback) return null;
+      selection = { mode: 'configured' };
+    }
     if (selection.mode === 'configured' && question?.provider && question.model) {
       return { provider: question.provider, model: question.model, reasoningEffort: question.reasoningEffort || 'default' };
     }
@@ -5058,14 +5084,14 @@ function Reader(props) {
     } : null;
   };
   const parallelModel = translationRoute(parallelConfig, parallelConfig?.parallelTranslation);
-  const effectiveParallelModel = parallelModel ?? translationRoute(parallelConfig, parallelConfig?.translation, modelBody());
+  const effectiveParallelModel = parallelModel ?? translationRoute(parallelConfig, parallelConfig?.translation, modelBody(), true);
   const translationModelEntry = (route) => popupModelProviders.find((provider) => provider.id === route?.provider)?.models
     .find((entry) => entry.id === route?.model);
   const parallelModelName = translationModelEntry(effectiveParallelModel)?.name || effectiveParallelModel?.model;
   const getParallelModel = async () => {
     const fallback = bodyRef.current();
     const config = await window.reader.getModel();
-    const route = translationRoute(config, config.parallelTranslation ?? config.translation, fallback);
+    const route = translationRoute(config, config.parallelTranslation, fallback) ?? translationRoute(config, config.translation, fallback, true);
     return route ? { ...fallback, full: false, translationModel: route } : fallback;
   };
   const changeParallelModel = async (route) => {
@@ -5350,8 +5376,8 @@ function Reader(props) {
     if (state.mode === 'pdf') {
       const selected = window.getSelection();
       const pageFor = (node) => Number((node?.parentElement || node)?.closest?.('.page[data-page-number]')?.dataset.pageNumber) || 0;
-      const first = pageFor(selected?.anchorNode);
-      const last = pageFor(selected?.focusNode);
+      const first = pageFor(ranges?.[0]?.startContainer || selected?.anchorNode);
+      const last = pageFor(ranges?.[ranges.length - 1]?.endContainer || selected?.focusNode);
       const actual = (next?.selectionEdit ?? readShared().selectionEdit).trim();
       anchor = first && last ? { paper: state.paperId, text: value.trim(), page: Math.min(first, last), end: Math.max(first, last) } : null;
       agentSelectionRef.current = actual === value.trim() ? anchor : null;
@@ -5368,7 +5394,8 @@ function Reader(props) {
       const draft = next?.selectionEdit ?? state.selectionEdit;
       const result = next ? next.selectionResult : state.selectionResult;
       const position = !noteBubble && popupOnRef.current ? openSelectionTranslation(rect, draft, result) : selectionToolLayout(rect);
-      setSelectionTools({ text: value, rect, range: ranges?.[0]?.cloneRange(), position, anchor, anchors });
+      const handles = selectionHandlePositions(containerRef.current, anchors);
+      setSelectionTools({ text: value, rect, range: ranges?.[0]?.cloneRange(), position, anchor, anchors, handles });
     } else if (popupOnRef.current) {
       setPopup((previous) => !next && previous ? previous : placeTranslationPopup(readShared().selectionEdit, rect, previous));
     }
@@ -5648,18 +5675,38 @@ function Reader(props) {
       if (!blob || blob.size > maxBytes) blob = await encode('image/jpeg', 0.88);
       if (blob && blob.size > maxBytes) blob = await encode('image/jpeg', 0.68);
       if (!blob || blob.size > maxBytes) throw new Error(t('figure.imageInvalid'));
-      return await new Promise((resolve, reject) => {
+      const asDataUrl = (file) => new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(reader.result);
         reader.onerror = () => reject(new Error(t('figure.renderFailed')));
-        reader.readAsDataURL(blob);
+        reader.readAsDataURL(file);
       });
+      const thumbnail = document.createElement('canvas');
+      const fraction = Math.min(1, 760 / Math.max(canvas.width, canvas.height));
+      thumbnail.width = Math.max(1, Math.round(canvas.width * fraction));
+      thumbnail.height = Math.max(1, Math.round(canvas.height * fraction));
+      thumbnail.getContext('2d')?.drawImage(canvas, 0, 0, thumbnail.width, thumbnail.height);
+      let previewBlob = await new Promise((resolve) => thumbnail.toBlob(resolve, 'image/jpeg', .86));
+      if (previewBlob?.size > 96 * 1024) previewBlob = await new Promise((resolve) => thumbnail.toBlob(resolve, 'image/jpeg', .62));
+      thumbnail.width = thumbnail.height = 0;
+      const [image, preview] = await Promise.all([asDataUrl(blob),
+        previewBlob && previewBlob.size <= 96 * 1024 ? asDataUrl(previewBlob) : Promise.resolve('')]);
+      return { image, preview };
     } finally {
       run.task = null;
       canvas.width = 0;
       canvas.height = 0;
     }
   };
+
+  async function requestVisualAnalysis(payload, signal) {
+    const { image, ...textInput } = payload;
+    if (!image) return post('/formula', textInput, 150000, signal);
+    const result = await post('/figure', payload, 165000, signal);
+    const unsupported = result?.code === 'figure-model' || /(?:does not support (?:image|vision)|image inputs? (?:are|is) not supported|only supports text|unsupported image input|image_url is not supported|不支持(?:图像|图片)输入)/i.test(result?.error || '');
+    return !result?.ok && payload.kind === 'formula' && unsupported
+      ? post('/formula', textInput, 150000, signal) : result;
+  }
 
   const analyzeFigure = async (job, pageNumber, rotation, crop, asset) => {
     cancelFigureWork();
@@ -5700,9 +5747,14 @@ function Reader(props) {
         showContentCategory(category);
         setFigureActivity({ paper: job.paper, category, busy: true });
       }
-      const image = await renderFigureCrop(page, viewport, crop, run);
+      const rendered = await renderFigureCrop(page, viewport, crop, run);
       if (!alive()) return;
-      const response = await post('/figure', { ...request, image, page: pageNumber, position: crop, kind, ...excerpts }, 165000, run.controller.signal);
+      const position = figurePagePosition(page, viewport, crop);
+      const caption = String(excerpts.caption || '').replace(/\s+/g, ' ').trim();
+      const formula = kind === 'formula' ? asset?.formulaText || '' : undefined;
+      if (kind === 'formula') setFigureActivity({ paper: job.paper, category, busy: true, preview: rendered.image });
+      const response = await requestVisualAnalysis({ ...request, ...rendered, page: pageNumber, position, kind,
+        ...excerpts, caption, formula }, run.controller.signal);
       if (!alive()) return;
       if (!response?.ok) {
         const errors = { 'figure-model': 'figure.modelRequired', 'figure-attachments': 'figure.attachmentsRequired', 'figure-image': 'figure.imageInvalid' };
@@ -5717,8 +5769,9 @@ function Reader(props) {
         label: asset?.captionLabel || asset?.label,
         number: asset?.number,
         page: pageNumber,
-        position: figurePagePosition(page, viewport, crop),
-        caption: excerpts.caption,
+        position, caption, formula,
+        preview: rendered.preview,
+        latex: kind === 'formula' ? leadingLatex(response.text)?.latex || response.latex : undefined,
         text: response.text,
         ...readGenerationMetadata(response, selection),
       };
@@ -5817,6 +5870,7 @@ function Reader(props) {
     const sx = canvas.width / rect.width;
     const sy = canvas.height / rect.height;
     let drew = 0;
+    const cornerRadius = Math.round(2 * dpr);
     for (let i = 0; i < hitRects.length; i++) {
       const { rect: r, ink } = hitRects[i];
       if (!r || !r.width || !r.height) continue;
@@ -5824,9 +5878,8 @@ function Reader(props) {
       const y = (r.top - rect.top) * sy;
       const w = r.width * sx;
       const h = r.height * sy;
-      ctx.clearRect(x, y, w, h);
       ctx.fillStyle = ink;
-      ctx.fillRect(x, y, w, h);
+      fillRoundedRect(ctx, x, y, w, h, cornerRadius);
       drew += 1;
     }
     // (#4) Annotated sentences also get a blue dotted underline, drawn here
@@ -5853,6 +5906,120 @@ function Reader(props) {
     wrapper.appendChild(canvas);
     return canvas;
   };
+
+  const clearSelectionOverlays = () => {
+    const container = containerRef.current;
+    if (!container) return;
+    container.classList.remove('has-selection-overlay');
+    const nodes = container.querySelectorAll('.elr-selection-overlay');
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n && n.parentNode) n.parentNode.removeChild(n);
+    }
+  };
+
+  const paintSelectionOverlays = (anchors) => {
+    const container = containerRef.current;
+    if (!container) return;
+    if (mode !== 'pdf' || !Array.isArray(anchors) || !anchors.length) {
+      clearSelectionOverlays();
+      return;
+    }
+    const activePages = new Set(anchors.map((a) => String(a.page)));
+    const existing = container.querySelectorAll('.elr-selection-overlay');
+    for (let i = 0; i < existing.length; i++) {
+      const n = existing[i];
+      const pageNum = n.closest?.('.page[data-page-number]')?.dataset?.pageNumber;
+      if (!pageNum || !activePages.has(pageNum)) n.parentNode?.removeChild(n);
+    }
+    container.classList.add('has-selection-overlay');
+    const fill = container.hasAttribute('data-elr-page-dark')
+      ? 'rgba(110, 152, 245, 0.36)'
+      : 'rgba(84, 118, 214, 0.32)';
+    for (let i = 0; i < anchors.length; i++) {
+      const anchor = anchors[i];
+      const pageEl = container.querySelector(`.page[data-page-number="${anchor.page}"]`);
+      if (!pageEl) continue;
+      const wrapper = pageEl.querySelector('.canvasWrapper') || pageEl;
+      let rect = null;
+      try { rect = wrapper.getBoundingClientRect(); } catch (_) { continue; }
+      if (!rect || !rect.width || !rect.height) continue;
+      const lines = mergeSelectionLineRects(anchor.rects);
+      let canvas = wrapper.querySelector('.elr-selection-overlay');
+      if (!lines.length) {
+        canvas?.parentNode?.removeChild(canvas);
+        continue;
+      }
+      let dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        canvas.className = 'elr-selection-overlay';
+        dpr = sizePdfOverlay(canvas, rect);
+        wrapper.appendChild(canvas);
+      } else {
+        const expectedW = Math.max(1, Math.round(rect.width * dpr));
+        const expectedH = Math.max(1, Math.round(rect.height * dpr));
+        if (canvas.width !== expectedW || canvas.height !== expectedH) {
+          dpr = sizePdfOverlay(canvas, rect);
+        }
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = fill;
+      const cornerRadius = Math.round(2 * dpr);
+      for (let j = 0; j < lines.length; j++) {
+        const line = lines[j];
+        fillRoundedRect(
+          ctx,
+          line.x * canvas.width,
+          line.y * canvas.height,
+          line.w * canvas.width,
+          line.h * canvas.height,
+          cornerRadius,
+        );
+      }
+    }
+  };
+
+  const selectionHandlePositions = (container, anchors) => {
+    if (!container || !Array.isArray(anchors) || !anchors.length) return null;
+    const lineGroups = [];
+    for (let i = 0; i < anchors.length; i++) {
+      const lines = mergeSelectionLineRects(anchors[i].rects);
+      if (lines.length) lineGroups.push({ page: anchors[i].page, lines });
+    }
+    if (!lineGroups.length) return null;
+    const first = lineGroups[0];
+    const last = lineGroups[lineGroups.length - 1];
+    const startLine = first.lines[0];
+    const endLine = last.lines[last.lines.length - 1];
+    let bounds = null;
+    try { bounds = container.getBoundingClientRect(); } catch (_) { return null; }
+    if (!bounds) return null;
+    const viewport = popupViewport();
+    const visLeft = Math.max(bounds.left, viewport.left);
+    const visRight = Math.min(bounds.right, viewport.right);
+    const visTop = Math.max(bounds.top, viewport.top);
+    const visBottom = Math.min(bounds.bottom, viewport.bottom);
+    const measureEndpoint = (pageNumber, line, atEnd) => {
+      const pageEl = container.querySelector(`.page[data-page-number="${pageNumber}"]`);
+      const wrapper = pageEl?.querySelector('.canvasWrapper') || pageEl;
+      if (!wrapper) return null;
+      let rect = null;
+      try { rect = wrapper.getBoundingClientRect(); } catch (_) { return null; }
+      if (!rect || !rect.width || !rect.height) return null;
+      const x = rect.left + (atEnd ? line.x + line.w : line.x) * rect.width;
+      const top = rect.top + line.y * rect.height;
+      const height = Math.max(12, line.h * rect.height);
+      if (x < visLeft - 14 || x > visRight + 14 || top + height < visTop || top > visBottom) return null;
+      return { x, top, height };
+    };
+    const start = measureEndpoint(first.page, startLine, false);
+    const end = measureEndpoint(last.page, endLine, true);
+    return (start || end) ? { start, end } : null;
+  };
+
   // (v39 #1) Search-hit overlay. Same geometry as `paintPageHighlights`
   // (anchored to `.canvasWrapper`, DPR-scaled), but a distinct class so the
   // marks pass can neither reuse nor clear it. `active` picks the darker
@@ -6031,13 +6198,13 @@ function Reader(props) {
       const surface = highlightSurface(pageEl).getBoundingClientRect();
       const clientRect = (box, base) => new DOMRect(base.left + box.x * base.width, base.top + box.y * base.height, box.w * base.width, box.h * base.height);
       for (const { ink, rects, legacy } of highlights) {
-        for (const box of rects) hitRects.push({ rect: clientRect(box, legacy ? bounds : surface), ink });
+        for (const box of mergeSelectionLineRects(rects)) hitRects.push({ rect: clientRect(box, legacy ? bounds : surface), ink });
       }
       const touched = new Map();
       for (const item of items) {
         const part = item.anchors.find((anchor) => anchor.page === currentPage);
         if (item.anchors.length && !part) continue;
-        const anchoredRects = part?.rects.map((box) => clientRect(box, part.legacy ? bounds : surface));
+        const anchoredRects = part ? mergeSelectionLineRects(part.rects).map((box) => clientRect(box, part.legacy ? bounds : surface)) : undefined;
         if (anchoredRects) noteRects.push(...anchoredRects);
         const needle = item.needle;
         let from = 0;
@@ -6315,6 +6482,7 @@ function Reader(props) {
           });
         }
         scheduleDecorateRef.current();
+        if (selectionToolsRef.current?.anchors?.length) paintSelectionOverlays(selectionToolsRef.current.anchors);
         const pending = findScrollRef.current;
         if (pending && event && pending.page === event.pageNumber) pending.scroll();
       });
@@ -6657,8 +6825,16 @@ function Reader(props) {
       const ranges = Array.from({ length: native.rangeCount }, (_, i) => native.getRangeAt(i));
       return { value: selectionToText(native), rect: ranges[0].getBoundingClientRect(), ranges };
     };
+    let dragPaintRaf = 0;
+    const cancelDragPaint = () => {
+      if (dragPaintRaf) {
+        window.cancelAnimationFrame(dragPaintRaf);
+        dragPaintRaf = 0;
+      }
+    };
     const cancel = () => {
       clearTimeout(timer);
+      cancelDragPaint();
       gesture = null;
     };
     const commit = () => {
@@ -6669,14 +6845,22 @@ function Reader(props) {
       if (!touch) gesture = null;
       if (correctEdges) includePdfEdgeGlyphs(window.getSelection(), from, to);
       const picked = readSelection();
-      if (picked && picked.value.length >= (isPdf ? 1 : 2)) stageRef.current(picked.value, picked.rect, intent, picked.ranges);
+      if (picked && picked.value.trim().length >= (isPdf ? 1 : 2)) {
+        const cloned = isPdf ? picked.ranges.map((r) => r.cloneRange()) : picked.ranges;
+        stageRef.current(picked.value, picked.rect, intent, cloned);
+        if (isPdf) window.getSelection()?.removeAllRanges();
+      } else if (isPdf) {
+        clearSelectionOverlays();
+      }
     };
     const schedule = (delay) => {
       clearTimeout(timer);
       timer = setTimeout(commit, delay);
     };
     const onChange = () => {
-      if (gesture && !gesture.drawing) schedule(gesture.touch ? SELECTION_DEBOUNCE_MS : 30);
+      if (gesture && !gesture.drawing && (gesture.touch || gesture.keyboard)) {
+        schedule(gesture.touch ? SELECTION_DEBOUNCE_MS : 30);
+      }
     };
     const onNativeTextSelect = () => {
       if (!gesture && document.activeElement === source) {
@@ -6688,7 +6872,7 @@ function Reader(props) {
     };
     const onDown = (event) => {
       if (event.isPrimary === false) return;
-      if (event.target?.closest?.('.elr-selection-tools, .elr-popup, .elr-note-bubble')) { cancel(); return; }
+      if (event.target?.closest?.('.elr-selection-tools, .elr-popup, .elr-note-bubble, .elr-selection-handle')) { cancel(); return; }
       if (gesture && !gesture.drawing) commit();
       cancel();
       if (isPdf) dismissSelectionSurfaces();
@@ -6713,20 +6897,87 @@ function Reader(props) {
         }
       }
       const touch = event.pointerType === 'touch';
+      if (isPdf && !touch && event.detail <= 1
+        && !event.target?.closest?.('.annotationLayer a, button, input, textarea, select, [role="button"]')) {
+        const startCaret = nearestPdfCaret(event.clientX, event.clientY, containerRef.current, { strict: true });
+        event.preventDefault();
+        const native = window.getSelection();
+        if (!startCaret) {
+          native?.removeAllRanges();
+          clearSelectionOverlays();
+          return;
+        }
+        native?.removeAllRanges();
+        clearSelectionOverlays();
+        gesture = {
+          pointer: event.pointerId,
+          drawing: true,
+          touch: false,
+          intent,
+          customDrag: true,
+          pageCache: new Map(),
+          anchor: startCaret,
+          focus: startCaret,
+          range: null,
+          start: [event.clientX, event.clientY],
+          moved: false,
+        };
+        return;
+      }
       gesture = { pointer: event.pointerId, drawing: true, touch, intent };
       if (isPdf && !touch) {
         gesture.start = [event.clientX, event.clientY];
         gesture.from = pdfGlyphAt(...gesture.start);
       }
     };
+    const onMove = (event) => {
+      if (!gesture?.drawing || !gesture.customDrag || gesture.pointer !== event.pointerId) return;
+      if (!gesture.moved && Math.hypot(event.clientX - gesture.start[0], event.clientY - gesture.start[1]) < 3) return;
+      gesture.moved = true;
+      const hit = nearestPdfCaret(event.clientX, event.clientY, containerRef.current, { pageCache: gesture.pageCache });
+      if (!hit || !hit.node?.isConnected || !gesture.anchor?.node?.isConnected) return;
+      gesture.focus = hit;
+      const range = makeOrderedRange(gesture.anchor.node, gesture.anchor.offset, hit.node, hit.offset);
+      gesture.range = range;
+      if (!dragPaintRaf) {
+        dragPaintRaf = window.requestAnimationFrame(() => {
+          dragPaintRaf = 0;
+          const active = gesture?.range;
+          if (!active || active.collapsed) {
+            clearSelectionOverlays();
+            return;
+          }
+          paintSelectionOverlays(captureHighlightAnchors(containerRef.current, [active]));
+        });
+      }
+    };
     const onUp = (event) => {
       if (gesture?.pointer !== event.pointerId) return;
+      if (gesture.customDrag) {
+        cancelDragPaint();
+        const { moved, range, intent: dragIntent } = gesture;
+        gesture.drawing = false;
+        cancel();
+        if (!moved || !range || range.collapsed) {
+          clearSelectionOverlays();
+          return;
+        }
+        const value = rangeToPdfText(range);
+        const rect = range.getBoundingClientRect();
+        if (value.trim().length >= 1 && rect && (rect.width || rect.height)) {
+          stageRef.current(value, rect, dragIntent, [range]);
+        } else {
+          clearSelectionOverlays();
+        }
+        return;
+      }
       gesture.drawing = false;
       if (gesture.start && Math.hypot(event.clientX - gesture.start[0], event.clientY - gesture.start[1]) >= 3) {
         gesture.to = pdfGlyphAt(event.clientX, event.clientY);
         gesture.correctEdges = true;
       }
-      schedule(30);
+      if (gesture.touch) schedule(SELECTION_DEBOUNCE_MS);
+      else commit();
     };
     const onCancel = (event) => {
       if (gesture?.pointer !== event.pointerId) return;
@@ -6752,8 +7003,9 @@ function Reader(props) {
       if (!tools) return;
       const rect = tools.range?.getBoundingClientRect();
       const bounds = source.getBoundingClientRect();
-      if (!rect?.width || rect.bottom <= bounds.top || rect.top >= bounds.bottom
-        || rect.right <= bounds.left || rect.left >= bounds.right) {
+      const viewport = popupViewport();
+      if (!rect?.width || rect.bottom <= Math.max(bounds.top, viewport.top) || rect.top >= Math.min(bounds.bottom, viewport.bottom)
+        || rect.right <= Math.max(bounds.left, viewport.left) || rect.left >= Math.min(bounds.right, viewport.right)) {
         dismissSelectionSurfaces();
         return;
       }
@@ -6764,7 +7016,7 @@ function Reader(props) {
       const followsNote = annotation?.anchorRange && annotation.anchorRange === tools.range;
       const layout = follows ? selectionTranslationLayout(rect, popup, popupMinimum.h) : null;
       const position = layout?.position || selectionToolLayout(rect, followsNote ? annotation.h : 0);
-      setSelectionTools((current) => current?.range === tools.range ? { ...current, rect, position } : current);
+      setSelectionTools((current) => current?.range === tools.range ? { ...current, rect, position, handles: selectionHandlePositions(containerRef.current, current.anchors) } : current);
       if (layout) setPopup((current) => current === popup ? { ...current, ...layout.box } : current);
       if (followsNote) setNoteBubble((current) => current === annotation ? { ...current, ...popupBelowSelectionTools(current, position) } : current);
     });
@@ -6792,17 +7044,33 @@ function Reader(props) {
     if (isPdf) source.addEventListener('scroll', onScroll, { passive: true });
     if (!isPdf) source.addEventListener('select', onNativeTextSelect);
     document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('pointermove', onMove, true);
     document.addEventListener('pointerup', onUp, true);
     document.addEventListener('pointercancel', onCancel, true);
     document.addEventListener('keydown', onKey, true);
+    const onCopy = (event) => {
+      if (!isPdf) return;
+      const tools = selectionToolsRef.current;
+      if (!tools?.text) return;
+      const active = document.activeElement;
+      if (active && (active.matches?.('input, textarea, [contenteditable="true"]') || active.closest?.('[contenteditable="true"]'))) return;
+      const native = window.getSelection();
+      if (native && !native.isCollapsed && native.toString().trim()) return;
+      event.preventDefault();
+      event.clipboardData?.setData('text/plain', tools.text);
+    };
+    document.addEventListener('copy', onCopy);
     document.addEventListener('keydown', dismissTranslation);
     window.addEventListener('blur', cancel);
     return () => {
+      document.removeEventListener('copy', onCopy);
       document.removeEventListener('selectionchange', onChange);
       if (isPdf) source.removeEventListener('scroll', onScroll);
       trackSelection.cancel();
       if (!isPdf) source.removeEventListener('select', onNativeTextSelect);
+      cancelDragPaint();
       document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('pointermove', onMove, true);
       document.removeEventListener('pointerup', onUp, true);
       document.removeEventListener('pointercancel', onCancel, true);
       document.removeEventListener('keydown', onKey, true);
@@ -7076,7 +7344,7 @@ function Reader(props) {
   // (v8 #3) Explain a formula in the context of the current paper. The paper
   // text is forwarded so the Host can ground the symbols in what the authors
   // actually defined, instead of guessing from the expression alone.
-  const explainFormula = async (value, rect, region) => {
+  const explainFormula = async (value, rect, region, anchors) => {
     const formula = String(value || '').trim();
     if (!formula && !region) { notify(t('selection.empty'), 'error'); return; }
     cancelFormulaWork();
@@ -7088,34 +7356,40 @@ function Reader(props) {
     const request = bodyRef.current();
     const pos = rectForPopup(rect) || { x: 40, y: 120 };
     if (paper) showContentCategory('formula');
-    setFormulaCard({ x: pos.x, y: pos.y, text: formula, body: '', busy: true, paper });
+    setFormulaCard({ x: pos.x, y: pos.y, formula, body: '', busy: true, paper });
     try {
       let context = String(text || '').slice(0, 40000);
-      let image;
+      let rendered;
       let position;
-      if (region) {
-        const page = await job.pdf.getPage(region.page);
+      const anchor = anchors?.length === 1 ? anchors[0] : null;
+      const pageNumber = region?.page ?? anchor?.page ?? (job?.paper === paper ? pageNum : null);
+      if (job?.paper === paper && (region?.crop || anchor?.rects?.length)) {
+        const page = await job.pdf.getPage(pageNumber);
         if (!alive()) return;
-        const viewport = page.getViewport({ scale: 1, rotation: region.rotation });
-        position = figurePagePosition(page, viewport, region.crop);
-        const contents = await readPdfPageText(job, region.page, page).catch(() => null);
+        const rotation = region?.rotation ?? pdfStateRef.current?.viewer.getPageView(pageNumber - 1)?.viewport?.rotation ?? page.rotate;
+        const viewport = page.getViewport({ scale: 1, rotation });
+        const crop = region?.crop ?? selectionFormulaCrop(anchor.rects, viewport);
+        position = figurePagePosition(page, viewport, crop);
+        const contents = readPdfPageText(job, pageNumber, page).catch(() => null);
+        rendered = await renderFigureCrop(page, viewport, crop, run).catch(() => null);
         if (!alive()) return;
-        context = nearbyFigureText(contents, viewport, region.crop).context;
-        if (!formula) image = await renderFigureCrop(page, viewport, region.crop, run);
+        if (rendered?.image) setFormulaCard((previous) => previous && { ...previous, preview: rendered.image });
+        context = nearbyFigureText(await contents, viewport, crop).context;
       }
       if (!alive()) return;
-      const data = image
-        ? await post('/figure', { ...request, image, context, page: region.page, position: region.crop, kind: 'formula' }, 165000, run.controller.signal)
-        : await post('/formula', { ...request, formula: formula.slice(0, 4000), context }, 150000, run.controller.signal);
+      const data = await requestVisualAnalysis({ ...request, ...rendered, context, page: pageNumber, position,
+        kind: 'formula', formula: formula.slice(0, 4000) }, run.controller.signal);
       if (!alive()) return;
       if (!data?.ok) throw new Error(data?.code === 'figure-model' ? t('formula.imageModelRequired') : (data?.error || t('formula.failed')));
       const body = typeof data.text === 'string' ? data.text.trim() : '';
       if (!body) throw new Error(t('formula.failed'));
-      setFormulaCard((previous) => previous && { ...previous, body, busy: false });
+      const restored = leadingLatex(body);
+      const latex = restored?.latex || data.latex;
+      setFormulaCard((previous) => previous && { ...previous, latex, body: restored?.body ?? body, busy: false });
       const saved = !paper || saveContentAnalysis(paper, 'formula', {
         id: globalThis.crypto?.randomUUID?.() || Date.now() + '-' + Math.random().toString(36).slice(2),
-        kind: 'formula', page: region?.page ?? (job?.paper === paper ? pageNum : null),
-        position, formula, number: region?.block.number || equationNumber(formula),
+        kind: 'formula', page: pageNumber, position, formula, latex, preview: rendered?.preview,
+        number: region?.block?.number || equationNumber(formula),
         text: body, ...readGenerationMetadata(data, describeModelSelection(request)),
       });
       notify(saved ? t('ready') : t('figure.saveFailed'), saved ? 'ok' : 'warn');
@@ -7615,6 +7889,11 @@ function Reader(props) {
   // pdf.js `scalechanging` event keeps `zoomPct` correct for every other path
   // (Ctrl+wheel, the +/- buttons, a preset).
   const [zoomPct, setZoomPct] = React.useState(100);
+
+  React.useLayoutEffect(() => {
+    paintSelectionOverlays(selectionTools?.anchors);
+    return () => clearSelectionOverlays();
+  }, [mode, selectionTools?.anchors, zoomPct]);
   const [zoomDraft, setZoomDraft] = React.useState(null);
   // (v28 #3, revised) The merged zoom control keeps its preset list open or closed.
   const [zoomMenuOpen, setZoomMenuOpen] = React.useState(false);
@@ -8250,6 +8529,9 @@ function Reader(props) {
     const grid = sideTopElRef.current?.querySelector('.elr-feature-grid');
     const bounds = grid?.getBoundingClientRect();
     if (workspaceStowed || !inRect(bounds, x, y)) return null;
+    if (previous?.split && sideElRef.current?.classList.contains('is-column-transitioning')) {
+      return previous;
+    }
     const fraction = (x - bounds.left) / Math.max(1, bounds.width);
     const lane = fraction < .5 ? 'left' : 'right';
     const splitLanes = (sideElRef.current?.clientWidth ?? 0) >= SIDE_DUAL_MIN;
@@ -8275,22 +8557,26 @@ function Reader(props) {
     if (!hit) return { row: -1, slot: 'wide', after: true };
     if (hit.origin) return { row: hit.index, slot: pairedSource.slot, fillsSlot: true, origin: true };
     const { rect, row, anchor, index, splitLane } = hit;
+    const continuing = previous?.split && previous.row === index && previous.anchor === anchor;
     const edge = Math.min(22, rect.height * .24);
-    const nearEdge = y < rect.top + edge || y > rect.bottom - edge;
+    const edgeThreshold = continuing ? Math.max(6, edge - 8) : edge;
+    const nearEdge = y < rect.top + edgeThreshold || y > rect.bottom - edgeThreshold;
     const after = y > (rect.top + rect.bottom) / 2;
     if (nearEdge) return { row: index, anchor, slot: 'wide', after, lineLane: splitLane ?? null };
     if (canPair && index === pairedSource?.row && slot === pairedSource.peerSlot) {
       // Removing the dragged card leaves a one-card row that can be split in the opposite order.
       return { row: index, anchor, slot, split: true, swap: true };
     }
-    const continuing = previous?.split && previous.row === index && previous.anchor === anchor;
     const entry = continuing ? previous.entry : (!dualColumns ? { left: bounds.left, width: bounds.width } : null);
     // Widening the single-column workspace for its first pair moves the hit
-    // zones. Keep the preview active under a pointer still in its entry zone.
-    if (row.wide && continuing && entry && canPair) {
-      const entryFraction = (x - entry.left) / Math.max(1, entry.width);
-      if ((previous.slot === 'left' && entryFraction >= 0 && entryFraction < .32)
-        || (previous.slot === 'right' && entryFraction > .68 && entryFraction <= 1)) slot = previous.slot;
+    // zones; keep the preview steady with hysteresis in both spaces.
+    if (row.wide && continuing && canPair) {
+      const entryFraction = entry ? (x - entry.left) / Math.max(1, entry.width) : null;
+      if (previous.slot === 'left' && (fraction <= .58 || (entryFraction !== null && entryFraction >= 0 && entryFraction <= .50))) {
+        slot = 'left';
+      } else if (previous.slot === 'right' && (fraction >= .42 || (entryFraction !== null && entryFraction >= .50 && entryFraction <= 1))) {
+        slot = 'right';
+      }
     }
     if (slot === 'wide') return null;
     if (row.wide) return { row: index, anchor, slot, after, split: true, entry };
@@ -8305,11 +8591,17 @@ function Reader(props) {
     return remaining ? { wide: remaining } : {};
   }
 
-  function floatingCardDropBox(key, size, bounds, x, y, detach) {
+  function floatingCardDropBox(key, size, bounds, x, y, detach, keepCollapsed = false) {
     const min = floatingCardMinimum(key);
     const w = Math.min(bounds.right - bounds.left, Math.max(min.w, size.w));
     const h = Math.max(min.h, size.h);
     const gripCenter = CARD_CAPSULE_HEIGHT / 2 + (cardGroups[key] && !detach ? 0 : 1);
+    if (keepCollapsed) {
+      const capsuleWidth = Math.min(CARD_CAPSULE_WIDTH, bounds.right - bounds.left);
+      const capsule = fitPopupBox({ x: x - capsuleWidth / 2, y: y - gripCenter,
+        w: capsuleWidth, h: CARD_CAPSULE_HEIGHT }, bounds);
+      return { ...size, x: capsule.x + (capsuleWidth - w) / 2, y: capsule.y };
+    }
     return placeFunctionCard({ ...size, w, h, x: x - w / 2, y: y - gripCenter }, true, bounds, min.h);
   }
 
@@ -8654,6 +8946,7 @@ function Reader(props) {
       lastBox = box;
       lastScale = scale;
       if (!liftLayoutReady) return;
+      setDockDragOver(location.inDock);
       merge.update(mergeTarget?.full ? null : mergeTarget?.anchor);
       if (next?.column !== hover?.column || next?.origin !== hover?.origin
         || next?.row !== hover?.row || next?.slot !== hover?.slot || next?.split !== hover?.split || next?.fillsSlot !== hover?.fillsSlot
@@ -8661,6 +8954,7 @@ function Reader(props) {
         || next?.lineLane !== hover?.lineLane
         || next?.gapIndex !== hover?.gapIndex || next?.target !== hover?.target || next?.after !== hover?.after) {
         if (Boolean(next?.split) !== Boolean(hover?.split)) dockBounds = null;
+        if (Boolean(next?.split) !== Boolean(hover?.split) && !cardPositionsBeforeMove.current) rememberCardPositions(key);
         hover = next;
         setCardDrop(next);
       }
@@ -8737,6 +9031,7 @@ function Reader(props) {
         endCardGesture?.();
         setGhost(null);
         setCardDrop(null);
+        setDockDragOver(false);
       }
     };
     const move = (e) => {
@@ -8787,21 +9082,22 @@ function Reader(props) {
         const target = dockAt(x, y, location);
         const mergeTarget = target && !bottomDock ? null : mergeTargetAt(x, y, key, detach);
         const readingPane = readingSpaceRef.current ?? capture.querySelector('.elr-main');
-        const expand = !location.inDock && containsPoint(readingPane?.getBoundingClientRect(), x, y);
+        const dropInReader = !location.inDock && containsPoint(readingPane?.getBoundingClientRect(), x, y);
+        const shouldExpand = !isFloating || detach;
         if (mergeTarget && mergeTarget.anchor === merge.ready && !mergeTarget.full) {
           destinationFloating = Boolean(readShared().floatingCards[mergeTarget.anchor]);
           placeCard = () => mergeCard(key, mergeTarget.anchor, detach);
         } else if (mergeTarget?.full) {
           // A full stack is not a valid landing target.
-        } else if (target && !expand) {
+        } else if (target && !dropInReader) {
           destinationFloating = false;
           if (!target.origin) {
             placeCard = () => dockFunctionCard(key, target.target, target.after, target.column, bottomDock ? null : target, detach);
           }
-        } else if (expand) {
-          const placed = floatingCardDropBox(key, size, bounds, x, y, detach);
+        } else if (dropInReader) {
+          const placed = floatingCardDropBox(key, size, bounds, x, y, detach, !shouldExpand && !open);
           destinationFloating = true;
-          placeCard = () => floatFunctionCard(key, { ...size, x: placed.x, y: placed.y }, bounds, open, expand, detach);
+          placeCard = () => floatFunctionCard(key, { ...size, x: placed.x, y: placed.y }, bounds, open, shouldExpand, detach);
         }
       }
       const expandCapsule = !open && !started && !holdCancelled && Math.hypot(x - startX, y - startY) <= 8
@@ -9115,6 +9411,7 @@ function Reader(props) {
     const current = Array.isArray(cards) ? cards : [];
     const has = current.indexOf(key) !== -1;
     if (on === has) return;
+    if (!cardPositionsBeforeMove.current) rememberCardPositions(null, true);
     const next = on ? CARD_KEYS.filter((k) => k === key || current.indexOf(k) !== -1)
       : current.filter((k) => k !== key);
     if (on) { writeShared({ cards: next }); return; }
@@ -9202,7 +9499,10 @@ function Reader(props) {
       ghostEl.style.height = box.h + 'px';
       ghostEl.style.translate = dragCapsuleTranslation(box);
       const target = drawerDockTarget(latestX, latestY, key, previewTarget);
+      if (Boolean(target?.split) !== Boolean(previewTarget?.split) && !cardPositionsBeforeMove.current) rememberCardPositions(key);
       previewTarget = target;
+      setDockDragOver(!workspaceStowed && isOutsideMenu(latestX, latestY)
+        && inRect(sideTopElRef.current?.getBoundingClientRect(), latestX, latestY));
       setCardDrop((previous) => previous?.row === target?.row && previous?.slot === target?.slot
         && previous?.anchor === target?.anchor && previous?.after === target?.after && previous?.split === target?.split
         && previous?.fillsSlot === target?.fillsSlot && previous?.lineLane === target?.lineLane ? previous : target);
@@ -9249,6 +9549,7 @@ function Reader(props) {
       const mergeReady = merge.ready;
       merge.clear();
       setCardDrop(null);
+      setDockDragOver(false);
       endCardGesture?.();
       menuDragJustEndedRef.current = true;
       setTimeout(() => { menuDragJustEndedRef.current = false; }, 0);
@@ -9317,6 +9618,7 @@ function Reader(props) {
     cardGestureCancelRef.current?.();
     cancelCardFolds();
     setTermBubble(null);
+    rememberCardPositions(null, true);
     writeShared(snapshotCardLayout(preset));
     layoutMenuRef.current?.hidePopover();
   };
@@ -9406,7 +9708,6 @@ function Reader(props) {
     };
   }, [mode, hasPdf]);
 
-  const hasPaper = mode === 'pdf' ? hasPdf : Boolean(text.trim());
   const showPdfStart = mode === 'pdf' && !hasPaper;
   const shownTerm = termBubble?.paper === paperId && hasPaper && termsOpen && !workspaceStowed && dock !== 'bottom'
     && enabledCards.includes('terms') && !floatingCards.terms ? terms.find((item) => item.id === termBubble.id) : null;
@@ -9454,13 +9755,9 @@ function Reader(props) {
       setCardContext(null);
       return;
     }
-    const bounds = popupViewport();
-    menu.style.maxWidth = (bounds.right - bounds.left) + 'px';
-    const { x, y } = fitPopupBox({ ...cardContext, w: menu.offsetWidth, h: menu.offsetHeight }, bounds);
-    menu.style.left = x + 'px';
-    menu.style.top = y + 'px';
-    menu.querySelector('button')?.focus({ preventScroll: true });
     const dismiss = () => setCardContext(null);
+    const unwatch = watchFloatingSurface(menu, cardContext.anchor, { point: cardContext, dismiss });
+    menu.querySelector('button')?.focus({ preventScroll: true });
     const outside = (event) => { if (!menu.contains(event.target)) dismiss(); };
     const escape = (event) => {
       if (event.key !== 'Escape') return;
@@ -9471,14 +9768,11 @@ function Reader(props) {
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('focusin', outside);
     document.addEventListener('keydown', escape);
-    window.addEventListener('resize', dismiss);
-    window.addEventListener('scroll', outside, true);
     return () => {
+      unwatch();
       document.removeEventListener('pointerdown', outside, true);
       document.removeEventListener('focusin', outside);
       document.removeEventListener('keydown', escape);
-      window.removeEventListener('resize', dismiss);
-      window.removeEventListener('scroll', outside, true);
     };
   }, [cardContext, hasPaper]);
 
@@ -9617,11 +9911,11 @@ function Reader(props) {
       const panel = workspace.getBoundingClientRect();
       const bottomDock = dock === 'bottom';
       const opensRight = isLeftSide;
-      const edge = clampPopup(bottomDock ? panel.right : opensRight ? panel.right - 1 : panel.left + 1, bounds.left, bounds.right);
+      const edge = clampPopup(bottomDock ? panel.right : opensRight ? panel.right + 8 : panel.left - 8, bounds.left, bounds.right);
       const availableWidth = opensRight ? bounds.right - edge : edge - bounds.left;
       const width = Math.min(336, Math.max(1, availableWidth));
       const top = bottomDock ? bounds.top : Math.max(bounds.top, panel.top);
-      const bottom = bottomDock ? Math.min(bounds.bottom, panel.top + 1) : bounds.bottom;
+      const bottom = bottomDock ? Math.min(bounds.bottom, panel.top - 8) : bounds.bottom;
       menu.style.width = width + 'px';
       menu.style.maxHeight = Math.max(1, bottom - top) + 'px';
       menu.style.left = (opensRight ? edge : edge - width) + 'px';
@@ -9644,6 +9938,7 @@ function Reader(props) {
     window.addEventListener('resize', updatePosition);
     document.addEventListener('fullscreenchange', updatePosition);
     window.addEventListener('scroll', updatePosition, true);
+    window.addEventListener('wheel', dismissOutside, { capture: true, passive: true });
     const viewport = window.visualViewport;
     viewport?.addEventListener('resize', updatePosition);
     viewport?.addEventListener('scroll', updatePosition);
@@ -9657,6 +9952,7 @@ function Reader(props) {
       window.removeEventListener('resize', updatePosition);
       document.removeEventListener('fullscreenchange', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
+      window.removeEventListener('wheel', dismissOutside, true);
       viewport?.removeEventListener('resize', updatePosition);
       viewport?.removeEventListener('scroll', updatePosition);
       observer?.disconnect();
@@ -10119,11 +10415,19 @@ function Reader(props) {
     const capsule = readingCapsuleRef.current;
     const space = readingSpaceRef.current;
     if (!capsule || !space) return;
-    const measureCapsule = () => space.style.setProperty('--elr-capsule-space', Math.ceil(capsule.offsetHeight) + 24 + 'px');
+    const measureCapsule = () => {
+      const height = Math.ceil(capsule.offsetHeight) + 24;
+      space.style.setProperty('--elr-capsule-space', height + 'px');
+      if (capsulePosition === 'bottom') document.documentElement.style.setProperty('--elr-bottom-bar-height', height + 'px');
+    };
     measureCapsule();
     const observer = new ResizeObserver(measureCapsule);
     observer.observe(capsule);
-    return () => { observer.disconnect(); space.style.removeProperty('--elr-capsule-space'); };
+    return () => {
+      observer.disconnect();
+      space.style.removeProperty('--elr-capsule-space');
+      document.documentElement.style.removeProperty('--elr-bottom-bar-height');
+    };
   }, [hasPdf, capsulePosition]);
   const capsuleGlyph = (kind) => h('span', { className: 'elr-reader-glyph is-' + kind, 'aria-hidden': true });
   const readingCapsule = hasPdf ? h('div', {
@@ -10170,7 +10474,10 @@ function Reader(props) {
             onClick: (e) => { e.preventDefault(); setMenuMotionInput(zoomPopupRef.current, !e.detail); setZoomMenuOpen((v) => !v); },
           }, capsuleGlyph(zoomMenuOpen ? 'up' : 'down')),
           h('div', { ref: zoomPopupRef, className: 'elr-zoom-menu elr-capsule-popover', popover: 'manual', inert: !zoomMenuOpen,
-            onToggle: (e) => setCapsuleMenuOrigin(e, zoomCaretRef.current) },
+            onToggle: (e) => {
+              if (e.newState === 'closed') setZoomMenuOpen(false);
+              else setCapsuleMenuOrigin(e, zoomCaretRef.current);
+            } },
                 h('button', { type: 'button', className: 'elr-zoom-item', onClick: () => {
                   const state = pdfStateRef.current;
                   if (state?.viewer.pdfDocument) fitPdfPage(state);
@@ -10330,7 +10637,7 @@ function Reader(props) {
         onOriginal: pdfReading.locateSource, onPage: (page) => pdfReading.jump({ page }),
         onExplainMedia: explainTranslatedMedia,
         renderModelMenu: () => h(TranslationModelMenu, {
-          embedded: true, providers: popupModelProviders, model: parallelModel,
+          embedded: true, providers: popupModelProviders, model: parallelModel, onOpen: offlineModels.refresh,
           entry: translationModelEntry(parallelModel) || (parallelModel ? { id: parallelModel.model } : null),
           onChange: changeParallelModel, disabled: parallelModelSaving, t,
           title: '对照翻译模型', followLabel: '跟随通用翻译', effectiveLabel: parallelModelName,
@@ -10623,8 +10930,8 @@ function Reader(props) {
             h('span', { id: selectionHintId + '-card-result' }, t('popup.translation')),
             selectionResult ? h('button', {
               type: 'button', className: 'elr-btn elr-selection-copy',
-              onClick: () => copyText(selectionResult).then(() => notify(t('selection.copied'), 'ok')),
-            }, t('selection.copy')) : null
+              onClick: () => copyText(selectionResult).then(() => { setSelectionCopied(true); notify(t('selection.copied'), 'ok'); }),
+            }, h(StableLabel, null, t(selectionCopied ? 'selection.copied' : 'selection.copy'))) : null
           ),
           h('div', {
             className: 'elr-sel-text' + (selectionResult ? '' : ' elr-out-empty'), role: 'region',
@@ -10836,9 +11143,10 @@ function Reader(props) {
           open ? h(React.Fragment, null,
             renderGenerationMetadata(entry, modelSelection, t),
             h('div', { className: 'elr-figure-entry-body elr-markdown' },
-              entry.caption ? h('blockquote', null, entry.caption) : null,
-              entry.formula ? h('div', { className: 'elr-formula-render elr-katex' }, renderFormulaPreview(entry.formula)) : null,
-              renderFigureMarkdown(entry.text)
+              entry.kind === 'formula' ? renderFormulaHeader(entry) : entry.preview
+                ? h('img', { className: 'elr-analysis-preview-image', src: entry.preview, alt: entry.kind === 'table' ? '原 PDF 表格' : '原 PDF 插图' }) : null,
+              entry.kind !== 'formula' && entry.caption ? h('blockquote', null, String(entry.caption).replace(/\s+/g, ' ').trim()) : null,
+              renderFigureMarkdown(entry.kind === 'formula' && entry.latex ? leadingLatex(entry.text)?.body ?? entry.text : entry.text)
             )
           ) : null
         );
@@ -11404,7 +11712,7 @@ function Reader(props) {
     const savedBox = floatingCards[key];
     const { w: minWidth, h: minHeight } = floatingCardMinimum(key);
     const expandedBox = placeFunctionCard({ ...savedBox, w: Math.max(minWidth, savedBox.w), h: Math.max(minHeight, savedBox.h) }, true, floatingBounds, minHeight);
-    const box = open ? expandedBox : fitPopupBox({ ...savedBox, x: expandedBox.x + (expandedBox.w - CARD_CAPSULE_WIDTH) / 2,
+    const box = open ? expandedBox : fitPopupBox({ ...savedBox, x: savedBox.x + (expandedBox.w - CARD_CAPSULE_WIDTH) / 2,
       w: CARD_CAPSULE_WIDTH, h: CARD_CAPSULE_HEIGHT }, floatingBounds);
     const saveSize = (patch, edge) => setFloatingCards((previous) => {
       const saved = previous[key];
@@ -11589,7 +11897,8 @@ function Reader(props) {
   });
   const sideTop = h('div', {
     ref: sideTopElRef,
-    className: 'elr-side-top elr-feature-workspace' + (ghost?.lifted || cardDrop ? ' drag-active' : '') + (cardDrop ? ' elr-card-dock-target' : ''),
+    className: 'elr-side-top elr-feature-workspace' + (ghost?.lifted || cardDrop || dockDragOver ? ' drag-active' : '')
+      + (dockDragOver || cardDrop ? ' elr-card-dock-target' : ''),
   },
     h('div', { className: 'elr-col-head elr-card-head elr-workspace-head' },
       h('span', null, t('cards.title')),
@@ -11724,7 +12033,6 @@ function Reader(props) {
       ? h(WorkspaceDropLine, { target: cardDrop }) : null
   );
 
-  const previewDualColumns = dualColumns || (dock !== 'bottom' && Boolean(cardDrop?.split));
   const side = h('div', {
     ref: sideElRef, id: workspaceId,
     className: 'elr-side' + (workspaceStowed ? ' is-stowed' : ''),
@@ -11852,6 +12160,85 @@ function Reader(props) {
     event.stopPropagation();
   };
 
+  const startSelectionHandleDrag = (which, event) => {
+    const tools = selectionToolsRef.current;
+    const baseRange = tools?.range;
+    if (!baseRange) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const fixedNode = which === 'start' ? baseRange.endContainer : baseRange.startContainer;
+    const fixedOffset = which === 'start' ? baseRange.endOffset : baseRange.startOffset;
+    if (!fixedNode?.isConnected) return;
+    const pageCache = new Map();
+    const toolbarEl = selectionToolsElRef.current;
+    if (toolbarEl) {
+      toolbarEl.style.opacity = '0';
+      toolbarEl.style.pointerEvents = 'none';
+    }
+    gestureStart(false);
+    let rafId = 0;
+    let latestEvent = null;
+    let latestRange = baseRange.cloneRange();
+    window.getSelection()?.removeAllRanges();
+    const syncHandleEl = (el, box) => {
+      if (!el) return;
+      if (!box) {
+        el.style.visibility = 'hidden';
+        return;
+      }
+      el.style.visibility = '';
+      el.style.left = box.x + 'px';
+      el.style.top = box.top + 'px';
+      el.style.height = box.height + 'px';
+    };
+    const applyPoint = (clientX, clientY) => {
+      const hit = nearestPdfCaret(clientX, clientY, containerRef.current, { pageCache });
+      if (!hit?.node || !Number.isFinite(hit.offset) || !hit.node.isConnected) return;
+      const range = makeOrderedRange(fixedNode, fixedOffset, hit.node, hit.offset);
+      if (!range || range.collapsed) return;
+      latestRange = range;
+      const anchors = captureHighlightAnchors(containerRef.current, [range]);
+      paintSelectionOverlays(anchors);
+      const handles = selectionHandlePositions(containerRef.current, anchors);
+      syncHandleEl(startHandleRef.current, handles?.start);
+      syncHandleEl(endHandleRef.current, handles?.end);
+    };
+    const onMove = (moveEvent) => {
+      latestEvent = moveEvent;
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        if (latestEvent) applyPoint(latestEvent.clientX, latestEvent.clientY);
+      });
+    };
+    const finish = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', finish, true);
+      window.removeEventListener('pointercancel', finish, true);
+      window.removeEventListener('blur', finish);
+      if (toolbarEl) {
+        toolbarEl.style.opacity = '';
+        toolbarEl.style.pointerEvents = '';
+      }
+      gestureEnd();
+      const value = rangeToPdfText(latestRange);
+      const rect = latestRange?.getBoundingClientRect();
+      if (value.trim() && rect && (rect.width || rect.height)) {
+        stageRef.current(value, rect, 'replace', [latestRange]);
+      } else {
+        dismissSelectionSurfaces();
+      }
+    };
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', finish, true);
+    window.addEventListener('pointercancel', finish, true);
+    window.addEventListener('blur', finish);
+  };
+
   const selectionToolNode = mode === 'pdf' && selectionTools ? createPortal((() => {
     const { rect, text, position, anchors } = selectionTools;
     const finishMark = (action) => {
@@ -11863,6 +12250,7 @@ function Reader(props) {
       ...attributes, type: 'button', title: label, 'aria-label': label, onClick,
     }, readerIcon(icon, 18));
     return h('div', {
+      ref: selectionToolsElRef,
       className: 'elr-selection-tools' + toneCls, role: 'toolbar', 'aria-label': t('selection.tools'),
       style: { left: position.x, top: position.y, width: position.w },
       onMouseDown: (event) => event.preventDefault(),
@@ -11917,6 +12305,38 @@ function Reader(props) {
     );
   })(), floatingHost) : null;
 
+  const selectionHandlesNode = mode === 'pdf' && selectionTools?.handles && floatingHost ? createPortal(
+    h(React.Fragment, null,
+      selectionTools.handles.start ? h('button', {
+        key: 'start',
+        ref: startHandleRef,
+        type: 'button',
+        className: 'elr-selection-handle is-start',
+        'aria-label': '调整选区起点',
+        style: {
+          left: selectionTools.handles.start.x + 'px',
+          top: selectionTools.handles.start.top + 'px',
+          height: selectionTools.handles.start.height + 'px',
+        },
+        onPointerDown: (event) => startSelectionHandleDrag('start', event),
+      }) : null,
+      selectionTools.handles.end ? h('button', {
+        key: 'end',
+        ref: endHandleRef,
+        type: 'button',
+        className: 'elr-selection-handle is-end',
+        'aria-label': '调整选区终点',
+        style: {
+          left: selectionTools.handles.end.x + 'px',
+          top: selectionTools.handles.end.top + 'px',
+          height: selectionTools.handles.end.height + 'px',
+        },
+        onPointerDown: (event) => startSelectionHandleDrag('end', event),
+      }) : null,
+    ),
+    floatingHost,
+  ) : null;
+
   const popupNode = popup ? createPortal(
     h('div', {
       className: 'elr-popup elr-resizable' + (popupHorizontal ? ' is-side-by-side' : '')
@@ -11934,7 +12354,7 @@ function Reader(props) {
         h('span', { title: t('popup.dismissHint') }, t('popup.title')),
         h('span', { className: 'elr-spacer' }),
         h(TranslationModelMenu, {
-          providers: popupModelProviders,
+          providers: popupModelProviders, onOpen: offlineModels.refresh,
           model: popupModelEntry ? popupModel : null,
           entry: popupModelEntry, onChange: setPopupModel, t,
         }),
@@ -12092,18 +12512,7 @@ function Reader(props) {
         h('span', { className: 'elr-spacer', style: { flex: 1 } }),
         h('button', { className: 'elr-icon-btn', onClick: () => { cancelFormulaWork(); setFormulaCard(null); } }, t('close'))
       ),
-      // (v9 #2) The selection is shown TYPESET, not as raw TeX: the source box
-      // keeps the original string for copying, and the rendered copy above it
-      // is what the reader actually needs to recognise the expression.
-      //
-      // A selection copied out of a PDF usually arrives as BARE TeX with no
-      // `$…$` delimiters (`X_{(T+1):(T+S)} = F(X_{1:T}, E_{1:T}) \in
-      // \mathbb{R}^{M \times S}`), so it cannot be pushed through the Markdown
-      // path — that would print the same unreadable source again. Bare TeX is
-      // fed straight to KaTeX as display math; only text that already carries
-      // its own delimiters or prose goes through the Markdown renderer.
-      formulaCard.text ? h('div', { className: 'elr-formula-render elr-katex' }, renderFormulaPreview(formulaCard.text)) : null,
-      formulaCard.text ? h('div', { className: 'elr-formula-src' }, formulaCard.text) : null,
+      renderFormulaHeader(formulaCard),
       h('div', { className: 'elr-formula-body elr-markdown' + (formulaCard.body ? '' : ' elr-out-empty') },
         formulaCard.busy ? t('formula.working') : (formulaCard.body ? renderMarkdown(formulaCard.body) : t('formula.empty'))),
       resizeHandles((patch) => setFormulaCard((prev) => (prev ? Object.assign({}, prev, patch) : prev)), 260, 160)
@@ -12188,7 +12597,7 @@ function Reader(props) {
       !menu.figure ? h('div', { className: 'elr-menu-sep' }) : null,
       !menu.figure ? h('button', {
         className: 'elr-menu-item',
-        onClick: () => { explainFormula(menu.text, menu.rect); setMenu(null); },
+        onClick: () => { explainFormula(menu.text, menu.rect, null, menu.anchors); setMenu(null); },
       }, t('formula.explain')) : null,
       // (v35 #1) Explain the selected word/short phrase as a professional term
       // of this paper's field, and record it in the 术语解释 card.
@@ -12342,6 +12751,8 @@ function Reader(props) {
     onFocusCapture: hasPaper ? () => selectCardWindowHost(floatingHost) : undefined,
   },
     uiTone === 'prism-dark' ? h('div', { className: 'polar-night__backdrop', 'aria-hidden': true }) : null,
+    uiTone === 'prism-light' && !showPdfStart ? h('div', { className: 'elr-sunlit-aura', 'aria-hidden': true },
+      ...[1, 2, 3].map((id) => h('span', { key: id, className: 'elr-sunlit-aura-orb is-' + id }))) : null,
     head,
     h('input', { ref: pdfFileRef, type: 'file', accept: '.pdf,application/pdf', hidden: true, onChange: onPdfFile }),
     h('input', { ref: txtFileRef, type: 'file', accept: '.txt,.md,.text,text/plain', hidden: true, onChange: onTxtFile }),
@@ -12354,6 +12765,7 @@ function Reader(props) {
       )
     ),
     selectionToolNode,
+    selectionHandlesNode,
     popupNode,
     formulaNode,
     menuNode,

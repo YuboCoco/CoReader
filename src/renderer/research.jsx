@@ -116,9 +116,10 @@ function MarkdownLink({ href, children }) {
   }}>{children}</a>;
 }
 
+import { renderMarkdown } from './reader-markdown.mjs';
+
 function RenderMarkdown({ text }) {
-  return <div className="research-markdown"><ReactMarkdown skipHtml remarkPlugins={[remarkGfm, remarkMath]}
-    rehypePlugins={[rehypeKatex]} components={{ a: MarkdownLink }}>{text || ''}</ReactMarkdown></div>;
+  return <div className="research-markdown elr-markdown">{renderMarkdown(text || '')}</div>;
 }
 
 const providerNames = { chatgpt: 'ChatGPT 订阅', openai: 'OpenAI API', deepseek: 'DeepSeek', compatible: '兼容服务' };
@@ -225,7 +226,7 @@ export function ResearchPanel({ operation, research, ready, picking, onPick, onP
           <button className="location" onClick={() => onPage(item.page)}>第 {item.page} 页</button>
           <button className="quiet" onClick={() => research.removeFigure(item.id)} aria-label={'删除第 ' + item.page + ' 页图解'}>删除</button>
         </div>
-        {item.preview && <img src={item.preview} alt={'第 ' + item.page + ' 页插图选区'} />}
+        {item.preview && <div className="elr-research-image"><img src={item.preview} alt={'第 ' + item.page + ' 页插图选区'} onLoad={(event) => { event.currentTarget.dataset.loaded = ''; }} /></div>}
         <Metadata value={item.metadata} />
         <RenderMarkdown text={item.text} />
       </article>)}

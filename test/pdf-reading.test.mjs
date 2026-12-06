@@ -8,6 +8,7 @@ import { blockForAnchor, bodyStyleOfLines, chapterRange, embeddedOutline, flatte
 import { composeMedia, formulaTextInBounds, textOutsideMedia } from '../src/renderer/pdf-layout.mjs';
 import { extractPaperMetadata } from '../src/renderer/pdf-metadata.mjs';
 import { blockAtPoint, bookmarkWithNumber, insertMedia, isDisplayMath, lineInsideMedia, mediaCrop, pdfGraphics, pdfMedia, protectMath, textInsideClips, translationSource } from '../src/renderer/pdf-media.mjs';
+import { mergeSelectionLineRects } from '../src/renderer/pdf-mark-geometry.mjs';
 
 test('the bundled Transformer paper separates the author note and crops the numbered attention equation', async () => {
   const task = pdfjs.getDocument({ data: new Uint8Array(readFileSync(new URL(
@@ -843,4 +844,24 @@ test('theorem lead-in starts a new paragraph, inline matrix stays merged, and mo
   );
   const tbl = trimmedTbl.find((a) => a.kind === 'table');
   assert.ok(tbl.bounds[3] < 612);
+});
+
+test('mergeSelectionLineRects merges same-line span rects into clean per-line boxes', () => {
+  const merged = mergeSelectionLineRects([
+    { x: 0.1, y: 0.20, w: 0.12, h: 0.018 },
+    { x: 0.23, y: 0.202, w: 0.15, h: 0.016 },
+    { x: 0.40, y: 0.199, w: 0.25, h: 0.019 },
+    // Subscript slightly lower on the first line
+    { x: 0.655, y: 0.209, w: 0.04, h: 0.011 },
+    // Second line slightly overlapping bottom of first line
+    { x: 0.1, y: 0.218, w: 0.20, h: 0.018 },
+    { x: 0.31, y: 0.218, w: 0.18, h: 0.018 },
+  ]);
+  assert.equal(merged.length, 2);
+  assert.ok(Math.abs(merged[0].x - 0.1) < 1e-6);
+  assert.ok(Math.abs(merged[0].w - 0.595) < 1e-6);
+  assert.ok(Math.abs(merged[0].y - 0.199) < 1e-6);
+  assert.ok(merged[0].y + merged[0].h <= merged[1].y + 1e-9);
+  assert.ok(Math.abs(merged[1].x - 0.1) < 1e-6);
+  assert.ok(Math.abs(merged[1].w - 0.39) < 1e-6);
 });

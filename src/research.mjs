@@ -403,23 +403,24 @@ export async function analyzePaper(modelCall, info, body, signal, onProgress) {
   }
 }
 
-export async function analyzeFigure(modelCall, input, signal) {
-  const picturePrompt = [
-    '用清晰的中文 Markdown 解读学术论文插图。根据实际可见内容，依次解释子图、图例或坐标轴、主要发现，以及该图在论文中的作用。',
-    '结合附近文本提供语境。区分可见的图像证据和作者的陈述。看不清的信息说明无法确认，不猜数字和标签。',
-  ].join(' ');
+export async function analyzeFigure(modelCall, input, signal, maxTokens = 8192) {
   const subject = input.kind === 'table' ? '表格' : input.kind === 'formula' ? '公式' : '插图';
-  const system = input.kind === 'table'
-    ? '用简体中文 Markdown 解读学术论文表格。说明表的目的、行列含义、指标和主要比较结果。只引用可辨认的数据，看不清时说明。结合附近文本解释该表在论文中的作用。'
+  const instructions = input.kind === 'table'
+    ? '解释表格的目的、行列含义、指标与主要比较结果。区分表中数值和附近文字的陈述。'
     : input.kind === 'formula'
-      ? '用简体中文解释截图中的论文公式。用 LaTeX 转写可辨认的公式，分步解释符号、含义和论文中的作用。结合附近原文，遇到看不清的符号或缺少定义时明确指出。'
-      : picturePrompt;
+      ? '解释论文公式。提供截图时以图像为准，提取文本仅供参考，可能丢失上下标、分式或矩阵。能准确辨认时，首先用独立的 $$ ... $$ 完整还原公式，再分步解释符号、含义和在论文中的作用。无法可靠还原时明确说明。'
+      : '解释插图的子图、图例、坐标轴、主要发现以及在论文中的作用。区分图像中可见的证据与作者陈述。';
+  const system = instructions + ' 用简体中文 Markdown。仅依据截图（如有）与附近上下文。不猜测看不清的数值、标签或符号。数学符号和公式用 KaTeX 兼容 LaTeX，行内 $...$，独立公式 $$...$$，多行使用 \\begin{aligned}...\\end{aligned}，勿用反引号包裹。';
   const context = typeof input.context === 'string' ? input.context.slice(0, 2600) : '';
-  const text = '请解释论文第 ' + input.page + ' 页所选' + subject + '。' + (context ? '\n\n附近文字：\n' + context : '');
-  const answer = await modelCall(system, [
-    { type: 'text', text }, { type: 'image_url', image_url: { url: input.image } },
-  ], { signal, maxTokens: 8192 });
-  return { text: readAnalysisMarkdown(answer), page: input.page, position: input.position };
+  const formula = typeof input.formula === 'string' ? input.formula.trim().slice(0, 4000) : '';
+  const page = Number.isInteger(input.page) ? '第 ' + input.page + ' 页的' : '';
+  const text = '请解释论文' + page + subject + '。' + (formula ? '\n\n提取文字（仅供参考）：\n' + formula : '')
+    + (context ? '\n\n附近文字：\n' + context : '');
+  const user = input.image ? [{ type: 'text', text }, { type: 'image_url', image_url: { url: input.image } }] : text;
+  const answer = readAnalysisMarkdown(await modelCall(system, user, { signal, maxTokens }));
+  const first = input.kind === 'formula' && /^(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])/.exec(answer);
+  const latex = first ? (first[1] || first[2]).trim() : '';
+  return { text: answer, ...(latex && { latex }), page: input.page, position: input.position };
 }
 
 let lookupQueue = Promise.resolve();

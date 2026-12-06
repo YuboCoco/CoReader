@@ -26,6 +26,7 @@ export function NotesPanel({ notes = electronNotes, paper = null, page, visible 
   const listRef = useRef(null);
   const newNoteButton = useRef(null);
   const [focusTitle, setFocusTitle] = useState(false);
+  const [newNoteId, setNewNoteId] = useState(null);
   const saveCount = useSyncExternalStore(subscribeNotes, noteSaveCount);
   const scope = global ? null : paper;
   useEffect(() => {
@@ -57,6 +58,7 @@ export function NotesPanel({ notes = electronNotes, paper = null, page, visible 
     if (selected && id !== selected) void flushNote(notes, selected).catch(() => {});
     view.selections[global] = id;
     view.editing = Boolean(id);
+    setNewNoteId(moveFocus ? id : null);
     setFocusTitle(Boolean(id) && moveFocus);
     setSelected(id);
     setEditing(Boolean(id));
@@ -72,6 +74,7 @@ export function NotesPanel({ notes = electronNotes, paper = null, page, visible 
     setSelected(view.selections[next] ?? null);
     setList(null);
     setEditing(false);
+    setNewNoteId(null);
     setFocusTitle(false);
     setIssue('');
   }
@@ -82,6 +85,7 @@ export function NotesPanel({ notes = electronNotes, paper = null, page, visible 
   function backToList() {
     view.editing = false;
     setEditing(false);
+    setNewNoteId(null);
     setFocusTitle(false);
     void flushNote(notes, selected).catch(() => {});
     requestAnimationFrame(() => {
@@ -100,8 +104,8 @@ export function NotesPanel({ notes = electronNotes, paper = null, page, visible 
   }
 
   return <div className="elr-notes">
-    {issue && <div className="elr-notes-issue" role="alert">{issue}
-      <button type="button" onClick={() => { setIssue(''); setReload((value) => value + 1); }}>重试</button></div>}
+    <div className="elr-notes-issue-slot">{issue && <div className="elr-notes-issue" role="alert">{issue}
+      <button type="button" onClick={() => { setIssue(''); setReload((value) => value + 1); }}>重试</button></div>}</div>
     <div className={`elr-notes-workspace ${globalOnly ? 'is-library' : 'is-reader'}${editing && selected ? ' is-editing' : ''}`}>
       <div className="elr-notes-index">
         <div className="elr-notes-top">
@@ -117,7 +121,7 @@ export function NotesPanel({ notes = electronNotes, paper = null, page, visible 
           {list === null && !issue && <div className="elr-notes-empty">正在加载笔记…</div>}
           {list?.length === 0 && <div className="elr-notes-empty">{global ? '还没有全局笔记' : '还没有本文笔记'}</div>}
           {list?.map((item) => <button key={item.id} type="button" className="elr-notes-item" title={item.title || '未命名笔记'}
-            aria-current={selected === item.id ? 'true' : undefined} onClick={(event) => choose(item.id, event.detail === 0)}>
+            aria-current={selected === item.id ? 'true' : undefined} onClick={() => choose(item.id)}>
             <strong>{item.title || '未命名笔记'}</strong>
             {item.preview && <span className="elr-notes-preview">{item.preview}</span>}
             <span className="elr-notes-item-meta">
@@ -128,12 +132,12 @@ export function NotesPanel({ notes = electronNotes, paper = null, page, visible 
           </button>)}
         </div>
       </div>
-      {visible && selected && record?.id === selected
+      {visible && editing && selected && record?.id === selected
         ? <Suspense fallback={<div className="elr-notes-placeholder">
           <button type="button" className="elr-notes-back" onClick={backToList}>返回列表</button>
           <span role="status">正在加载编辑器…</span>
         </div>}>
-          <NoteEditor key={selected} notes={notes} record={record} page={page} resumeRef={view.editorResume} focusTitle={focusTitle} onTitleFocus={setFocusTitle}
+          <NoteEditor key={selected} notes={notes} record={record} page={page} resumeRef={view.editorResume} initialEditing={selected === newNoteId} focusTitle={focusTitle} onTitleFocus={setFocusTitle}
             canLocate={paper === record.paper && Boolean(paper && page)} global={global} onSource={onSource}
             onBack={backToList}
             onMembership={async (id, enabled) => {
@@ -145,7 +149,7 @@ export function NotesPanel({ notes = electronNotes, paper = null, page, visible 
         </Suspense>
         : <div className="elr-notes-placeholder">
           {selected && editing && <button type="button" className="elr-notes-back" onClick={backToList}>返回列表</button>}
-          <span>{selected ? (issue ? '暂时无法打开笔记' : '正在打开笔记…') : '选择一条笔记开始编辑'}</span>
+          <span>{editing && selected ? (issue ? '暂时无法打开笔记' : '正在打开笔记…') : '选择一条笔记阅览'}</span>
         </div>}
     </div>
   </div>;

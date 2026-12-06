@@ -3,7 +3,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use coreader_tauri_preview::{
     library::{Library, Paper},
-    local_inference::LocalInference,
+    local_inference::{display_model_dir, LocalInference},
     marks::MarkInput,
     media::{list_album_images, list_ambient_audio, MediaServer},
     migration::migrate_electron_snapshot,
@@ -15,7 +15,7 @@ use coreader_tauri_preview::{
     updates::{app_version, ProgressThrottle, UpdateManager},
 };
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::{Arc, Mutex}};
+use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use tauri::{
     ipc::Response, AppHandle, DragDropEvent, Emitter, Manager, RunEvent, State, WebviewEvent,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -47,11 +47,18 @@ async fn background<T: Send + 'static>(
 }
 
 #[tauri::command]
-fn reader_offline_models(reader: State<'_, Arc<Reader>>) -> Result<Value, String> {
-    let active = reader.downloading_model.lock().map_err(|_| "无法读取下载状态。")?;
-    Ok(json!({ "active": *active, "models": coreader_tauri_preview::local_inference::OFFLINE_MODELS.iter()
-        .map(|model| json!({"id": model.id, "name": model.name, "bytes": model.bytes,
-            "installed": reader.local.model_path(model.id).is_some()})).collect::<Vec<_>>() }))
+async fn reader_offline_models(reader: State<'_, Arc<Reader>>) -> Result<Value, String> {
+    let reader = reader.inner().clone();
+    background(move || {
+        let active = reader.downloading_model.lock().map_err(|_| "无法读取下载状态。")?;
+        let dir = reader.local.model_dir();
+        Ok(json!({ "active": *active, "dir": dir.as_deref().map(display_model_dir), "isDefault": reader.local.is_default_model_dir(),
+            "models": coreader_tauri_preview::local_inference::OFFLINE_MODELS.iter().map(|model| {
+                let path = reader.local.model_path(model.id);
+                json!({"id": model.id, "name": model.name, "bytes": model.bytes, "installed": path.is_some(),
+                    "removable": path.is_some_and(|file| dir.as_deref() == file.parent())})
+            }).collect::<Vec<_>>() }))
+    }).await
 }
 
 #[tauri::command]
@@ -70,7 +77,7 @@ async fn reader_offline_model_download(app: tauri::AppHandle, reader: State<'_, 
             let directory = reader.local.model_dir().ok_or("模型目录不可用。")?;
             let url = format!("{}/{}", reader.model_download_base, model.file);
             let mut throttle = ProgressThrottle::new(std::time::Duration::from_millis(100));
-            reader.model_downloads.download_and_verify_with_progress(&url, directory, model.file, model.sha256,
+            reader.model_downloads.download_and_verify_with_progress(&url, &directory, model.file, model.sha256,
                 |received, _| {
                     if let Some(percent) = throttle.should_emit(received, model.bytes, std::time::Instant::now()) {
                         let _ = app.emit("coreader-offline-model-progress", json!({ "id": model.id, "percent": percent }));
@@ -86,6 +93,64 @@ async fn reader_offline_model_download(app: tauri::AppHandle, reader: State<'_, 
 #[tauri::command]
 fn reader_offline_model_cancel(reader: State<'_, Arc<Reader>>) -> bool {
     reader.model_downloads.cancel()
+}
+
+const OFFLINE_MODEL_DIR_SETTING: &str = "offline-model-dir";
+
+fn change_offline_model_dir(reader: &Reader, path: &Path) -> Result<(), String> {
+    let active = reader.downloading_model.try_lock().map_err(|_| "离线模型正在操作，请稍候。")?;
+    if active.is_some() { return Err("请等待当前模型下载完成或取消下载。".into()); }
+    reader.local.set_model_dir_and_migrate(path, |location| {
+        let display_dir = display_model_dir(location);
+        if reader.local.default_model_dir().is_some_and(|path| display_model_dir(path) == display_dir) {
+            reader.library.remove_setting(OFFLINE_MODEL_DIR_SETTING)
+        } else {
+            reader.library.set_setting(OFFLINE_MODEL_DIR_SETTING, &json!(display_dir))
+        }
+    })
+}
+
+#[tauri::command]
+async fn reader_offline_model_choose_dir(window: WebviewWindow, reader: State<'_, Arc<Reader>>) -> Result<bool, String> {
+    let reader = reader.inner().clone();
+    background(move || {
+        let selection = window.dialog().file().set_parent(&window).set_title("选择模型保存目录").blocking_pick_folder();
+        let Some(selection) = selection else { return Ok(false) };
+        let path = selection.into_path().map_err(|_| "无法读取所选文件夹。")?;
+        change_offline_model_dir(&reader, &path)?;
+        Ok(true)
+    }).await
+}
+
+#[tauri::command]
+async fn reader_offline_model_reset_dir(reader: State<'_, Arc<Reader>>) -> Result<(), String> {
+    let reader = reader.inner().clone();
+    background(move || {
+        let path = reader.local.default_model_dir().ok_or("默认模型目录不可用。")?;
+        change_offline_model_dir(&reader, path)
+    }).await
+}
+
+#[tauri::command]
+async fn reader_offline_model_open_dir(reader: State<'_, Arc<Reader>>) -> Result<(), String> {
+    let reader = reader.inner().clone();
+    background(move || {
+        let dir = reader.local.model_dir().ok_or("模型目录不可用。")?;
+        std::fs::create_dir_all(&dir).map_err(|error| format!("无法创建模型目录：{error}"))?;
+        let shell = if cfg!(windows) { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        std::process::Command::new(shell).arg(&dir).spawn().map_err(|error| format!("无法打开模型目录：{error}"))?;
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+async fn reader_offline_model_delete(reader: State<'_, Arc<Reader>>, id: String) -> Result<(), String> {
+    let reader = reader.inner().clone();
+    background(move || {
+        let active = reader.downloading_model.try_lock().map_err(|_| "离线模型正在操作，请稍候。")?;
+        if active.is_some() { return Err("请等待当前模型下载完成或取消下载。".into()); }
+        reader.local.delete_model(&id)
+    }).await
 }
 
 #[tauri::command]
@@ -1053,7 +1118,9 @@ fn main() {
     .unwrap_or_else(|error| panic!("{error}"));
     let media = MediaServer::start(library.clone()).unwrap_or_else(|error| panic!("{error}"));
     let models = ModelCenter::new(library.clone());
-    let local = LocalInference::new(library.root());
+    let model_dir = library.get_setting(OFFLINE_MODEL_DIR_SETTING).ok().flatten()
+        .and_then(|value| value.as_str().map(PathBuf::from));
+    let local = LocalInference::with_model_dir(library.root(), model_dir);
     let tasks = TaskManager::new(library.clone(), models.clone(), local.clone());
     let updates = UpdateManager::default();
     let webview_data = library.root().join("webview");
@@ -1140,6 +1207,10 @@ fn main() {
             reader_offline_models,
             reader_offline_model_download,
             reader_offline_model_cancel,
+            reader_offline_model_choose_dir,
+            reader_offline_model_reset_dir,
+            reader_offline_model_open_dir,
+            reader_offline_model_delete,
             reader_pdf_range,
             reader_pdfium_open,
             reader_pdfium_render,

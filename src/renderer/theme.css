@@ -345,42 +345,33 @@
   background-color: var(--dsw-alias-bg-base);
 }
 
-:is(.elr-view, .pl-home).elr-tone-prism-light::before {
-  content: '';
-  position: fixed;
-  inset: -10%;
-  z-index: -1;
-  contain: strict;
-  pointer-events: none;
-  background:
-    radial-gradient(50% 46% at 20% 22%, var(--elr-prism-g1) 0%, transparent 72%),
-    radial-gradient(48% 44% at 82% 26%, var(--elr-prism-g2) 0%, transparent 74%),
-    radial-gradient(52% 48% at 52% 82%, var(--elr-prism-g3) 0%, transparent 76%);
-  animation: elr-prism-drift 20s steps(200, end) infinite alternate;
-  will-change: transform;
+.pl-home:has(> .elr-sunlit-aura) { isolation: isolate; }
+.elr-sunlit-aura { position: fixed; inset: 0; z-index: -1; isolation: isolate; overflow: hidden; pointer-events: none; }
+.elr-sunlit-aura-orb {
+  position: absolute;
+  width: max(70vw, 440px);
+  height: max(70vh, 340px);
+  border-radius: 50%;
+  filter: blur(36px);
+  background: radial-gradient(ellipse, var(--aura-color) 0%, transparent 72%);
+  animation: elr-sunlit-drift 8000ms ease-in-out infinite;
 }
-
-html[data-elr-aurora-mode="quality"] :is(.elr-view, .pl-home).elr-tone-prism-light::before {
-  animation-timing-function: ease-in-out;
+.elr-sunlit-aura-orb.is-1 { --aura-color: var(--elr-prism-g1); inset: -16% auto auto -14%; }
+.elr-sunlit-aura-orb.is-2 { --aura-color: var(--elr-prism-g2); inset: -12% -18% auto auto; animation-delay: -2667ms; }
+.elr-sunlit-aura-orb.is-3 { --aura-color: var(--elr-prism-g3); inset: auto auto -19% 17%; animation-delay: -5333ms; }
+@keyframes elr-sunlit-drift {
+  0%, 100% { translate: 0 0; scale: 1; }
+  50% { translate: 24px 16px; scale: 1.05; }
 }
-
-html[data-elr-aurora-tier="1"] :is(.elr-view, .pl-home).elr-tone-prism-light::before {
-  animation-timing-function: steps(120, end);
+html[data-elr-aurora-mode="off"] .elr-sunlit-aura-orb { animation: none; }
+html[data-elr-bing-wallpaper="on"] .elr-sunlit-aura { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .elr-sunlit-aura-orb { animation: none; }
 }
-
-html[data-elr-aurora-tier="2"] :is(.elr-view, .pl-home).elr-tone-prism-light::before {
-  animation-duration: 32s;
-  animation-timing-function: steps(96, end);
-}
-
-html:is([data-elr-interacting="on"], [data-elr-aurora-paused="on"]) :is(.elr-view, .pl-home).elr-tone-prism-light::before,
-body:is(.elr-card-dragging, .elr-gesturing) :is(.elr-view, .pl-home).elr-tone-prism-light::before,
 html:is([data-elr-interacting="on"], [data-elr-aurora-paused="on"]) .elr-view > .polar-night__backdrop::before,
 body:is(.elr-card-dragging, .elr-gesturing) .elr-view > .polar-night__backdrop::before {
   animation-play-state: paused;
 }
-
-html[data-elr-aurora-mode="off"] :is(.elr-view, .pl-home).elr-tone-prism-light::before,
 html[data-elr-aurora-mode="off"] .elr-view > .polar-night__backdrop::before {
   animation: none;
   transform: none;
@@ -401,18 +392,6 @@ html[data-elr-bing-wallpaper="on"] .elr-view > .polar-night__backdrop { display:
 
 :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark) .elr-card-head.elr-workspace-head::before {
   background: linear-gradient(180deg, color-mix(in srgb, var(--dsw-alias-bg-base) 68%, transparent) 0%, color-mix(in srgb, var(--dsw-alias-bg-base) 26%, transparent) 58%, transparent 100%);
-}
-
-@keyframes elr-prism-drift {
-  0% { transform: translate3d(-4%, -3%, 0); }
-  100% { transform: translate3d(4%, 3%, 0); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  :is(.elr-view, .pl-home).elr-tone-prism-light::before {
-    animation: none;
-    transform: none;
-  }
 }
 
 /* Bing Daily Wallpaper layer + dynamic accent tokens */

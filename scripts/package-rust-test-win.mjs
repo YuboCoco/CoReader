@@ -84,12 +84,15 @@ async function buildInstaller(version, label, appExe) {
   collectFiles(ortDir, 'runtime/layout', files, (name) => name.toLowerCase().endsWith('.dll'));
 
   // Bundle the offline engine. GGUF weights are versioned release assets.
-  const haidassDir = join(root, 'release', 'runtime', 'haidass');
+  const translationRuntime = join(root, 'release', 'runtime');
+  const translationDir = [join(translationRuntime, 'translation'), join(translationRuntime, 'haidass')]
+    .find((candidate) => existsSync(join(candidate, 'engine', 'llama-server.exe')));
+  if (!translationDir) throw new Error('Missing offline translation engine in release/runtime/translation or release/runtime/haidass');
   for (const lic of ['Haidass-LICENSE.txt', 'Hy-MT2-LICENSE.txt']) {
-    const p = join(haidassDir, lic);
-    if (existsSync(p)) files.push({ rel: `runtime/haidass/${lic}`, full: p, size: statSync(p).size });
+    const p = join(translationDir, lic);
+    if (existsSync(p)) files.push({ rel: `runtime/translation/${lic}`, full: p, size: statSync(p).size });
   }
-  collectFiles(join(haidassDir, 'engine'), 'runtime/haidass/engine', files, (name) => {
+  collectFiles(join(translationDir, 'engine'), 'runtime/translation/engine', files, (name) => {
     const lower = name.toLowerCase();
     return lower === 'llama-server.exe' || lower.endsWith('.dll') || lower.startsWith('license');
   });

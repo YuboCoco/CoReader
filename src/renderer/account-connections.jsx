@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { animateSharedDialog } from './surface-motion.js';
+import { primeGlassSurface } from './liquid-glass.mjs';
 import { connectionNames } from '../model-capabilities.mjs';
 import { AccountCardRing } from './card-ring.jsx';
 import chatgptIcon from '../../assets/providers/chatgpt.png';
@@ -96,7 +97,7 @@ function ChatGPTDetails({ account, pending, problem, onLogin, onCancel, onSelect
       {account?.connected && <a href={chatgptUsageUrl}>查看 ChatGPT 用量 ↗</a>}
     </div>
     {pending === 'login' && <p className="settings-note" role="status">请在系统浏览器完成授权。</p>}
-    {problem && <p className={problem.error ? 'form-error' : 'settings-note'} role={problem.error ? 'alert' : 'status'}>{problem.text}</p>}
+    <div className="form-feedback-slot">{problem && <p className={problem.error ? 'form-error' : 'settings-note'} role={problem.error ? 'alert' : 'status'}>{problem.text}</p>}</div>
   </>;
 }
 
@@ -210,7 +211,7 @@ function KimiCodeDetails({ connection, onUpdate, onRefresh, api = window.reader 
       ? <>请在浏览器完成授权。{flow.userCode && <>设备码 <strong>{flow.userCode}</strong>　</>}
         <a href={flow.url}>打开授权页面 ↗</a></>
       : '正在启动 Kimi Code 授权…'}</p>}
-    {problem && <p className="form-error" role="alert">{problem}</p>}
+    <div className="form-feedback-slot">{problem && <p className="form-error" role="alert">{problem}</p>}</div>
   </>;
 }
 
@@ -305,7 +306,7 @@ function ProviderDetails({ provider, connection, onUpdate, onRefresh }) {
       {modelField && <a href={doubao ? arkKeysUrl : glmKeysUrl}>{doubao ? '火山方舟' : '智谱开放平台'} ↗</a>}
       </div>
     </>}
-    {problem && <p className="form-error" role="alert">{problem}</p>}
+    <div className="form-feedback-slot">{problem && <p className="form-error" role="alert">{problem}</p>}</div>
   </>;
 }
 
@@ -341,11 +342,11 @@ function KimiDetails({ connection, codeConnection, usage, onRefresh, onUpdate, a
     <div id="kimi-api-panel" role="tabpanel" aria-labelledby="kimi-tab-kimi" className="kimi-connection-panel" hidden={mode !== 'kimi'}>
       <ProviderDetails provider="kimi" connection={connection} onUpdate={onUpdate} onRefresh={onRefresh} />
       <UsageDetails provider="kimi" usage={usage} />
-      {connection?.problem && <p className="form-error" role="alert">{connection.problem}</p>}
+      <div className="form-feedback-slot">{connection?.problem && <p className="form-error" role="alert">{connection.problem}</p>}</div>
     </div>
     <div id="kimi-code-panel" role="tabpanel" aria-labelledby="kimi-tab-kimi-code" className="kimi-connection-panel" hidden={mode !== 'kimi-code'}>
       <KimiCodeDetails connection={codeConnection} onUpdate={onUpdate} onRefresh={onRefresh} api={api} />
-      {codeConnection?.problem && <p className="form-error" role="alert">{codeConnection.problem}</p>}
+      <div className="form-feedback-slot">{codeConnection?.problem && <p className="form-error" role="alert">{codeConnection.problem}</p>}</div>
     </div>
   </>;
 }
@@ -355,13 +356,14 @@ function ConnectionIcon({ provider }) {
   return <img className="connection-icon" src={icons[provider]} alt="" draggable={false} />;
 }
 
-function AccountDetails({ provider, connection, codeConnection, usage, chatgpt, onRefresh, onUpdate, onClose, origin, api }) {
+function AccountDetails({ provider, connection, codeConnection, usage, chatgpt, onRefresh, onUpdate, onClose, origin, api, glassEnabled, tone }) {
   const modal = useRef(null);
   const name = connectionNames[provider];
 
   useLayoutEffect(() => {
     const dialog = modal.current;
     dialog.showModal();
+    primeGlassSurface(dialog);
     const source = origin.current?.button;
     const from = [source?.querySelector('.connection-icon'), source?.querySelector('.connection-identity strong')];
     const to = [dialog.querySelector('.connection-icon'), dialog.querySelector('.connection-motion-name')];
@@ -390,7 +392,8 @@ function AccountDetails({ provider, connection, codeConnection, usage, chatgpt, 
     onClose();
   }
 
-  return <dialog ref={modal} className="settings connection-detail" aria-labelledby="connection-detail-title"
+  return <dialog ref={modal} className={'settings connection-detail' + tone} aria-labelledby="connection-detail-title"
+    data-settings-glass={glassEnabled ? '' : undefined}
     onCancel={(event) => { event.preventDefault(); event.stopPropagation(); close(); }}>
     <header className="connection-detail-header">
       <ConnectionIcon provider={provider} />
@@ -403,20 +406,20 @@ function AccountDetails({ provider, connection, codeConnection, usage, chatgpt, 
         {provider === 'chatgpt' ? <ChatGPTDetails {...chatgpt} onRefresh={() => onRefresh(provider)} />
           : <ProviderDetails provider={provider} connection={connection} onUpdate={onUpdate} onRefresh={onRefresh} />}
         <UsageDetails usage={usage} provider={provider} />
-        {connection?.problem && <p className="form-error" role="alert">{connection.problem}</p>}
+        <div className="form-feedback-slot">{connection?.problem && <p className="form-error" role="alert">{connection.problem}</p>}</div>
       </>}
     </div>
   </dialog>;
 }
 
-function ActiveAccountDetails({ provider, connection, codeConnection, chatgpt, onClose, onUpdate, onRefresh, api }) {
+function ActiveAccountDetails({ provider, connection, codeConnection, chatgpt, onClose, onUpdate, onRefresh, api, glassEnabled, tone }) {
   const usage = useUsage(provider, connection, true, api);
   const origin = useRef(null);
   return <AccountDetails provider={provider} connection={connection} codeConnection={codeConnection} usage={usage}
-    chatgpt={chatgpt} origin={origin} onRefresh={onRefresh} onUpdate={onUpdate} onClose={onClose} api={api} />;
+    chatgpt={chatgpt} origin={origin} onRefresh={onRefresh} onUpdate={onUpdate} onClose={onClose} api={api} glassEnabled={glassEnabled} tone={tone} />;
 }
 
-export function AccountConnections({ connections, chatgpt, onUpdate, onRefresh, api = window.reader }) {
+export function AccountConnections({ connections, chatgpt, onUpdate, onRefresh, api = window.reader, glassEnabled, tone = '' }) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [details, setDetails] = useState('');
   const ringRef = useRef(null);
@@ -467,6 +470,8 @@ export function AccountConnections({ connections, chatgpt, onUpdate, onRefresh, 
       onUpdate={onUpdate}
       onRefresh={onRefresh}
       api={api}
+      glassEnabled={glassEnabled}
+      tone={tone}
     />}
   </section>;
 }

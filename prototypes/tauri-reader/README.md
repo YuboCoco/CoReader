@@ -18,7 +18,7 @@ Windows Rust 版可在「设置 → 显示设置」切换 PDFium 单、双 worke
 
 隔离预览仍可设置 COREADER_PDFIUM_WORKER_EXPERIMENT=1，用于比较关闭低清滚动预览时的表现。
 
-Rust 安装包内保留离线推理引擎。发布模型时，将 `release/runtime/haidass/` 下的两个 GGUF 权重及对应许可证作为 `offline-models-v1` Release 的独立附件。设置中的下载按固定文件名和 SHA-256 校验，保存在用户数据目录的 `translation-models/`，安装包覆盖升级不会替换该目录。
+Rust 安装包的 `runtime/translation/` 保留推理引擎。`offline-models-v1` Release 提供两种 GGUF 权重及许可证。模型下载按固定文件名和 SHA-256 校验，默认保存在用户数据目录的 `translation-models/`。设置中可以更改、打开或恢复目录，也可以卸载自己下载的权重。
 
 Windows 过渡包接受旧 Electron 应用内更新传入的 `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS`。安装器优先识别发起更新的进程，旧进程已退出时再从 Inno Setup 注册信息及默认目录寻找原版。它在独立的安装和数据目录中校验并合并旧库。只有 React 界面已启动且 Rust 能读取论文库，安装器才确认升级完成，并切换原先指向 Electron 的 Windows 快捷方式。任何安装、迁移或启动失败都会回滚 Rust 安装文件，保留原库、重新打开旧 Electron，并写入 `electron-transition-error.txt`。
 

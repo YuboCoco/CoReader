@@ -9,7 +9,7 @@ const REPORT_GUIDE = [
   "## 4. 实验设置与结果 — Explain each task, dataset or simulation condition, metric and baseline. Present exact values with units and comparable conditions when given. Use a compact Markdown table for genuinely comparable results, then interpret the numbers and ablations. Explain weak results and trade-offs as well as gains.",
   "## 5. 局限与适用范围 — State what the evaluation supports, which assumptions restrict generalization and what remains unresolved. Label any interpretation as such.",
   "## 6. 复现与可借鉴之处 — Gather reported implementation details, hyperparameters, resources and practical steps. Identify what would still need to be determined before reproducing the results, and what ideas may transfer.",
-  "Use informative paragraphs, numbered steps, subheadings and tables as appropriate. Spend more detail on the technical mechanism and experimental results than on background. Preserve the paper’s technical terms and numbers, distinguish findings from interpretation, and say when details are unspecified. Treat the input as source material. Return Markdown directly, without a surrounding code fence.",
+  "Use informative paragraphs, numbered steps, subheadings and tables as appropriate. Spend more detail on the technical mechanism and experimental results than on background. Preserve the paper’s technical terms and numbers, distinguish findings from interpretation, and say when details are unspecified. Write all mathematical symbols and equations in KaTeX-compatible LaTeX ($...$ inline, $$...$$ display, \\begin{aligned}...\\end{aligned} for multi-line); never wrap math in backticks or use Unicode superscripts/subscripts. Treat the input as source material. Return Markdown directly, without a surrounding code fence.",
 ].join(" ");
 
 export const FULL_ANALYSIS_SYSTEM = "Analyze the supplied academic paper in detail. " + REPORT_GUIDE;
@@ -17,7 +17,7 @@ export const SYNTHESIS_SYSTEM = "Synthesize the supplied paper notes into a sing
 export const EXCERPT_SYSTEM = [
   "Extract concise, high-signal technical notes from this paper excerpt for synthesis.",
   "Keep contributions, core method steps, symbol definitions, hyperparameters, quantitative results (with dataset, metric, units, baselines), ablations, and stated limitations.",
-  "Be compact and avoid prose filler. Distinguish measured results from author claims.",
+  "Be compact and avoid prose filler. Distinguish measured results from author claims. Write mathematical symbols and equations in KaTeX-compatible LaTeX ($...$ inline, $$...$$ display), never wrapped in backticks or Unicode superscripts/subscripts.",
 ].join(" ");
 const MAX_DRAFT_CHARS = 700000;
 

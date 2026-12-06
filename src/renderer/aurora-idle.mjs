@@ -1,5 +1,3 @@
-const PRISM_TONES = new Set(['prism-light', 'prism-dark']);
-
 export function normalizeAuroraMode(mode) {
   if (mode === 'quality' || mode === 'off') return mode;
   return 'smooth';
@@ -11,9 +9,7 @@ export function installAuroraIdle(readSettings, subscribe) {
   let idleTimer = null;
   let sampleTimer = null;
   let sampleRaf = null;
-  let lastPointerMove = 0;
   let activePrism = false;
-  let pauseOnPointerMove = false;
   let mode = 'smooth';
   let idleDelayMs = 1200;
 
@@ -54,14 +50,6 @@ export function installAuroraIdle(readSettings, subscribe) {
       idleTimer = null;
       delete root.dataset.elrInteracting;
     }, idleDelayMs);
-  };
-
-  const onPointerMove = () => {
-    if (!pauseOnPointerMove) return;
-    const now = performance.now();
-    if (now - lastPointerMove < 120) return;
-    lastPointerMove = now;
-    markInteracting();
   };
 
   const startAdaptiveProbe = () => {
@@ -110,19 +98,19 @@ export function installAuroraIdle(readSettings, subscribe) {
     if (!installed) return;
     const settings = readSettings?.() || {};
     const tone = settings.uiTone || 'default';
-    const nextPrism = PRISM_TONES.has(tone) && !settings.bingWallpaperEnabled;
+    const nextPrism = tone === 'prism-dark' && !settings.bingWallpaperEnabled;
     const nextMode = normalizeAuroraMode(settings.auroraMode);
     const changed = nextPrism !== activePrism || nextMode !== mode;
 
     activePrism = nextPrism;
-    pauseOnPointerMove = nextPrism && tone === 'prism-light';
     mode = nextMode;
 
     if (!activePrism) {
       clearTimers();
       delete root.dataset.elrInteracting;
       delete root.dataset.elrAuroraPaused;
-      delete root.dataset.elrAuroraMode;
+      if (tone === 'prism-light') root.dataset.elrAuroraMode = mode;
+      else delete root.dataset.elrAuroraMode;
       delete root.dataset.elrAuroraTier;
       idleDelayMs = 1200;
       return;
@@ -138,7 +126,6 @@ export function installAuroraIdle(readSettings, subscribe) {
 
   const opts = { passive: true, capture: true };
   window.addEventListener('pointerdown', markInteracting, opts);
-  window.addEventListener('pointermove', onPointerMove, opts);
   window.addEventListener('wheel', markInteracting, opts);
   document.addEventListener('scroll', markInteracting, opts);
   window.addEventListener('keydown', markInteracting, opts);
@@ -153,7 +140,6 @@ export function installAuroraIdle(readSettings, subscribe) {
     clearTimers();
     unsub();
     window.removeEventListener('pointerdown', markInteracting, opts);
-    window.removeEventListener('pointermove', onPointerMove, opts);
     window.removeEventListener('wheel', markInteracting, opts);
     document.removeEventListener('scroll', markInteracting, opts);
     window.removeEventListener('keydown', markInteracting, opts);

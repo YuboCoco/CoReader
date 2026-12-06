@@ -1,12 +1,15 @@
-use crate::crypto::random_hex;
+use crate::crypto::{hex_encode, random_hex};
 use crate::http_client::{self, HttpRequest};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const PAGE_BREAK: &str = "[[COREADER_PAGE_BREAK]]";
@@ -30,32 +33,124 @@ pub const OFFLINE_MODELS: &[OfflineModel] = &[
         sha256: "dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699" },
 ];
 
-pub fn resolve_haidass_dir() -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("COREADER_HAIDASS_DIR") {
-        let p = PathBuf::from(env_dir);
-        if p.is_dir() {
-            return Some(p);
+pub fn display_model_dir(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    if let Some(rest) = value.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC\\")) {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1..3) == Some(b":\\") {
+            return rest.to_string();
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            for cand in [
-                parent.join("runtime").join("haidass"),
-                parent.join("resources").join("runtime").join("haidass"),
-            ] {
-                if cand.is_dir() {
-                    return Some(cand);
+    value.into_owned()
+}
+
+pub fn resolve_translation_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let mut candidates = translation_dirs(exe.as_deref().and_then(Path::parent), cwd.as_deref());
+    candidates.find(|path| path.is_dir())
+}
+
+fn translation_dirs<'a>(exe: Option<&'a Path>, cwd: Option<&'a Path>) -> impl Iterator<Item = PathBuf> + 'a {
+    ["COREADER_TRANSLATION_DIR", "COREADER_HAIDASS_DIR"].into_iter()
+        .filter_map(std::env::var_os).map(PathBuf::from)
+        .chain(exe.into_iter().flat_map(|dir| ["runtime/translation", "resources/runtime/translation", "runtime/haidass", "resources/runtime/haidass"].map(|path| dir.join(path))))
+        .chain(cwd.into_iter().flat_map(|dir| ["release/runtime/translation", "release/runtime/haidass"].map(|path| dir.join(path))))
+}
+
+fn verify_model(path: &Path, model: &OfflineModel) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() != model.bytes {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "文件大小不匹配"));
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 { break; }
+        hash.update(&buffer[..read]);
+    }
+    if !hex_encode(&hash.finalize()).eq_ignore_ascii_case(model.sha256) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "SHA-256 不匹配"));
+    }
+    Ok(())
+}
+
+fn migrate_model_files(source: &Path, target: &Path, models: &[OfflineModel], id: &str, persist: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let mut staged = Vec::new();
+    let mut published = Vec::new();
+    let mut originals = Vec::new();
+    let result = (|| {
+        for model in models {
+            let old = source.join(model.file);
+            match old.try_exists() {
+                Ok(false) => continue,
+                Ok(true) => {},
+                Err(error) => return Err(format!("无法读取原模型 {}：{error}", model.name)),
+            }
+            let new = target.join(model.file);
+            if new.try_exists().map_err(|error| error.to_string())? {
+                verify_model(&new, model).map_err(|e| format!("目标目录已有同名模型 {}：{e}", model.name))?;
+            } else {
+                let part = target.join(format!(".{}-{id}.part", model.file));
+                // A hard link on the same volume avoids copying while keeping the original
+                // available until both the new file and its directory setting are committed.
+                if fs::hard_link(&old, &part).is_err() {
+                    let mut output = OpenOptions::new().write(true).create_new(true).open(&part)
+                        .map_err(|e| format!("无法创建模型迁移文件 {}：{e}", model.name))?;
+                    staged.push(part.clone());
+                    io::copy(&mut File::open(&old).map_err(|e| e.to_string())?, &mut output)
+                        .and_then(|_| output.flush()).and_then(|_| output.sync_all())
+                        .map_err(|e| format!("无法复制模型 {}：{e}", model.name))?;
+                } else { staged.push(part.clone()); }
+                verify_model(&part, model).map_err(|e| format!("迁移模型 {} 校验失败：{e}", model.name))?;
+                if new.try_exists().map_err(|e| e.to_string())? { return Err(format!("目标目录出现同名模型 {}。", model.name)); }
+                fs::rename(&part, &new).map_err(|e| format!("无法保存已校验的模型 {}：{e}", model.name))?;
+                published.push(new);
+            }
+            originals.push(old);
+        }
+        persist()
+    })();
+    for path in staged { let _ = fs::remove_file(path); }
+    if result.is_ok() {
+        // If a different program locks an original after commit, its verified copy remains usable.
+        for path in originals { let _ = fs::remove_file(path); }
+    } else {
+        for path in published { let _ = fs::remove_file(path); }
+    }
+    result
+}
+
+fn delete_model_files(dir: &Path, model: &OfflineModel) -> Result<(), String> {
+    let mut files = vec![dir.join(format!("{}.part", model.file))];
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            let prefix = format!(".{}-", model.file);
+            for entry in entries {
+                let entry = entry.map_err(|error| format!("无法读取模型目录：{error}"))?;
+                let name = entry.file_name();
+                if name.to_str().and_then(|name| name.strip_prefix(&prefix)).and_then(|name| name.strip_suffix(".part"))
+                    .is_some_and(|id| id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+                    files.push(entry.path());
                 }
             }
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("无法读取模型目录：{error}")),
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        let dev = cwd.join("release").join("runtime").join("haidass");
-        if dev.is_dir() {
-            return Some(dev);
+    files.push(dir.join(model.file));
+    for path in files {
+        match fs::remove_file(path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(format!("无法卸载模型 {}：{error}", model.name)),
         }
     }
-    None
+    Ok(())
 }
 
 pub fn resolve_layout_dir() -> Option<PathBuf> {
@@ -111,16 +206,61 @@ impl Drop for RunningEngine {
 #[derive(Clone, Default)]
 pub struct LocalInference {
     engines: Arc<Mutex<HashMap<String, RunningEngine>>>,
-    model_dir: Option<PathBuf>,
+    model_dir: Arc<RwLock<Option<PathBuf>>>,
+    default_model_dir: Option<PathBuf>,
 }
 
 impl LocalInference {
     pub fn new(root: &Path) -> Self {
-        Self { model_dir: Some(root.join("translation-models")), ..Self::default() }
+        Self::with_model_dir(root, None)
     }
 
-    pub fn model_dir(&self) -> Option<&Path> {
-        self.model_dir.as_deref()
+    pub fn with_model_dir(root: &Path, chosen: Option<PathBuf>) -> Self {
+        let default = root.join("translation-models");
+        Self { model_dir: Arc::new(RwLock::new(Some(chosen.filter(|path| path.is_absolute()).unwrap_or_else(|| default.clone())))),
+            default_model_dir: Some(default), ..Self::default() }
+    }
+
+    pub fn model_dir(&self) -> Option<PathBuf> {
+        self.model_dir.read().ok().and_then(|dir| dir.clone())
+    }
+
+    pub fn default_model_dir(&self) -> Option<&Path> {
+        self.default_model_dir.as_deref()
+    }
+
+    pub fn is_default_model_dir(&self) -> bool {
+        self.model_dir().as_deref() == self.default_model_dir()
+    }
+
+    pub fn set_model_dir_and_migrate(&self, target: &Path, persist: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+        if !target.is_absolute() { return Err("请选择绝对路径的模型目录。".into()); }
+        let mut engines = self.engines.lock().map_err(|_| "无法锁定离线翻译引擎。")?;
+        let mut current = self.model_dir.write().map_err(|_| "无法锁定模型目录。")?;
+        let source = current.as_deref().ok_or("模型目录不可用。")?;
+        if source == target { return persist(target); }
+        fs::create_dir_all(target).map_err(|e| format!("无法创建模型目录：{e}"))?;
+        if source.canonicalize().ok().zip(target.canonicalize().ok()).is_some_and(|(a,b)| a == b) {
+            persist(target)?;
+            *current = Some(target.to_path_buf());
+            return Ok(());
+        }
+        let id = random_hex(8)?;
+        let probe = target.join(format!(".coreader-write-{id}.part"));
+        drop(OpenOptions::new().write(true).create_new(true).open(&probe).map_err(|e| format!("模型目录不可写：{e}"))?);
+        fs::remove_file(&probe).map_err(|e| format!("无法清理模型目录校验文件：{e}"))?;
+        engines.clear();
+        migrate_model_files(source, target, OFFLINE_MODELS, &id, || persist(target))?;
+        *current = Some(target.to_path_buf());
+        Ok(())
+    }
+
+    pub fn delete_model(&self, id: &str) -> Result<(), String> {
+        let model = OFFLINE_MODELS.iter().find(|model| model.id == id).ok_or("不支持的离线翻译模型。")?;
+        let mut engines = self.engines.lock().map_err(|_| "无法锁定离线翻译引擎。")?;
+        let dir = self.model_dir().ok_or("模型目录不可用。")?;
+        engines.clear();
+        delete_model_files(&dir, model)
     }
 
     pub fn model_path(&self, id: &str) -> Option<PathBuf> {
@@ -130,7 +270,7 @@ impl LocalInference {
                 return Some(path);
             }
         }
-        resolve_haidass_dir().map(|dir| dir.join(model.file)).filter(|path| path.is_file())
+        resolve_translation_dir().map(|dir| dir.join(model.file)).filter(|path| path.is_file())
     }
     pub fn shutdown(&self) {
         if let Ok(mut map) = self.engines.lock() {
@@ -152,8 +292,8 @@ impl LocalInference {
         // Only keep one GGUF engine loaded at a time to bound RAM usage
         map.clear();
 
-        let dir = resolve_haidass_dir()
-            .ok_or_else(|| "未找到内置离线翻译模型目录（runtime/haidass）。".to_string())?;
+        let dir = resolve_translation_dir()
+            .ok_or_else(|| "未找到离线翻译引擎目录（runtime/translation）。".to_string())?;
         let engine_bin = dir.join("engine").join(if cfg!(windows) {
             "llama-server.exe"
         } else {
@@ -730,6 +870,62 @@ fn run_onnx_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displays_windows_drive_and_unc_paths_without_verbatim_prefix() {
+        for (input, expected) in [
+            (r"\\?\D:\论文 模型", r"D:\论文 模型"),
+            (r"\\?\unc\server\share\models", r"\\server\share\models"),
+            (r"\\?\Volume{abc}\models", r"\\?\Volume{abc}\models"),
+            ("/tmp/models", "/tmp/models"),
+        ] {
+            assert_eq!(display_model_dir(Path::new(input)), expected);
+        }
+    }
+
+    #[test]
+    fn translation_paths_prefer_new_bundle_before_legacy_and_development() {
+        let exe = Path::new("executable");
+        let cwd = Path::new("project");
+        let paths: Vec<_> = translation_dirs(Some(exe), Some(cwd)).collect();
+        assert!(paths.ends_with(&[
+            exe.join("runtime/translation"), exe.join("resources/runtime/translation"),
+            exe.join("runtime/haidass"), exe.join("resources/runtime/haidass"),
+            cwd.join("release/runtime/translation"), cwd.join("release/runtime/haidass"),
+        ]));
+    }
+
+    #[test]
+    fn migration_checks_weights_and_preserves_sources_on_failure_then_uninstalls() {
+        let root = std::env::temp_dir().join(format!("coreader-model-test-{}", random_hex(8).unwrap()));
+        let source = root.join("source");
+        let dest = root.join("target");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let contents = b"isolated model fixture";
+        let digest = hex_encode(&Sha256::digest(contents));
+        let digest: &'static str = Box::leak(digest.into_boxed_str());
+        let models = [OfflineModel { id: "fixture", name: "Fixture", file: "fixture.gguf", bytes: contents.len() as u64, sha256: digest }];
+        let old = source.join(models[0].file);
+        let new = dest.join(models[0].file);
+        fs::write(&old, contents).unwrap();
+        assert!(migrate_model_files(&source, &dest, &models, "fixture", || Err("SQLite failure".into())).is_err());
+        assert_eq!(fs::read(&old).unwrap(), contents);
+        assert!(!new.exists());
+        assert_eq!(dest.read_dir().unwrap().count(), 0);
+        fs::write(&new, vec![0; contents.len()]).unwrap();
+        assert!(migrate_model_files(&source, &dest, &models, "fixture", || Ok(())).is_err());
+        assert!(old.is_file());
+        fs::write(&new, contents).unwrap();
+        migrate_model_files(&source, &dest, &models, "fixture", || Ok(())).unwrap();
+        assert!(!old.exists());
+        assert_eq!(fs::read(&new).unwrap(), contents);
+        let part = dest.join("fixture.gguf.part");
+        fs::write(&part, b"partial").unwrap();
+        delete_model_files(&dest, &models[0]).unwrap();
+        assert!(!part.exists() && !new.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn onnx_layout_inference_runs_against_bundled_model_when_present() {

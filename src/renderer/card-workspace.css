@@ -1,3 +1,8 @@
+@media (prefers-reduced-motion: no-preference) {
+  .elr-side.is-column-transitioning { contain: layout paint; will-change: transform; }
+  .elr-side-top > .elr-side-body { transition: background-color 140ms var(--ease-out); }
+}
+
 html:root .elr-card-menu.elr-card-drawer {
   box-sizing: border-box;
   display: grid;
@@ -629,6 +634,18 @@ html:root .elr-drag-ghost { justify-items: center; padding-inline: 11px; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.elr-fold-preview-label {
+  position: fixed;
+  inset: 0 auto auto 0;
+  z-index: 200;
+  pointer-events: none;
+  line-height: normal;
+  padding: 0;
+  max-width: min(42vw, 320px);
+  will-change: transform, opacity;
+}
+.elr-card-drag-shell.is-fold-preview { will-change: transform; }
+html:root .elr-sec[data-elr-fold-preview] .elr-album-photo { animation: none; transition: none; }
 .elr-card-drag-shell.has-moving-title .elr-card-shrink-title {
   position: absolute;
   transform: translate(-50%, -50%);

@@ -24,6 +24,91 @@ export function normalizedRect(rect, bounds) {
     w: (right - left) / bounds.width, h: (bottom - top) / bounds.height };
 }
 
+export function mergeSelectionLineRects(rects) {
+  if (!Array.isArray(rects) || !rects.length) return [];
+  const valid = rects
+    .filter((r) => r && Number.isFinite(r.x) && Number.isFinite(r.y) && r.w > 0 && r.h > 0)
+    .map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h, midY: r.y + r.h / 2 }))
+    .sort((a, b) => (a.midY - b.midY) || (a.x - b.x));
+  if (!valid.length) return [];
+
+  // 1. Group rects into horizontal visual bands (tolerating subscripts/superscripts).
+  const bands = [];
+  for (const rect of valid) {
+    let target = null;
+    for (let i = bands.length - 1; i >= 0; i--) {
+      const band = bands[i];
+      const maxH = Math.max(band.h, rect.h);
+      const minH = Math.min(band.h, rect.h);
+      const overlapY = Math.min(band.bottom, rect.y + rect.h) - Math.max(band.top, rect.y);
+      if (Math.abs(rect.midY - band.midY) <= maxH * 0.6 || overlapY >= minH * 0.45) {
+        target = band;
+        break;
+      }
+    }
+    if (target) {
+      target.items.push(rect);
+      target.top = Math.min(target.top, rect.y);
+      target.bottom = Math.max(target.bottom, rect.y + rect.h);
+      target.h = target.bottom - target.top;
+      target.midY = (target.top + target.bottom) / 2;
+    } else {
+      bands.push({
+        top: rect.y,
+        bottom: rect.y + rect.h,
+        h: rect.h,
+        midY: rect.midY,
+        items: [rect],
+      });
+    }
+  }
+
+  // 2. Within each band, sort by X and merge contiguous runs (without bridging across wide column gutters).
+  const lines = [];
+  for (const band of bands) {
+    band.items.sort((a, b) => a.x - b.x);
+    let cur = null;
+    for (const r of band.items) {
+      if (!cur) {
+        cur = { x: r.x, y: r.y, right: r.x + r.w, bottom: r.y + r.h };
+        continue;
+      }
+      const curH = cur.bottom - cur.y;
+      const gapX = r.x - cur.right;
+      if (gapX <= Math.max(curH, r.h) * 4.0) {
+        cur.x = Math.min(cur.x, r.x);
+        cur.right = Math.max(cur.right, r.x + r.w);
+        cur.y = Math.min(cur.y, r.y);
+        cur.bottom = Math.max(cur.bottom, r.y + r.h);
+      } else {
+        lines.push({ x: cur.x, y: cur.y, w: cur.right - cur.x, h: cur.bottom - cur.y });
+        cur = { x: r.x, y: r.y, right: r.x + r.w, bottom: r.y + r.h };
+      }
+    }
+    if (cur) lines.push({ x: cur.x, y: cur.y, w: cur.right - cur.x, h: cur.bottom - cur.y });
+  }
+
+  // 3. Trim slight vertical overlaps between consecutive lines in the same column so alpha never doubles at seams.
+  lines.sort((a, b) => (a.y - b.y) || (a.x - b.x));
+  for (let i = 1; i < lines.length; i++) {
+    const prev = lines[i - 1];
+    const next = lines[i];
+    const overlapsX = prev.x < next.x + next.w && next.x < prev.x + prev.w;
+    if (!overlapsX) continue;
+    const prevBottom = prev.y + prev.h;
+    if (prevBottom > next.y) {
+      const mid = (prevBottom + next.y) / 2;
+      const nextBottom = next.y + next.h;
+      if (mid > prev.y && mid < nextBottom) {
+        prev.h = mid - prev.y;
+        next.y = mid;
+        next.h = nextBottom - mid;
+      }
+    }
+  }
+  return lines;
+}
+
 export function captureHighlightAnchors(container, ranges) {
   if (!container || !ranges.length) return [];
   const anchors = [];
