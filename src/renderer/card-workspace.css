@@ -16,7 +16,7 @@ html:root .elr-card-menu.elr-card-drawer {
   backdrop-filter: var(--elr-frosted-filter, blur(16px));
   --drawer-offset: 14px 0;
   --drawer-edge-clip: inset(0 14px 0 0);
-  animation: elr-drawer-in 190ms cubic-bezier(.2, .75, .3, 1) both;
+  animation: elr-drawer-in var(--duration-md) var(--ease-out) both;
 }
 html:root .elr-card-drawer.is-left {
   --drawer-offset: -14px 0;
@@ -471,7 +471,7 @@ html:root .elr-card-head-actions > .elr-card-head-action:hover {
   background: linear-gradient(90deg, color-mix(in srgb, var(--elr-card-grip-accent, var(--dsw-alias-brand-primary)) 22%, transparent), transparent);
   box-shadow: inset 1px 0 color-mix(in srgb, var(--elr-card-grip-accent, var(--dsw-alias-brand-primary)) 54%, transparent);
 }
-.elr-card-drag-shell:is(.is-hold-return, .is-fold-preview)::before { animation: elr-card-grip-fade 180ms var(--ease-out) both; }
+.elr-card-drag-shell:is(.is-hold-return, .is-fold-preview)::before { animation: elr-card-grip-fade var(--duration-exit-sm) var(--ease-in) both; }
 @keyframes elr-card-grip-fade { to { opacity: 0; } }
 html:root .elr-body.dock-bottom [data-elr-docked-card] {
   --elr-bottom-card-head-width: 52px;
@@ -646,21 +646,13 @@ html:root .elr-drag-ghost { justify-items: center; padding-inline: 11px; }
 }
 .elr-card-drag-shell.is-fold-preview { will-change: transform; }
 html:root .elr-sec[data-elr-fold-preview] .elr-album-photo { animation: none; transition: none; }
-.elr-card-drag-shell.has-moving-title .elr-card-shrink-title {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  width: max-content;
-  max-width: calc(100% - 16px);
-  padding: 0;
-  line-height: normal;
-  letter-spacing: .01em;
+.elr-fold-preview-label:not(.is-vertical) {
+  max-width: min(42vw, var(--elr-drag-label-span, 320px));
 }
-.elr-card-drag-shell.has-moving-title.is-vertical .elr-card-shrink-title {
+.elr-fold-preview-label.is-vertical {
   writing-mode: vertical-rl;
-  width: auto;
-  height: max-content;
-  max-width: 100%;
-  max-height: calc(100% - 16px);
+  max-width: none;
+  max-height: var(--elr-drag-label-span);
 }
 html:root .elr-drag-ghost .elr-drag-ghost-label { letter-spacing: .01em; }
 .elr-card-stack, .elr-card-stack-pane { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }

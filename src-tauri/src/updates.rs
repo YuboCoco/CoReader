@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DEFAULT_RELEASES_API: &str = "https://api.github.com/repos/YuboCoco/CoReader/releases/latest";
+const DEFAULT_RELEASES_WEB: &str = "https://github.com/YuboCoco/CoReader/releases/latest";
+const TRUSTED_RELEASE_TAG_PREFIX: &str = "https://github.com/YuboCoco/CoReader/releases/tag/v";
+const TRUSTED_RELEASE_DL_PREFIX: &str = "https://github.com/YuboCoco/CoReader/releases/download/";
 
 /// Coalesces high-frequency download chunk callbacks into smooth UI progress events,
 /// always preserving the initial download-start event and the final 100% completion event.
@@ -77,27 +80,97 @@ pub fn is_valid_sha256_hex(s: &str) -> bool {
     t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_matching_rust_win_x64_asset(asset: &Value) -> bool {
-    let name = asset
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let has_product = name.contains("coreader-rust") || (name.contains("rust") && name.contains("coreader")) || name.contains("tauri");
-    let has_platform = name.contains("win") && name.contains("x64") && name.ends_with(".exe");
-    if !(has_product && has_platform) {
+fn is_rust_win_x64_installer_name(name: &str, version: &Version) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let has_platform = lower.contains("win") && lower.contains("x64") && lower.ends_with(".exe");
+    if !has_platform {
         return false;
     }
-    let sha = asset
-        .get("sha256")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let has_rust_tag = lower.contains("coreader-rust")
+        || (lower.contains("rust") && lower.contains("coreader"))
+        || lower.contains("tauri");
+    if has_rust_tag {
+        return true;
+    }
+    let is_stable_rust_release = version.pre.is_empty() && *version >= Version::new(0, 2, 5);
+    is_stable_rust_release && lower.starts_with("coreader-") && lower.contains("-setup-")
+}
+
+fn extract_asset_sha256(asset: &Value, sums: &[(String, String)]) -> Option<String> {
+    let direct = asset.get("sha256").and_then(Value::as_str).unwrap_or("");
+    if is_valid_sha256_hex(direct) {
+        return Some(direct.trim().to_ascii_lowercase());
+    }
+    let digest = asset.get("digest").and_then(Value::as_str).unwrap_or("");
+    let digest_hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    if is_valid_sha256_hex(digest_hex) {
+        return Some(digest_hex.trim().to_ascii_lowercase());
+    }
+    let name = asset.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    sums.iter()
+        .find(|(file, _)| file.eq_ignore_ascii_case(name))
+        .map(|(_, hash)| hash.clone())
+}
+
+fn parse_sha256sums(body: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let hash = parts.next().unwrap_or("").trim();
+        let file = parts.next().unwrap_or("").trim().trim_start_matches('*');
+        if is_valid_sha256_hex(hash) && !file.is_empty() {
+            let base = Path::new(file)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.to_string());
+            out.push((base, hash.to_ascii_lowercase()));
+        }
+    }
+    out
+}
+
+fn is_trusted_download_url(url: &str) -> bool {
+    url.starts_with("https://")
+        || url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
+}
+
+fn fetch_sha256sums_url(url: &str, current_version: &str) -> Vec<(String, String)> {
+    if !is_trusted_download_url(url) {
+        return Vec::new();
+    }
+    let mut req = HttpRequest::get(url);
+    req.timeout = Duration::from_secs(10);
+    req.headers
+        .push(("User-Agent".into(), format!("CoReader/{current_version}")));
+    let Ok(resp) = http_client::send(&req) else {
+        return Vec::new();
+    };
+    if resp.status < 200 || resp.status >= 300 {
+        return Vec::new();
+    }
+    parse_sha256sums(&resp.text())
+}
+
+fn is_matching_rust_win_x64_asset(
+    asset: &Value,
+    version: &Version,
+    sums: &[(String, String)],
+) -> bool {
+    let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+    if !is_rust_win_x64_installer_name(name, version) {
+        return false;
+    }
     let url = asset
         .get("browser_download_url")
         .or_else(|| asset.get("url"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    is_valid_sha256_hex(sha) && (url.starts_with("https://") || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost"))
+    extract_asset_sha256(asset, sums).is_some() && is_trusted_download_url(url)
 }
 
 #[derive(Clone, Default)]
@@ -107,9 +180,11 @@ pub struct UpdateManager {
 
 impl UpdateManager {
     pub fn check(&self, current_version: &str, _manual: bool) -> Result<Value, String> {
-        let endpoint = std::env::var("COREADER_UPDATE_URL")
+        let custom_endpoint = std::env::var("COREADER_UPDATE_URL")
             .ok()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty());
+        let endpoint = custom_endpoint
+            .clone()
             .unwrap_or_else(|| DEFAULT_RELEASES_API.to_string());
         let mut req = HttpRequest::get(&endpoint);
         req.timeout = Duration::from_secs(12);
@@ -117,12 +192,27 @@ impl UpdateManager {
             .push(("Accept".into(), "application/vnd.github+json".into()));
         req.headers
             .push(("User-Agent".into(), format!("CoReader/{current_version}")));
-        let resp = http_client::send(&req)?;
-        if resp.status < 200 || resp.status >= 300 {
-            return Err(format!("检查更新失败（HTTP {}）。", resp.status));
+        let api_result = http_client::send(&req);
+        match api_result {
+            Ok(resp) if resp.status >= 200 && resp.status < 300 => {
+                return self.parse_api_release(current_version, &resp.body);
+            }
+            Ok(resp) if custom_endpoint.is_none() && (resp.status == 403 || resp.status == 429 || resp.status >= 500) => {
+                return self.check_via_web_redirect(current_version, DEFAULT_RELEASES_WEB, TRUSTED_RELEASE_DL_PREFIX);
+            }
+            Ok(resp) => return Err(format!("检查更新失败（HTTP {}）。", resp.status)),
+            Err(err) if custom_endpoint.is_none() => {
+                return self
+                    .check_via_web_redirect(current_version, DEFAULT_RELEASES_WEB, TRUSTED_RELEASE_DL_PREFIX)
+                    .map_err(|_| err);
+            }
+            Err(err) => return Err(err),
         }
+    }
+
+    fn parse_api_release(&self, current_version: &str, body: &[u8]) -> Result<Value, String> {
         let payload: Value =
-            serde_json::from_slice(&resp.body).map_err(|_| "更新信息格式无效。")?;
+            serde_json::from_slice(body).map_err(|_| "更新信息格式无效。")?;
         let tag = payload
             .get("tag_name")
             .or_else(|| payload.get("version"))
@@ -146,8 +236,33 @@ impl UpdateManager {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        // Strict matching: ONLY Rust Windows x64 .exe assets with valid SHA-256 are accepted.
-        let Some(chosen) = assets.iter().find(|a| is_matching_rust_win_x64_asset(a)) else {
+        let needs_sums = assets.iter().any(|a| {
+            let name = a.get("name").and_then(Value::as_str).unwrap_or("");
+            is_rust_win_x64_installer_name(name, &latest)
+                && extract_asset_sha256(a, &[]).is_none()
+        });
+        let sums = if needs_sums {
+            assets
+                .iter()
+                .find(|a| {
+                    a.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
+                })
+                .and_then(|a| {
+                    a.get("browser_download_url")
+                        .or_else(|| a.get("url"))
+                        .and_then(Value::as_str)
+                })
+                .map(|u| fetch_sha256sums_url(u, current_version))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let Some(chosen) = assets
+            .iter()
+            .find(|a| is_matching_rust_win_x64_asset(a, &latest, &sums))
+        else {
             return Ok(json!({
                 "available": false,
                 "current": current.to_string(),
@@ -155,6 +270,7 @@ impl UpdateManager {
                 "reason": "no-compatible-verified-asset",
             }));
         };
+        let sha256 = extract_asset_sha256(chosen, &sums).unwrap_or_default();
 
         Ok(json!({
             "available": true,
@@ -165,7 +281,65 @@ impl UpdateManager {
             "url": payload.get("html_url").and_then(Value::as_str).unwrap_or(""),
             "downloadUrl": chosen.get("browser_download_url").or_else(|| chosen.get("url")).and_then(Value::as_str).unwrap_or(""),
             "assetName": chosen.get("name").and_then(Value::as_str).unwrap_or(""),
-            "sha256": chosen.get("sha256").and_then(Value::as_str).unwrap_or(""),
+            "sha256": sha256,
+            "channel": "rust-win-x64",
+        }))
+    }
+
+    fn check_via_web_redirect(
+        &self,
+        current_version: &str,
+        web_latest_url: &str,
+        download_base: &str,
+    ) -> Result<Value, String> {
+        let mut req = HttpRequest::get(web_latest_url);
+        req.timeout = Duration::from_secs(12);
+        req.follow_redirects = false;
+        req.headers
+            .push(("User-Agent".into(), format!("CoReader/{current_version}")));
+        let resp = http_client::send(&req)?;
+        if !(300..400).contains(&resp.status) {
+            return Err(format!("检查更新失败（HTTP {}）。", resp.status));
+        }
+        let location = resp.header("location").unwrap_or("").trim();
+        let tag_suffix = location
+            .strip_prefix(TRUSTED_RELEASE_TAG_PREFIX)
+            .or_else(|| location.rsplit("/tag/v").next().filter(|_| location.contains("/releases/tag/v")))
+            .unwrap_or("");
+        let latest = Version::parse(tag_suffix).map_err(|_| "更新版本号无效。")?;
+        let current = Version::parse(current_version.trim_start_matches('v'))
+            .unwrap_or_else(|_| Version::new(0, 1, 0));
+        if latest <= current {
+            return Ok(json!({
+                "available": false,
+                "current": current.to_string(),
+                "latest": latest.to_string(),
+            }));
+        }
+
+        let base = format!("{}/v{latest}", download_base.trim_end_matches('/'));
+        let sums = fetch_sha256sums_url(&format!("{base}/SHA256SUMS.txt"), current_version);
+        let Some((asset_name, sha256)) = sums
+            .into_iter()
+            .find(|(name, _)| is_rust_win_x64_installer_name(name, &latest))
+        else {
+            return Ok(json!({
+                "available": false,
+                "current": current.to_string(),
+                "latest": latest.to_string(),
+                "reason": "no-compatible-verified-asset",
+            }));
+        };
+        Ok(json!({
+            "available": true,
+            "current": current.to_string(),
+            "version": latest.to_string(),
+            "latest": latest.to_string(),
+            "notes": "",
+            "url": location,
+            "downloadUrl": format!("{base}/{asset_name}"),
+            "assetName": asset_name,
+            "sha256": sha256,
             "channel": "rust-win-x64",
         }))
     }
@@ -453,6 +627,51 @@ mod tests {
             emitted.len() <= 30,
             "expected throttled events <= 30, got {}",
             emitted.len()
+        );
+    }
+
+    #[test]
+    fn web_redirect_and_sha256sums_fallback_resolves_stable_installer() {
+        let hash = "c".repeat(64);
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sums_body = format!("{hash}  CoReader-0.2.6-Setup-win-x64.exe\n");
+        std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().flatten().take(2).enumerate() {
+                let mut s = stream;
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                if idx == 0 {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/YuboCoco/CoReader/releases/tag/v0.2.6\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sums_body.len(),
+                        sums_body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mgr = UpdateManager::default();
+        let res = mgr
+            .check_via_web_redirect(
+                "0.2.5",
+                &format!("http://127.0.0.1:{port}/YuboCoco/CoReader/releases/latest"),
+                &format!("http://127.0.0.1:{port}/YuboCoco/CoReader/releases/download"),
+            )
+            .unwrap();
+        assert_eq!(res["available"], true);
+        assert_eq!(res["version"], "0.2.6");
+        assert_eq!(res["assetName"], "CoReader-0.2.6-Setup-win-x64.exe");
+        assert_eq!(res["sha256"], hash);
+        assert_eq!(
+            res["downloadUrl"],
+            format!("http://127.0.0.1:{port}/YuboCoco/CoReader/releases/download/v0.2.6/CoReader-0.2.6-Setup-win-x64.exe")
         );
     }
 }

@@ -4,7 +4,7 @@
   --elr-empty-accent: #7a869d;
 }
 
-:where(:root[data-desktop-scheme="dark"], .elr-tone-navy, .elr-tone-ink, .elr-tone-forest, .elr-tone-plum, .elr-tone-ember, .elr-tone-prism-dark) {
+:where(:root[data-desktop-scheme="dark"], .elr-tone-slate, .elr-tone-navy, .elr-tone-ink, .elr-tone-forest, .elr-tone-plum, .elr-tone-ember, .elr-tone-prism-dark) {
   --elr-empty-accent: #9aa4b8;
 }
 

@@ -1,5 +1,5 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
-import { normalizeReadingTurn, readingAgentLimits } from '../reading-agent.mjs';
+import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { readingAgentLimits } from '../reading-agent.mjs';
 import { availableEfforts, effortLabels } from '../model-capabilities.mjs';
 import { EmptySkeleton, EmptyState } from './empty-state.jsx';
 import './agent-panel.css';
@@ -26,18 +26,18 @@ function SourceButton({ source, onJump, inline = false }) {
     : <span className="elr-agent-source-tag" title={source.text}>{label}{source.id ? ' · ' + source.id : ''}</span>;
 }
 
-function Answer({ turn, onJump, renderAnswer }) {
+const Answer = React.memo(function Answer({ turn, onJump, renderAnswer, visible }) {
   const cited = turn.sources.some((source) => source.cited);
   const shown = cited ? turn.sources.filter((source) => source.cited) : turn.sources;
-  const renderSource = (id, key) => {
+  const content = React.useMemo(() => visible ? renderAnswer(turn.text, (id, key) => {
     const source = turn.sources.find((item) => item.id === id && item.cited);
     return source ? <SourceButton key={key} source={source} onJump={onJump} inline /> : null;
-  };
+  }) : null, [visible, turn.text, turn.sources, onJump, renderAnswer]);
   return <section className="elr-agent-answer">
     <div className="elr-agent-meta">{turn.metadata?.modelName || turn.metadata?.model || 'Agent'}
       {turn.metadata?.reasoningEffort ? ' · ' + turn.metadata.reasoningEffort : ''}
       {turn.scope === 'paper' ? ' · 全文检索' : ' · 当前页'}</div>
-    <div className="elr-markdown">{renderAnswer(turn.text, renderSource)}</div>
+    <div className="elr-markdown">{content}</div>
     {shown.length > 0 && <details className="elr-agent-sources">
       <summary>{cited ? '回答引用' : '查阅的原文'} · {shown.length}</summary>
       {shown.map((source) => <div key={source.id} className="elr-agent-source">
@@ -48,7 +48,7 @@ function Answer({ turn, onJump, renderAnswer }) {
     {turn.scope === 'paper' && turn.indexedPages < turn.pageCount &&
       <div className="elr-agent-meta">已检索 {turn.indexedPages} / {turn.pageCount} 页</div>}
   </section>;
-}
+});
 
 function QuoteList({ quotes, onJump, onRemove }) {
   return <ul className="elr-agent-quotes" aria-label="引用选段">
@@ -116,22 +116,19 @@ function AgentModelMenu({ providers, model, entry, custom, onChange, onSettings 
   </>;
 }
 
-export function AgentPanel({ active, paper, page, ready, splitSideBySide, incoming, readPages, providers, defaultModel, services = api,
-  modelPreference, onModelChange, onModelSettings, onJump, renderAnswer }) {
-  const [turns, setTurns] = useState(null);
+export const AgentPanel = React.memo(function AgentPanel({ active, paper, page, ready, splitSideBySide, incoming, readPages, providers, defaultModel, services = api, session,
+  modelPreference, onModelChange, onModelSettings, onJump, renderAnswer, visible = true }) {
+  const { turns, pending, issue } = useSyncExternalStore(session.subscribe, session.snapshot);
   const [retryLoad, setRetryLoad] = useState(0);
   const [question, setQuestion] = useState('');
   const [scope, setScope] = useState('paper');
   const [quotes, setQuotes] = useState([]);
-  const [pending, setPending] = useState(null);
-  const [issue, setIssue] = useState('');
   const conversation = useRef(null);
   const questionInput = useRef(null);
   const splitHandle = useRef(null);
   const splitDrag = useRef(null);
   const feedId = useId();
   const follow = useRef(true);
-  const running = useRef(null);
   const lastIncoming = useRef(null);
   const findModel = (model) => providers?.find((provider) => provider.id === model?.provider)?.models
     .find((entry) => entry.id === model?.model);
@@ -176,15 +173,8 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
   }, [splitSideBySide]);
 
   useEffect(() => {
-    if (!active || turns !== null) return;
-    let alive = true;
-    services.agentHistory(paper).then((history) => {
-      if (alive) setTurns(history.filter((turn) => turn && typeof turn === 'object').map(normalizeReadingTurn));
-    }).catch((error) => {
-      if (alive) setIssue(error.message || '读取 Agent 对话失败。');
-    });
-    return () => { alive = false; };
-  }, [active, paper, retryLoad, turns, services]);
+    if (active) session.load(paper, services);
+  }, [active, paper, retryLoad, services, session]);
 
   useEffect(() => {
     if (!incoming || incoming.paper !== paper || lastIncoming.current === incoming) return;
@@ -200,65 +190,19 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
   }, [incoming, paper]);
 
   useEffect(() => {
-    const unsubscribe = services.onAgentProgress(({ request, phase, text }) => {
-      if (running.current?.id !== request || running.current.controller.signal.aborted) return;
-      setPending((previous) => previous?.id === request ? { ...previous, phase, text: text || previous.text } : previous);
-    });
-    return () => {
-      unsubscribe();
-      const job = running.current;
-      running.current = null;
-      if (job) {
-        job.controller.abort();
-        services.cancelJob(job.id).catch(() => {});
-      }
-    };
-  }, [paper, services]);
-
-  useEffect(() => {
     const feed = conversation.current;
     if (feed && active && follow.current) feed.scrollTop = feed.scrollHeight;
   }, [active, turns, pending]);
 
-  const stop = () => {
-    const job = running.current;
-    if (!job) return;
-    job.controller.abort();
-    setPending((previous) => ({ ...previous, phase: 'stopping' }));
-    services.cancelJob(job.id).catch(() => {});
-  };
+  const stop = () => session.stop();
 
-  async function ask(value, selectedScope) {
+  function ask(value, selectedScope) {
     const command = value.trim();
-    if (!canSend || !command || running.current) return;
-    const controller = new AbortController();
-    const job = { id: crypto.randomUUID(), controller };
-    running.current = job;
-    const attached = [...quotes];
+    if (!canSend || !command || session.snapshot().pending) return;
     setQuestion('');
     setQuotes([]);
-    setIssue('');
     follow.current = true;
-    setPending({ id: job.id, phase: 'indexing', question: command, text: '' });
-    try {
-      const source = await readPages(selectedScope, page, controller.signal);
-      controller.signal.throwIfAborted();
-      const response = await services.readerRequest('/agent', {
-        ...model, ...source, paper, request: job.id, page, scope: selectedScope, question: command, quotes: attached,
-      });
-      controller.signal.throwIfAborted();
-      if (!response.ok) throw new Error(response.error || 'Agent 问答失败。');
-      if (running.current !== job) return;
-      if (!response.turn) throw new Error('阅读助手未返回可展示的回答。');
-      setTurns((previous) => [...previous, normalizeReadingTurn(response.turn)]);
-    } catch (error) {
-      if (running.current === job && !controller.signal.aborted) setIssue(error.message || 'Agent 问答失败。');
-    } finally {
-      if (running.current === job) {
-        running.current = null;
-        setPending(null);
-      }
-    }
+    void session.ask({ paper, page, scope: selectedScope, question: command, quotes, model, readPages, services });
   }
 
   const send = (event) => { event.preventDefault(); ask(question, scope); };
@@ -278,7 +222,7 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
             <summary>提问选段 · {turn.quotes.length}</summary>
             <QuoteList quotes={turn.quotes} onJump={onJump} />
           </details>}
-          <Answer turn={turn} onJump={onJump} renderAnswer={renderAnswer} />
+          <Answer turn={turn} onJump={onJump} renderAnswer={renderAnswer} visible={visible} />
           {!pending && index === turns.length - 1 && turn.followups?.length > 0 &&
             <div className="elr-agent-followups" role="group" aria-label="建议追问">
               {turn.followups.map((followup) => <button key={followup} type="button" className="elr-btn"
@@ -292,7 +236,7 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
         </article>}
         {issue && turns === null ? (
           <EmptyState size="card" icon="alert" title="无法读取对话记录"
-            primaryAction={{ label: '重试', retry: true, onClick: () => { setIssue(''); setRetryLoad((attempt) => attempt + 1); } }} />
+            primaryAction={{ label: '重试', retry: true, onClick: () => setRetryLoad((attempt) => attempt + 1) }} />
         ) : <div className="elr-agent-error-slot">{issue && <div className="elr-agent-error" role="alert">{issue}</div>}</div>}
       </div>
       {pending && pending.phase !== 'stopping' && <span className="elr-card-beam" aria-hidden="true" />}
@@ -356,4 +300,4 @@ export function AgentPanel({ active, paper, page, ready, splitSideBySide, incomi
       </div>
     </form>
   </section>;
-}
+});

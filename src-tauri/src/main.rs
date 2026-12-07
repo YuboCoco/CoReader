@@ -3,7 +3,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use coreader_tauri_preview::{
     library::{Library, Paper},
-    local_inference::{display_model_dir, LocalInference},
+    local_inference::{display_directory, LocalInference, OfflineModelSource},
     marks::MarkInput,
     media::{list_album_images, list_ambient_audio, MediaServer},
     migration::migrate_electron_snapshot,
@@ -25,6 +25,7 @@ use tauri_plugin_dialog::DialogExt;
 struct Reader {
     library: Library,
     transition_ready: Option<PathBuf>,
+    verify_pdf_startup: bool,
     pdfium: Pdfium,
     pdfium_worker_experiment: bool,
     pdfium_advanced_settings: bool,
@@ -52,11 +53,16 @@ async fn reader_offline_models(reader: State<'_, Arc<Reader>>) -> Result<Value, 
     background(move || {
         let active = reader.downloading_model.lock().map_err(|_| "无法读取下载状态。")?;
         let dir = reader.local.model_dir();
-        Ok(json!({ "active": *active, "dir": dir.as_deref().map(display_model_dir), "isDefault": reader.local.is_default_model_dir(),
+        Ok(json!({ "active": *active, "dir": dir.as_deref().map(display_directory), "isDefault": reader.local.is_default_model_dir(),
             "models": coreader_tauri_preview::local_inference::OFFLINE_MODELS.iter().map(|model| {
-                let path = reader.local.model_path(model.id);
-                json!({"id": model.id, "name": model.name, "bytes": model.bytes, "installed": path.is_some(),
-                    "removable": path.is_some_and(|file| dir.as_deref() == file.parent())})
+                let source = reader.local.model_installation(model.id).map(|(_, source)| source);
+                let label = match source {
+                    Some(OfflineModelSource::Downloaded) => Some("downloaded"),
+                    Some(OfflineModelSource::Bundled) => Some("bundled"),
+                    None => None,
+                };
+                json!({"id": model.id, "name": model.name, "bytes": model.bytes, "installed": source.is_some(),
+                    "source": label, "removable": source == Some(OfflineModelSource::Downloaded)})
             }).collect::<Vec<_>>() }))
     }).await
 }
@@ -70,11 +76,13 @@ async fn reader_offline_model_download(app: tauri::AppHandle, reader: State<'_, 
         {
             let mut active = reader.downloading_model.lock().map_err(|_| "无法读取下载状态。")?;
             if active.is_some() { return Err("已有离线模型正在下载。".into()); }
-            if reader.local.model_path(model.id).is_some() { return Ok(()); }
+            if reader.local.model_installation(model.id).is_some_and(|(_, source)| source == OfflineModelSource::Downloaded) {
+                return Ok(());
+            }
             *active = Some(id);
         }
         let result = (|| {
-            let directory = reader.local.model_dir().ok_or("模型目录不可用。")?;
+            let directory = reader.local.writable_model_dir(model)?;
             let url = format!("{}/{}", reader.model_download_base, model.file);
             let mut throttle = ProgressThrottle::new(std::time::Duration::from_millis(100));
             reader.model_downloads.download_and_verify_with_progress(&url, &directory, model.file, model.sha256,
@@ -101,8 +109,8 @@ fn change_offline_model_dir(reader: &Reader, path: &Path) -> Result<(), String> 
     let active = reader.downloading_model.try_lock().map_err(|_| "离线模型正在操作，请稍候。")?;
     if active.is_some() { return Err("请等待当前模型下载完成或取消下载。".into()); }
     reader.local.set_model_dir_and_migrate(path, |location| {
-        let display_dir = display_model_dir(location);
-        if reader.local.default_model_dir().is_some_and(|path| display_model_dir(path) == display_dir) {
+        let display_dir = display_directory(location);
+        if reader.local.default_model_dir().is_some_and(|path| display_directory(path) == display_dir) {
             reader.library.remove_setting(OFFLINE_MODEL_DIR_SETTING)
         } else {
             reader.library.set_setting(OFFLINE_MODEL_DIR_SETTING, &json!(display_dir))
@@ -160,12 +168,14 @@ async fn reader_library(reader: State<'_, Arc<Reader>>) -> Result<Vec<Paper>, St
 }
 
 #[tauri::command]
-async fn reader_window_ready(reader: State<'_, Arc<Reader>>) -> Result<(), String> {
+async fn reader_window_ready(reader: State<'_, Arc<Reader>>, pdf_rendered: Option<bool>) -> Result<(), String> {
     let Some(path) = reader.transition_ready.clone() else { return Ok(()) };
+    if reader.verify_pdf_startup && pdf_rendered != Some(true) { return Ok(()); }
     let library = reader.library.clone();
+    let receipt = if reader.verify_pdf_startup { app_version() } else { "ready" };
     background(move || {
         library.paper_library()?;
-        std::fs::write(path, b"ready").map_err(|error| format!("无法确认升级后的论文库已启动：{error}"))
+        std::fs::write(path, receipt).map_err(|error| format!("无法确认升级后的论文库已启动：{error}"))
     }).await
 }
 
@@ -432,6 +442,7 @@ fn dispatch_phase1_rust(reader: &Reader, action: &str, data: &Value) -> Option<R
             "mediaOrigin": reader.media.origin(),
             "mediaAccess": reader.media.access_token,
             "backend": "rust",
+            "pdfiumSupported": cfg!(windows),
             "pdfiumWorkerExperiment": reader.pdfium_worker_experiment,
             "pdfiumAdvancedSettings": reader.pdfium_advanced_settings,
         }))),
@@ -690,11 +701,7 @@ fn dispatch_phase1_rust(reader: &Reader, action: &str, data: &Value) -> Option<R
                 .unwrap_or_default();
             let default_dir = reader.library.root().join("bing-saved");
             let is_default = saved.is_empty();
-            let path = if is_default {
-                default_dir.to_string_lossy().into_owned()
-            } else {
-                saved
-            };
+            let path = display_directory(if is_default { &default_dir } else { Path::new(&saved) });
             Some(Ok(json!({ "path": path, "isDefault": is_default })))
         }
         "bing-wallpaper-set-save-dir" => {
@@ -706,7 +713,7 @@ fn dispatch_phase1_rust(reader: &Reader, action: &str, data: &Value) -> Option<R
                 reader
                     .library
                     .set_setting("bing-wallpaper-save-dir", &json!(folder))
-                    .map(|_| json!({ "path": folder, "isDefault": false })),
+                    .map(|_| json!({ "path": display_directory(Path::new(folder)), "isDefault": false })),
             )
         }
         "bing-wallpaper-open-save-dir" => {
@@ -726,6 +733,10 @@ fn dispatch_phase1_rust(reader: &Reader, action: &str, data: &Value) -> Option<R
             #[cfg(windows)]
             {
                 let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            }
+            #[cfg(target_os = "macos")]
+            if let Err(error) = std::process::Command::new("open").arg(&dir).spawn() {
+                return Some(Err(format!("无法打开壁纸目录：{error}")));
             }
             Some(Ok(json!(true)))
         }
@@ -883,6 +894,11 @@ fn open_external_url(address: &str) -> Result<(), String> {
             .spawn()
             .map_err(|_| "无法打开系统浏览器。")?;
     }
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open")
+        .arg(parsed.as_str())
+        .spawn()
+        .map_err(|_| "无法打开系统浏览器。")?;
     Ok(())
 }
 
@@ -892,6 +908,12 @@ async fn reader_install_update(
     reader: State<'_, Arc<Reader>>,
     input: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if portable_directory().is_some() {
+        return Err("请从发布页下载新版便携 ZIP，解压后保留原来的 data 目录。".into());
+    }
+    if !cfg!(windows) {
+        return Err("请从发布页下载适用于本系统的更新包。".into());
+    }
     let reader_arc = reader.inner().clone();
     let app_handle = app.clone();
     background(move || {
@@ -1080,12 +1102,28 @@ fn reader_set_fullscreen(window: WebviewWindow, active: Option<bool>) -> Result<
     Ok(next)
 }
 
+fn portable_directory() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let executable = std::env::current_exe().ok()?;
+    let folder = executable.parent()?;
+    folder.join("portable-mode").is_file().then(|| folder.to_path_buf())
+}
+
 fn resolve_data_dir() -> (PathBuf, bool) {
     if let Some(dir) = std::env::var_os("COREADER_TAURI_PREVIEW_DIR") {
         return (PathBuf::from(dir), true);
     }
     if let Some(dir) = std::env::var_os("COREADER_DATA_DIR") {
         return (PathBuf::from(dir), false);
+    }
+    if let Some(dir) = portable_directory() {
+        return (dir.join("data"), false);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = std::env::var_os("HOME") {
+        return (PathBuf::from(dir).join("Library/Application Support/CoReader Rust"), false);
     }
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -1126,11 +1164,16 @@ fn main() {
     let webview_data = library.root().join("webview");
     let pdfium_worker_experiment = is_preview
         && std::env::var("COREADER_PDFIUM_WORKER_EXPERIMENT").is_ok_and(|value| value == "1");
+    let transition_ready = std::env::var_os("COREADER_TRANSITION_READY").map(PathBuf::from);
+    let verify_pdf_startup = (is_preview || (portable_directory().is_some() && root.join(".coreader-tauri-preview").is_file()))
+        && transition_ready.is_some()
+        && std::env::var("COREADER_VERIFY_PDF").as_deref() == Ok("1");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(Reader {
             library,
-            transition_ready: std::env::var_os("COREADER_TRANSITION_READY").map(PathBuf::from),
+            transition_ready,
+            verify_pdf_startup,
             pdfium: Pdfium::default(),
             pdfium_worker_experiment,
             pdfium_advanced_settings: cfg!(windows) || pdfium_worker_experiment,
@@ -1150,7 +1193,7 @@ fn main() {
             } else { None }.unwrap_or_else(|| "https://github.com/YuboCoco/CoReader/releases/download/offline-models-v1".into()).trim_end_matches('/').to_owned(),
         }))
         .setup(move |app| {
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("CoReader")
                 .inner_size(1280.0, 900.0)
                 .min_inner_size(640.0, 560.0)
@@ -1161,8 +1204,11 @@ fn main() {
                         ("tauri", Some("localhost"), None)
                             | ("http", Some("tauri.localhost"), None)
                     )
-                })
-                .build()?;
+                });
+            if verify_pdf_startup {
+                builder = builder.initialization_script(include_str!("../../scripts/verify-packaged-pdf.js"));
+            }
+            let window = builder.build()?;
             let target = window.clone();
             window.on_webview_event(move |event| {
                 if let WebviewEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event {

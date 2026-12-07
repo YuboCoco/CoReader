@@ -944,6 +944,20 @@ impl ModelCenter {
         cancel: Option<&AtomicBool>,
         max_tokens: Option<u32>,
     ) -> Result<CompletionResult, String> {
+        self.complete_with_progress(sel, key, system, user_content, image_data_url, cancel, max_tokens, |_| {})
+    }
+
+    pub(crate) fn complete_with_progress(
+        &self,
+        sel: &ModelSelection,
+        key: &str,
+        system: &str,
+        user_content: &Value,
+        image_data_url: Option<&str>,
+        cancel: Option<&AtomicBool>,
+        max_tokens: Option<u32>,
+        progress: impl FnMut(&str),
+    ) -> Result<CompletionResult, String> {
         if sel.provider == "workbuddy" {
             return codebuddy::complete(&self.library.root().join("codebuddy-work"), sel, system, user_content, image_data_url, cancel);
         }
@@ -956,7 +970,7 @@ impl ModelCenter {
         if sel.provider == "chatgpt" {
             return self.complete_chatgpt(sel, key, system, user_content, image_data_url, cancel);
         }
-        self.complete_openai_compatible(sel, key, system, user_content, image_data_url, cancel, max_tokens)
+        self.complete_openai_compatible(sel, key, system, user_content, image_data_url, cancel, max_tokens, progress)
     }
 
     fn complete_openai_compatible(
@@ -968,6 +982,7 @@ impl ModelCenter {
         image_data_url: Option<&str>,
         cancel: Option<&AtomicBool>,
         max_tokens: Option<u32>,
+        mut progress: impl FnMut(&str),
     ) -> Result<CompletionResult, String> {
         let ep = sel.endpoint.trim_end_matches('/');
         let url = if ep.ends_with("/chat/completions") {
@@ -1015,23 +1030,18 @@ impl ModelCenter {
         let mut raw_buf = Vec::new();
         let mut text_out = String::new();
         let mut actual_model = sel.model.clone();
-        let mut sse_line_buf = String::new();
+        let mut sse_line_buf = Vec::new();
         let mut is_sse = false;
 
         let resp = http_client::send_stream(&req, |chunk| {
             raw_buf.extend_from_slice(chunk);
-            if let Ok(s) = std::str::from_utf8(chunk) {
-                sse_line_buf.push_str(s);
-                while let Some(pos) = sse_line_buf.find('\n') {
-                    let line = sse_line_buf[..pos].trim_end_matches('\r').to_string();
-                    sse_line_buf.drain(..=pos);
-                    if let Some(data) = line.strip_prefix("data:") {
+            sse_line_buf.extend_from_slice(chunk);
+            let end = sse_line_buf.iter().rposition(|byte| *byte == b'\n');
+            if let Some(end) = end {
+                for line in sse_line_buf[..end].split(|byte| *byte == b'\n') {
+                    if let Some(data) = line.strip_prefix(b"data:") {
                         is_sse = true;
-                        let data = data.trim();
-                        if data == "[DONE]" || data.is_empty() {
-                            continue;
-                        }
-                        if let Ok(ev) = serde_json::from_str::<Value>(data) {
+                        if let Ok(ev) = serde_json::from_slice::<Value>(data) {
                             if let Some(m) = ev.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                                 actual_model = m.to_string();
                             }
@@ -1040,10 +1050,12 @@ impl ModelCenter {
                                 .and_then(Value::as_str)
                             {
                                 text_out.push_str(delta);
+                                progress(&text_out);
                             }
                         }
                     }
                 }
+                sse_line_buf.drain(..=end);
             }
             Ok(())
         })?;

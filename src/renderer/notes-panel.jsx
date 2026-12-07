@@ -7,7 +7,7 @@ const NoteEditor = lazy(() => import('./note-editor.jsx'));
 const noteViews = new Map();
 const electronNotes = window.reader && electronNotesDesktop(window.reader);
 
-export function NotesPanel({ notes = electronNotes, paper = null, page, visible = true, globalOnly = false, onSource }) {
+export const NotesPanel = React.memo(function NotesPanel({ notes = electronNotes, paper = null, page, visible = true, globalOnly = false, onSource }) {
   const viewKey = globalOnly ? 'library' : paper || 'reader';
   const [view] = useState(() => {
     if (!noteViews.has(viewKey)) noteViews.set(viewKey, {
@@ -153,4 +153,4 @@ export function NotesPanel({ notes = electronNotes, paper = null, page, visible 
         </div>}
     </div>
   </div>;
-}
+});

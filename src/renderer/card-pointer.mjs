@@ -1,6 +1,7 @@
+import { motionTiming } from './surface-motion.js';
 import { CARD_CAPSULE_HEIGHT, CARD_CAPSULE_WIDTH, CARD_HOLD_DELAY } from './card-workspace.mjs';
 
-export const cardMotion = { duration: 160, easing: 'cubic-bezier(.23, 1, .32, 1)' };
+export const cardMotion = () => motionTiming('sm', 'response');
 export const reducedCardMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 export function trackCardPointer(event, { start, move, finish, cancel, hold = false, captureNode }) {
@@ -82,7 +83,7 @@ export function mountCardCapsule(rect, title, vertical, point) {
     animation?.cancel();
     shell.style.clipPath = to;
     node.dataset.vertical = String(upright);
-    if (!reducedCardMotion()) animation = shell.animate([{ clipPath: from }, { clipPath: to }], cardMotion);
+    if (!reducedCardMotion()) animation = shell.animate([{ clipPath: from }, { clipPath: to }], cardMotion());
     last = upright;
   }
   place(point, vertical);
@@ -99,5 +100,19 @@ export function animateCardPosition(node, rect, { size = true, bottom = false } 
   // Let the card reflow to its target width before moving it into place.
   if (Math.abs(dx) + Math.abs(dy) + Math.abs(sy - 1) < .5) return;
   node.animate([{ transform: `translate(${dx}px, ${dy}px) scaleY(${sy})`, transformOrigin: bottom ? 'bottom left' : 'top left' },
-    { transform: 'none', transformOrigin: bottom ? 'bottom left' : 'top left' }], cardMotion);
+    { transform: 'none', transformOrigin: bottom ? 'bottom left' : 'top left' }], cardMotion());
+}
+
+export function rectContains(rect, x, y) {
+  return Boolean(rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom);
+}
+
+export function cardMergeHit(cards, x, y, dragged, ownStack) {
+  for (const { anchor, rect, clip } of cards) {
+    if (anchor === dragged || anchor === ownStack || (clip && !rectContains(clip, x, y))
+      || !rectContains(rect, x, y)) continue;
+    const edge = Math.min(22, rect.height * .24);
+    if (y >= rect.top + edge && y <= rect.bottom - edge) return anchor;
+  }
+  return null;
 }

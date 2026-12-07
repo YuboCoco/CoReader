@@ -880,6 +880,9 @@ export function PaperLibrary({
     onDrop={(event) => { if (event.dataTransfer.types.includes('Files')) acceptDrop(event, active?.id || null); }}
     onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDrop(null); }}
     onDragEnd={() => setDrop(null)}>
+    {tone?.trim() === 'elr-tone-prism-dark' && <div className="polar-night__backdrop" aria-hidden="true">
+      {[1, 2, 3].map((band) => <span key={band} className={'polar-night__band is-' + band} />)}
+    </div>}
     {tone?.trim() === 'elr-tone-prism-light' && <div className="elr-sunlit-aura" aria-hidden="true">
       {[1, 2, 3].map((id) => <span key={id} className={'elr-sunlit-aura-orb is-' + id} />)}
     </div>}

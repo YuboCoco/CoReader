@@ -479,7 +479,7 @@ html:root .elr-notes-format-group button:not(.elr-notes-popover *, .elr-notes-pi
 .elr-note-image > [role="status"] { display: inline-block; padding: .45em .65em; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }
 .elr-research-image { aspect-ratio: 16 / 10; overflow: hidden; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }
 .elr-research-image img { display: block; inline-size: 100%; block-size: 100%; object-fit: contain; opacity: 0; }
-.elr-research-image img[data-loaded] { opacity: 1; transition: opacity var(--duration-sm, 210ms) ease-out; }
+.elr-research-image img[data-loaded] { opacity: 1; transition: opacity var(--duration-sm) var(--ease-out); }
 @media (prefers-reduced-motion: reduce) { .elr-research-image img[data-loaded] { transition: none; } }
 .elr-notes-issue-slot, .elr-notes-editor-issue-slot { min-block-size: 1.4em; max-block-size: 3.2em; overflow: auto; }
 .elr-notes-issue-slot:empty, .elr-notes-editor-issue-slot:empty { display: none; }

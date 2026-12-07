@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
+import { createAgentSession } from '../../src/renderer/agent-session.mjs';
 import { AgentPanel } from '../../src/renderer/agent-panel.jsx';
 import { readingAgentLimits } from '../../src/reading-agent.mjs';
 import { mediaCrop } from '../../src/renderer/pdf-media.mjs';
@@ -295,6 +296,8 @@ function RecentCard({ services, active, paper, onOpen, onJump }) {
 
 export function PreviewCardContent({ type, active, services, paper, page, total, pdfJob, reading,
   selection, incoming, config, history, refresh, onJump, onOpen, onSettings }) {
+  const agentSession = useMemo(createAgentSession, [paper]);
+  useEffect(() => () => agentSession.close(), [agentSession]);
   const agentQuote = useMemo(() => selection?.kind === 'agent' ? { paper, quotes: [{ page: selection.page, text: selection.text }] } : null,
     [paper, selection]);
   const [agentModel, setAgentModel] = useState(null);
@@ -308,7 +311,7 @@ export function PreviewCardContent({ type, active, services, paper, page, total,
   if (type === 'clock') return <ClockPreviewCard active={active} />;
   if (type === 'agent') {
     const online = config?.online;
-    return <AgentPanel active={active} paper={paper} page={page} ready={Boolean(total)} services={services.agent}
+    return <AgentPanel session={agentSession} active={active} paper={paper} page={page} ready={Boolean(total)} services={services.agent}
       providers={online ? [{ id: 'compatible', name: '兼容 API', models: [{ id: online.model, name: online.label }] }] : []}
       defaultModel={online ? { provider: 'compatible', model: online.model, reasoningEffort: online.effort } : null}
       modelPreference={agentModel}

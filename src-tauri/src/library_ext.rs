@@ -18,6 +18,23 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn format_utc_iso_ms(ms: u64) -> String {
+    // Gregorian civil-from-days, with March as the first month of each year.
+    let days = (ms / 86_400_000) as i64 + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = march_month + if march_month < 10 { 3 } else { -9 };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    let year = if year <= 9_999 { format!("{year:04}") } else { format!("+{year:06}") };
+    let (hours, minutes, seconds) = (ms / 3_600_000 % 24, ms / 60_000 % 60, ms / 1000 % 60);
+    let millis = ms % 1000;
+    format!("{year}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z")
+}
+
 fn trim_chars(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
@@ -1048,7 +1065,7 @@ impl Library {
             cov.insert("failedChunks".into(), summary["failedChunks"].clone());
             cov.insert("notes".into(), json!(summary["mode"].as_str() == Some("notes")));
             result_obj.insert("summaryCoverage".into(), Value::Object(cov));
-            result_obj.insert("summaryMeta".into(), legacy_metadata(summary.get("metadata")));
+            result_obj.insert("summaryMeta".into(), legacy_metadata(summary.get("metadata").or(Some(summary))));
             result_obj.insert(
                 "summaryDetail".into(),
                 json!({
@@ -1073,10 +1090,12 @@ impl Library {
             .unwrap_or_default()
             .into_iter()
             .map(|mut item| {
-                let meta = legacy_metadata(item.get("metadata"));
+                let meta = legacy_metadata(item.get("metadata").or(Some(&item)));
                 if let (Some(obj), Some(meta_obj)) = (item.as_object_mut(), meta.as_object()) {
                     for (k, v) in meta_obj {
-                        obj.insert(k.clone(), v.clone());
+                        if !v.is_null() && v.as_str() != Some("") {
+                            obj.insert(k.clone(), v.clone());
+                        }
                     }
                 }
                 item
@@ -1293,14 +1312,21 @@ fn legacy_metadata(value: Option<&Value>) -> Value {
         .or_else(|| v.get("modelId").and_then(Value::as_str).filter(|s| !s.is_empty()))
         .or_else(|| v.get("model").and_then(Value::as_str))
         .unwrap_or("");
-    let effort = v.get("effort").and_then(Value::as_str).unwrap_or("default");
+    let effort = v.get("reasoningEffort").or_else(|| v.get("effort")).and_then(Value::as_str).unwrap_or("default");
+    let time = ["generatedAt", "finishedAt"].into_iter().filter_map(|key| v.get(key)).find_map(|value| {
+        let millis = value.as_u64().or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()));
+        if let Some(ms) = millis.filter(|ms| *ms <= 8_640_000_000_000_000) {
+            return Some(format_utc_iso_ms(ms));
+        }
+        value.as_str().filter(|text| text.as_bytes().get(4) == Some(&b'-')).map(str::to_owned)
+    });
     json!({
         "provider": v.get("provider").cloned().unwrap_or(Value::Null),
         "model": model,
-        "modelName": v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(model),
+        "modelName": v.get("modelName").or_else(|| v.get("model")).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(model),
         "reasoningEffort": if effort == "default" { "" } else { effort },
-        "followDefault": effort == "default",
-        "generatedAt": v.get("finishedAt").cloned().unwrap_or(Value::Null),
+        "followDefault": v.get("followDefault").and_then(Value::as_bool).unwrap_or(effort == "default"),
+        "generatedAt": time,
     })
 }
 
@@ -1310,6 +1336,20 @@ mod tests {
     use crate::media::MediaServer;
     use std::io::{Read, Write};
     use std::net::TcpStream;
+
+    #[test]
+    fn formats_utc_milliseconds_and_legacy_generation_metadata() {
+        for (ms, expected) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (1_709_164_800_999, "2024-02-29T00:00:00.999Z"),
+            (1_796_627_854_123, "2026-12-07T07:17:34.123Z"),
+        ] {
+            assert_eq!(format_utc_iso_ms(ms), expected);
+            for metadata in [json!({"generatedAt": ms.to_string()}), json!({"finishedAt": ms})] {
+                assert_eq!(legacy_metadata(Some(&metadata))["generatedAt"], expected);
+            }
+        }
+    }
 
     struct TempDir(std::path::PathBuf);
     impl TempDir {

@@ -1,57 +1,74 @@
-.polar-night {
-  position: relative;
-  isolation: isolate;
-  background-color: #18181a;
-  color: #eef2fa;
-}
 
+.polar-night { isolation: isolate; background-color: #0b1321; color: #eef2fa; }
+.pl-home:has(> .polar-night__backdrop) { isolation: isolate; }
 .polar-night__backdrop {
   position: absolute;
   inset: 0;
   z-index: -1;
   overflow: hidden;
   pointer-events: none;
-  background: #18181a;
+  background: radial-gradient(ellipse at 54% 2%, #14243e, transparent 65%), #0b1321;
 }
-
-.polar-night__backdrop::before,
-.polar-night__backdrop::after {
+.pl-home > .polar-night__backdrop { position: fixed; }
+.polar-night__band {
+  position: absolute;
+  left: -30%;
+  width: 160%;
+  transform: var(--aurora-rest);
+  animation: aurora-drift var(--aurora-period) var(--ease-in-out) var(--aurora-phase) infinite;
+  will-change: transform;
+}
+.polar-night__band::before {
   content: '';
   position: absolute;
   inset: 0;
+  filter: blur(35px);
+  mask-image: linear-gradient(180deg, transparent, rgb(0 0 0 / .4) 23%, #000 45%, #000 55%, rgb(0 0 0 / .42) 77%, transparent);
+  background:
+    radial-gradient(ellipse 39% 38% at var(--aurora-crest) 45%, var(--aurora-light), transparent 96%),
+    linear-gradient(91deg, transparent 12%, var(--aurora-colors), transparent 88%);
 }
-
-.polar-night__backdrop::before {
-  /* Extend past the clipping edge so the arc can breathe without exposing a seam. */
-  inset: -2%;
-  background: radial-gradient(ellipse 127% 86% at 108% 122% in oklab,
-    #67849a 14%, #4c6b8c 31%, #365e96 43%, #284b85 52%,
-    #1e3a64 61%, #17253d 72%, #18181a00 95%);
-  transform-origin: right bottom;
-  opacity: .94;
-  animation: polar-night-breathe 10s ease-in-out -2s infinite;
+.polar-night__band.is-1 {
+  top: 9%;
+  height: clamp(145px, 38%, 420px);
+  --aurora-period: 17000ms;
+  --aurora-phase: -2s;
+  --aurora-rest: translate3d(-2%, 0, 0) skewY(-7deg) scaleX(1);
+  --aurora-from: translate3d(-12%, 0, 0) skewY(-9deg) scaleX(.94);
+  --aurora-to: translate3d(11%, 0, 0) skewY(-4deg) scaleX(1.12);
+  --aurora-crest: 51%;
+  --aurora-light: rgb(115 233 184 / .72);
+  --aurora-colors: #143b5c 24%, #166c79 41%, #319582 52%, #2489a0 62%, #264276 76%;
 }
-
-.polar-night__backdrop::after {
-  /* Two-tone grain with baked-in low alpha stays fixed above both gradients. */
-  background-image:
-    url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQMAAACQp+OdAAAABlBMVEUAAAD///+l2Z/dAAAAAnRSTlMHAU7Va2kAAAJLSURBVHicAUACv/0AY3qgfuHq8j0AxzltDaZ4FoAABRI6p07en3gAnHBjAAvmyCUAIT2tIrxws4UA2iEjYzYXe8MAef1ibPlmQ/EAH71hY718mZAAZ/PRmPCMiNMAkDQ/FNGq/3IASCc1+d40TrAAShDY1YN+EKQAV03XMTk8Jp8AVmlIOw0yNKcADHk9GiQ3v8IAi9IWIM+EfL4Axrq79Hc/MokAybuu7Qt9FKcAHuDtPA+PPrcAeLZ+IzgEfAEATUtUOL3MOvAAYyMgxktL+/8AvUIzdV//IOUAQG2Jb/ZDd/gA9B8eBIe6AOQAIW6Q8Ub9/QIARwUqF55f2YAAeGmDCnNn0oIAnAsD48D0nTMAdPGfWBqOAicAeFG260UQbUoArf6QZsHh5r8AjJ2fMOjkGtwAKLdA1+N4LMsAjAGWNCZRyzIAqwoYFD8DrS4AElhX1ntN2iAAxu7yT+Iy4S8AIXp5BCNlWcMAJxmlFD9OL3MAqeZdIgfFHb8AHrPQLhIKMzsAZmZH532kO70AGUO94FsCFEwAEJbV5AUjVxAAinvq2nBmUSIAx3q9V2bt22oAgTcHQDVoYuMAVDNVk4mZFUMAPXdQfuksQmwAT2POSEqZOlcAGlYfefm1q8kALmzMBMuZPlAADRlMHk0yULAAt2jXdsuyTmAAh3Ogo/M0gYoAWeEhP3wQLS0ArNwW+6zIEOoAEiQY9iG16wEAssDTeCulhhcADLPIv2FnJ1sAlz7n/iFgYWcAaruoi5KnOnkAnepwXiqdaIaOUerbj0EJWwAAAABJRU5ErkJggg=="),
-    radial-gradient(ellipse 43% 43% at 104% 113% in oklab,
-      #b45528 22%, #aa5e34 32%, #ad7945 38%, #a58b63 43%,
-      #6f7e88 53%, #52698799 67%, #52698700 94%);
+.polar-night__band.is-2 {
+  top: 25%;
+  height: clamp(130px, 33%, 360px);
+  --aurora-period: 20000ms;
+  --aurora-phase: -8s;
+  --aurora-rest: translate3d(5%, 0, 0) skewY(4deg) scaleX(1);
+  --aurora-from: translate3d(14%, 0, 0) skewY(7deg) scaleX(1.13);
+  --aurora-to: translate3d(-10%, 0, 0) skewY(2deg) scaleX(.94);
+  --aurora-crest: 62%;
+  --aurora-light: rgb(135 160 243 / .64);
+  --aurora-colors: #162f58 25%, #234677 41%, #405895 56%, #5860a8 65%, #493976 77%;
 }
-
-@keyframes polar-night-breathe {
-  0%, 100% {
-    transform: none;
-    opacity: .52;
-  }
-  50% {
-    transform: translate(-.7%, -1.8%) scaleX(1.012);
-    opacity: 1;
-  }
+.polar-night__band.is-3 {
+  top: 45%;
+  height: clamp(115px, 29%, 300px);
+  opacity: .75;
+  --aurora-period: 23000ms;
+  --aurora-phase: -16s;
+  --aurora-rest: translate3d(-6%, 0, 0) skewY(-3deg) scaleX(1);
+  --aurora-from: translate3d(-13%, 0, 0) skewY(-1deg) scaleX(1.08);
+  --aurora-to: translate3d(5%, 0, 0) skewY(-6deg) scaleX(.98);
+  --aurora-crest: 39%;
+  --aurora-light: rgb(134 123 196 / .52);
+  --aurora-colors: #172c49 22%, #3a3b70 35%, #54436f 47%, #2d4a77 61%, #1c586b 73%;
 }
-
+@keyframes aurora-drift {
+  0%, 100% { transform: var(--aurora-from); }
+  50% { transform: var(--aurora-to); }
+}
 @media (prefers-reduced-motion: reduce) {
-  .polar-night__backdrop::before { animation: none; }
+  .polar-night__band { animation: none; will-change: auto; }
 }

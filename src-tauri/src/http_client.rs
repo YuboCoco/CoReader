@@ -286,17 +286,29 @@ mod winhttp_impl {
 
         on_headers(status as u16, &headers);
 
+        let event_stream = headers.get("content-type").is_some_and(|value|
+            value.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream")));
         let mut buf = vec![0u8; 16384];
         loop {
             if req.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 return Err("请求已取消。".into());
             }
+            let capacity = if event_stream {
+                let mut available = 0;
+                // A full-buffer read can defer the first event until the provider closes the stream.
+                if unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } == 0 {
+                    return Err("读取流式响应失败。".into());
+                }
+                available.clamp(1, buf.len() as u32)
+            } else {
+                buf.len() as u32
+            };
             let mut read_len: u32 = 0;
             let ok = unsafe {
                 WinHttpReadData(
                     request.0,
                     buf.as_mut_ptr() as *mut c_void,
-                    buf.len() as u32,
+                    capacity,
                     &mut read_len,
                 )
             };
@@ -317,6 +329,82 @@ mod winhttp_impl {
     }
 }
 
+#[cfg(any(not(windows), test))]
+mod portable_http {
+    use super::*;
+    use reqwest::{
+        blocking::Client,
+        header::{HeaderMap, HeaderName, HeaderValue},
+        redirect::Policy,
+        Method,
+    };
+    use std::io::Read;
+
+    pub fn send<F, H>(
+        req: &HttpRequest<'_>,
+        mut on_headers: H,
+        mut on_chunk: F,
+    ) -> Result<HttpResponse, String>
+    where
+        H: FnMut(u16, &HashMap<String, String>),
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        let check_cancel = || {
+            if req.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                Err("CANCELED".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel()?;
+        let url = Url::parse(req.url).map_err(|_| "无效的网络地址。")?;
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+            return Err("无效的网络地址。".into());
+        }
+        let host = url.host_str().ok_or("无效的网络地址。")?.to_owned();
+        let method = Method::from_bytes(req.method.as_bytes()).map_err(|_| "不支持的网络请求方法。")?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in &req.headers {
+            headers.append(
+                HeaderName::from_bytes(name.as_bytes()).map_err(|_| "网络请求头名称无效。")?,
+                HeaderValue::from_str(value).map_err(|_| "网络请求头内容无效。")?,
+            );
+        }
+        let redirect = if req.follow_redirects { Policy::limited(10) } else { Policy::none() };
+        let client = Client::builder()
+            .redirect(redirect)
+            .timeout(req.timeout)
+            .build()
+            .map_err(|_| "无法初始化网络连接。")?;
+        let mut request = client.request(method, url).headers(headers);
+        if let Some(body) = req.body {
+            request = request.body(body.to_vec());
+        }
+        let mut response = request.send().map_err(|error| {
+            if error.is_timeout() {
+                format!("网络请求超时（{host}）。")
+            } else {
+                format!("网络请求发送失败（{host}）。")
+            }
+        })?;
+        check_cancel()?;
+        let status = response.status().as_u16();
+        let headers = response.headers().iter().filter_map(|(key, value)| {
+            value.to_str().ok().map(|value| (key.as_str().to_owned(), value.to_owned()))
+        }).collect();
+        on_headers(status, &headers);
+        let mut buffer = [0u8; 32 * 1024];
+        loop {
+            check_cancel()?;
+            let count = response.read(&mut buffer).map_err(|_| format!("读取网络响应失败（{host}）。"))?;
+            if count == 0 { break; }
+            check_cancel()?;
+            on_chunk(&buffer[..count])?;
+        }
+        Ok(HttpResponse { status, headers, body: Vec::new() })
+    }
+}
+
 pub fn send_stream_with_headers<F, H>(
     req: &HttpRequest<'_>,
     on_headers: H,
@@ -332,8 +420,7 @@ where
     }
     #[cfg(not(windows))]
     {
-        let _ = (req, on_headers, on_chunk);
-        Err("当前平台未实现 WinHTTP。".into())
+        portable_http::send(req, on_headers, on_chunk)
     }
 }
 
@@ -355,4 +442,64 @@ pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
     })?;
     resp.body = body;
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn portable_http_follows_redirects_and_streams_body_after_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in [302, 200] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let route = if status == 302 { "/first" } else { "/stream" };
+                assert!(first.starts_with(&format!("POST {route} ")));
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                }
+                let mut body = [0; 2];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"{}");
+                if status == 302 {
+                    socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Coreader-Check: ok\r\nConnection: close\r\n\r\nhello").unwrap();
+                }
+            }
+        });
+        let url = format!("{base}/first");
+        let req = HttpRequest::post_json(&url, b"{}");
+        let headers_seen = std::cell::Cell::new(false);
+        let mut data = Vec::new();
+        let response = portable_http::send(&req, |status, headers| {
+            assert_eq!(status, 200);
+            assert_eq!(headers["x-coreader-check"], "ok");
+            headers_seen.set(true);
+        }, |chunk| {
+            assert!(headers_seen.get());
+            data.extend_from_slice(chunk);
+            Ok(())
+        }).unwrap();
+        assert_eq!(response.header("X-Coreader-Check"), Some("ok"));
+        assert_eq!(data, b"hello");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn portable_http_respects_cancellation_before_connecting() {
+        let canceled = AtomicBool::new(true);
+        let mut req = HttpRequest::get("http://127.0.0.1:1/never");
+        req.cancel = Some(&canceled);
+        assert_eq!(portable_http::send(&req, |_, _| unreachable!(), |_| unreachable!()).unwrap_err(), "CANCELED");
+    }
 }

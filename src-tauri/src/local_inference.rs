@@ -24,6 +24,12 @@ pub struct OfflineModel {
     pub sha256: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfflineModelSource {
+    Downloaded,
+    Bundled,
+}
+
 pub const OFFLINE_MODELS: &[OfflineModel] = &[
     OfflineModel { id: "haidass-translate-143m", name: "Haidass-Translate-143M",
         file: "haidass-translate-143m-q8_0.gguf", bytes: 188_214_496,
@@ -33,7 +39,7 @@ pub const OFFLINE_MODELS: &[OfflineModel] = &[
         sha256: "dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699" },
 ];
 
-pub fn display_model_dir(path: &Path) -> String {
+pub fn display_directory(path: &Path) -> String {
     let value = path.to_string_lossy();
     if let Some(rest) = value.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
@@ -59,6 +65,24 @@ fn translation_dirs<'a>(exe: Option<&'a Path>, cwd: Option<&'a Path>) -> impl It
         .filter_map(std::env::var_os).map(PathBuf::from)
         .chain(exe.into_iter().flat_map(|dir| ["runtime/translation", "resources/runtime/translation", "runtime/haidass", "resources/runtime/haidass"].map(|path| dir.join(path))))
         .chain(cwd.into_iter().flat_map(|dir| ["release/runtime/translation", "release/runtime/haidass"].map(|path| dir.join(path))))
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right || left.canonicalize().ok().zip(right.canonicalize().ok()).is_some_and(|(left, right)| left == right)
+}
+
+fn find_model_installation(
+    model: &OfflineModel,
+    managed_dir: Option<&Path>,
+    bundled_dir: Option<&Path>,
+) -> Option<(PathBuf, OfflineModelSource)> {
+    let bundled = bundled_dir.map(|dir| dir.join(model.file)).filter(|path| path.is_file());
+    let managed = managed_dir.map(|dir| dir.join(model.file)).filter(|path| {
+        path.metadata().is_ok_and(|info| info.is_file() && info.len() == model.bytes)
+            && !bundled.as_ref().is_some_and(|fallback| same_path(path, fallback))
+    });
+    managed.map(|path| (path, OfflineModelSource::Downloaded))
+        .or_else(|| bundled.map(|path| (path, OfflineModelSource::Bundled)))
 }
 
 fn verify_model(path: &Path, model: &OfflineModel) -> io::Result<()> {
@@ -240,7 +264,7 @@ impl LocalInference {
         let source = current.as_deref().ok_or("模型目录不可用。")?;
         if source == target { return persist(target); }
         fs::create_dir_all(target).map_err(|e| format!("无法创建模型目录：{e}"))?;
-        if source.canonicalize().ok().zip(target.canonicalize().ok()).is_some_and(|(a,b)| a == b) {
+        if same_path(source, target) {
             persist(target)?;
             *current = Some(target.to_path_buf());
             return Ok(());
@@ -258,19 +282,29 @@ impl LocalInference {
     pub fn delete_model(&self, id: &str) -> Result<(), String> {
         let model = OFFLINE_MODELS.iter().find(|model| model.id == id).ok_or("不支持的离线翻译模型。")?;
         let mut engines = self.engines.lock().map_err(|_| "无法锁定离线翻译引擎。")?;
-        let dir = self.model_dir().ok_or("模型目录不可用。")?;
-        engines.clear();
+        let dir = self.writable_model_dir(model)?;
+        engines.remove(id);
         delete_model_files(&dir, model)
     }
 
-    pub fn model_path(&self, id: &str) -> Option<PathBuf> {
-        let model = OFFLINE_MODELS.iter().find(|model| model.id == id)?;
-        if let Some(path) = self.model_dir().map(|dir| dir.join(model.file)) {
-            if path.metadata().is_ok_and(|info| info.is_file() && info.len() == model.bytes) {
-                return Some(path);
+    pub fn writable_model_dir(&self, model: &OfflineModel) -> Result<PathBuf, String> {
+        let dir = self.model_dir().ok_or("模型目录不可用。")?;
+        if let Some(bundle) = resolve_translation_dir() {
+            let bundled = bundle.join(model.file);
+            if same_path(&dir, &bundle) || (bundled.is_file() && same_path(&dir.join(model.file), &bundled)) {
+                return Err("此模型随应用提供，请在其他模型目录管理下载的副本。".into());
             }
         }
-        resolve_translation_dir().map(|dir| dir.join(model.file)).filter(|path| path.is_file())
+        Ok(dir)
+    }
+
+    pub fn model_installation(&self, id: &str) -> Option<(PathBuf, OfflineModelSource)> {
+        let model = OFFLINE_MODELS.iter().find(|model| model.id == id)?;
+        find_model_installation(model, self.model_dir().as_deref(), resolve_translation_dir().as_deref())
+    }
+
+    pub fn model_path(&self, id: &str) -> Option<PathBuf> {
+        self.model_installation(id).map(|(path, _)| path)
     }
     pub fn shutdown(&self) {
         if let Ok(mut map) = self.engines.lock() {
@@ -875,11 +909,13 @@ mod tests {
     fn displays_windows_drive_and_unc_paths_without_verbatim_prefix() {
         for (input, expected) in [
             (r"\\?\D:\论文 模型", r"D:\论文 模型"),
+            (r"\\?\D:\阅读资料\壁纸", r"D:\阅读资料\壁纸"),
+            (r"\\?\UNC\server\共享\壁纸", r"\\server\共享\壁纸"),
             (r"\\?\unc\server\share\models", r"\\server\share\models"),
             (r"\\?\Volume{abc}\models", r"\\?\Volume{abc}\models"),
             ("/tmp/models", "/tmp/models"),
         ] {
-            assert_eq!(display_model_dir(Path::new(input)), expected);
+            assert_eq!(display_directory(Path::new(input)), expected);
         }
     }
 
@@ -893,6 +929,34 @@ mod tests {
             exe.join("runtime/haidass"), exe.join("resources/runtime/haidass"),
             cwd.join("release/runtime/translation"), cwd.join("release/runtime/haidass"),
         ]));
+    }
+
+    #[test]
+    fn a_downloaded_model_takes_precedence_and_can_be_removed_without_removing_the_bundle() {
+        let root = std::env::temp_dir().join(format!("coreader-model-source-{}", random_hex(8).unwrap()));
+        let bundled = root.join("bundled");
+        let managed = root.join("downloaded");
+        fs::create_dir_all(&bundled).unwrap();
+        fs::create_dir_all(&managed).unwrap();
+        let model = OfflineModel { id: "fixture", name: "Fixture", file: "fixture.gguf", bytes: 4, sha256: "" };
+        let fallback = bundled.join(model.file);
+        let download = managed.join(model.file);
+        let installation = || find_model_installation(&model, Some(&managed), Some(&bundled));
+
+        assert_eq!(installation(), None);
+        fs::write(&fallback, b"test").unwrap();
+        assert_eq!(find_model_installation(&model, Some(&bundled), Some(&bundled)),
+            Some((fallback.clone(), OfflineModelSource::Bundled)));
+        assert_eq!(installation(), Some((fallback.clone(), OfflineModelSource::Bundled)));
+        fs::write(&download, b"te").unwrap();
+        assert_eq!(installation(), Some((fallback.clone(), OfflineModelSource::Bundled)));
+        fs::write(&download, b"test").unwrap();
+        assert_eq!(installation(), Some((download.clone(), OfflineModelSource::Downloaded)));
+        delete_model_files(&managed, &model).unwrap();
+        assert!(!download.exists());
+        assert_eq!(installation(), Some((fallback.clone(), OfflineModelSource::Bundled)));
+        assert_eq!(fs::read(fallback).unwrap(), b"test");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

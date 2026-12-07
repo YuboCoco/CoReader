@@ -1,4 +1,4 @@
-const DARK_UI_TONES = new Set(['navy', 'ink', 'forest', 'plum', 'ember', 'prism-dark']);
+const DARK_UI_TONES = new Set(['slate', 'navy', 'ink', 'forest', 'plum', 'ember', 'prism-dark']);
 
 let api = typeof window !== 'undefined' ? window.reader : null;
 

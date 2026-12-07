@@ -21,7 +21,7 @@
   --elr-progress-gradient: linear-gradient(90deg, #e54666, #f76b15 50%, #29a383);
 }
 
-:where(:root[data-desktop-scheme="dark"], .elr-tone-navy, .elr-tone-ink, .elr-tone-forest, .elr-tone-plum, .elr-tone-ember, .elr-tone-prism-dark) {
+:where(:root[data-desktop-scheme="dark"], .elr-tone-slate, .elr-tone-navy, .elr-tone-ink, .elr-tone-forest, .elr-tone-plum, .elr-tone-ember, .elr-tone-prism-dark) {
   color-scheme: dark;
   --dsw-alias-state-error-primary: #ff949d;   /* ruby-dark-11 */
   --dsw-alias-state-success-primary: #56ba9f; /* jade-dark-11 */
@@ -63,7 +63,8 @@
 }
 
 /* Default Dark — Radix Slate Dark + Blue Dark */
-:root[data-desktop-scheme="dark"] {
+/* Keep the root fallback at the same specificity as the palettes below. */
+:root:where([data-desktop-scheme="dark"]), .elr-tone-slate {
   color-scheme: dark;
   --dsw-alias-bg-base: #111317;       /* slate-dark-1 */
   --dsw-alias-bg-layer-1: #191c22;    /* slate-dark-2 */
@@ -319,7 +320,7 @@
   --elr-prism-g3: rgb(72 216 196 / .28);
 }
 
-/* 极夜流光 */
+/* 北境极光 */
 .elr-tone-prism-dark {
   --dsw-alias-bg-base: #18181a;
   --dsw-alias-bg-layer-1: #161c27;
@@ -368,17 +369,17 @@ html[data-elr-bing-wallpaper="on"] .elr-sunlit-aura { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .elr-sunlit-aura-orb { animation: none; }
 }
-html:is([data-elr-interacting="on"], [data-elr-aurora-paused="on"]) .elr-view > .polar-night__backdrop::before,
-body:is(.elr-card-dragging, .elr-gesturing) .elr-view > .polar-night__backdrop::before {
+html[data-elr-aurora-paused="on"] .polar-night__band,
+body:is(.elr-card-dragging, .elr-gesturing) :is(.polar-night__band, .elr-sunlit-aura-orb) {
   animation-play-state: paused;
 }
-html[data-elr-aurora-mode="off"] .elr-view > .polar-night__backdrop::before {
+html[data-elr-aurora-mode="off"] .polar-night__band {
   animation: none;
-  transform: none;
+  will-change: auto;
 }
 
 .elr-view.elr-library-view.polar-night { background-image: none; }
-html[data-elr-bing-wallpaper="on"] .elr-view > .polar-night__backdrop { display: none; }
+html[data-elr-bing-wallpaper="on"] .polar-night__backdrop { display: none; }
 
 :is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark) :is(.elr-body, .elr-main, .elr-side, .elr-feature-workspace, .elr-pdf-wrap) {
   background: transparent;
@@ -412,7 +413,7 @@ html[data-elr-bing-wallpaper="on"] :is(.elr-view, .pl-home)::before {
   background-position: center;
   background-repeat: no-repeat;
   filter: blur(var(--elr-bing-blur, 0px)) saturate(1.06);
-  transition: filter .2s ease;
+  transition: filter var(--duration-sm) var(--ease-out);
   animation: none;
   transform: none;
 }
@@ -443,7 +444,8 @@ html[data-elr-bing-wallpaper="on"] :is(.elr-view, .pl-home) .elr-card-head.elr-w
   background: linear-gradient(180deg, color-mix(in srgb, var(--dsw-alias-bg-base) 62%, transparent) 0%, color-mix(in srgb, var(--dsw-alias-bg-base) 24%, transparent) 58%, transparent 100%);
 }
 
-/* Floating cards and resize previews are portalled outside the reader in windowed mode. */
+/* Keep the shared accent on the root and on descendants with their own palette. */
+html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"],
 html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"]
   :is(.elr-view, .pl-home, .settings.model-center, .elr-resize-curtain-clip,
     .elr-floating-host > :is([data-elr-floating-card], .elr-card-drawer, .elr-popup, .elr-note-bubble, .elr-formula-card)) {

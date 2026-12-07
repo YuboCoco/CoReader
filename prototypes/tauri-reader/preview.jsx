@@ -19,7 +19,7 @@ import { ReaderCardWorkspace, useCardWorkspace } from './card-workspace.jsx';
 import { restoreCardWorkspace, saveCardWorkspace } from '../../src/renderer/card-registry.mjs';
 import { ParallelModelSettings, PreviewCardContent, PreviewModelDialog } from './reader-cards.jsx';
 import { ModelCenter } from '../../src/renderer/model-center.jsx';
-import { installCss, setHostScheme, readReaderSettings, subscribeReaderSettings } from '../../src/renderer/reader-view.js';
+import { installCss, installReaderTheme, readReaderSettings, subscribeReaderSettings } from '../../src/renderer/reader-view.js';
 import { installCustomCursors } from '../../src/renderer/cursors.mjs';
 import { installBingWallpaper } from '../../src/renderer/bing-wallpaper.mjs';
 import { installAuroraIdle } from '../../src/renderer/aurora-idle.mjs';
@@ -531,16 +531,9 @@ function App() {
   </>;
 }
 
-const systemScheme = matchMedia('(prefers-color-scheme: dark)');
-const updateHostScheme = () => {
-  const scheme = systemScheme.matches ? 'dark' : 'light';
-  document.documentElement.dataset.desktopScheme = scheme;
-  setHostScheme(scheme);
-};
-systemScheme.addEventListener('change', updateHostScheme);
-updateHostScheme();
+installReaderTheme();
 installCss();
-installCustomCursors(readReaderSettings, subscribeReaderSettings);
+installCustomCursors();
 installBingWallpaper(readReaderSettings, subscribeReaderSettings, api);
 installAuroraIdle(readReaderSettings, subscribeReaderSettings);
 

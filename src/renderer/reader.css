@@ -78,7 +78,7 @@ button, input, select, textarea { font: inherit; }
 }
 
 @media (forced-colors: none) {
-  :is([data-elr-docked-card], [data-elr-floating-card], .elr-pdf-outline, .elr-term-popover, .elr-popup, .elr-note-bubble, .elr-formula-card) {
+  :is([data-elr-docked-card], [data-elr-floating-card], .elr-pdf-outline, .elr-popup, .elr-note-bubble, .elr-formula-card) {
     --elr-card-scroll-thumb: color-mix(in srgb, var(--dsw-alias-label-secondary) 35%, transparent);
     scrollbar-color: auto;
 
@@ -614,7 +614,7 @@ html:root dialog.settings[open] { max-inline-size: calc(100vw - 32px); max-block
 }
 .settings .bing-wallpaper-card {
   --bing-wallpaper-lift: 4px;
-  --bing-wallpaper-lift-timing: 200ms cubic-bezier(0.33, 1, 0.68, 1);
+  --bing-wallpaper-lift-timing: var(--duration-feedback) var(--ease-out);
   --bing-wallpaper-lift-shadow: 0 9px 16px -6px rgb(10 14 22 / .37), 0 3px 6px -3px rgb(10 14 22 / .28);
   position: relative;
   display: block;

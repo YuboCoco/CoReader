@@ -297,15 +297,14 @@ export function comparePaneCopy(pane, parent) {
   return copy;
 }
 
-export function animateComparePane(copy, keyboard, exiting, from) {
+export function animateComparePane(pane, keyboard, exiting, from) {
   const timing = motionTiming('md', exiting ? 'exit' : 'enter', keyboard);
-  const closed = { opacity: 0, ...(timing.fadeOnly ? {} : { clipPath: 'inset(0 100% 0 0)' }) };
-  const opened = { opacity: 1, ...(timing.fadeOnly ? {} : { clipPath: 'inset(0 0% 0 0)' }) };
-  const start = from ? { opacity: from.opacity, ...(timing.fadeOnly ? {} : { clipPath: from.clipPath }) } : exiting ? opened : closed;
-  const frames = exiting || timing.fadeOnly ? [start, exiting ? closed : opened] : [start, { opacity: 1, offset: .85 }, opened];
-  return playVisualCopy(copy, frames, timing);
+  const closed = { opacity: 0, ...(timing.fadeOnly ? {} : { transform: 'translate3d(7%,0,0)' }) };
+  const opened = { opacity: 1, ...(timing.fadeOnly ? {} : { transform: 'none' }) };
+  const start = from ? { opacity: from.opacity, ...(timing.fadeOnly ? {} : { transform: from.transform }) } : exiting ? opened : closed;
+  const frames = [start, exiting ? closed : opened];
+  return exiting ? playVisualCopy(pane, frames, timing) : pane.animate(frames, timing);
 }
-
 
 export function fittedImageRect(image, scrollArea) {
   const viewport = scrollArea?.getBoundingClientRect() ?? new DOMRect(0, 0, window.innerWidth, window.innerHeight);
@@ -358,7 +357,7 @@ export function animateCoverTransition(dialog, cover, { onClosed, interrupt } = 
     if (closing) completeClose();
     stop();
   };
-  const easing = 'cubic-bezier(0.2, 0.7, 0.3, 1)';
+  const easing = motionEasing('move');
   const play = (node, frames, duration) => {
     const animation = node.animate(frames, { duration, easing, fill: 'forwards' });
     animations.push(animation);

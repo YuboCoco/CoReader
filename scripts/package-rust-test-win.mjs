@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -43,7 +44,7 @@ function locatePdfiumDll() {
   return null;
 }
 
-async function buildInstaller(version, label, appExe) {
+async function buildInstaller(version, label, appExe, portable = false) {
   if (!existsSync(stubExe)) throw new Error('Missing SFX stub exe: ' + stubExe);
   if (!existsSync(appExe)) throw new Error(`Missing Rust app exe (${label}): ` + appExe);
 
@@ -70,10 +71,16 @@ async function buildInstaller(version, label, appExe) {
   // Bundle PDFium worker + DLL (from .coreader-pdfium-tools/bin/pdfium.dll)
   if (existsSync(pdfWorkerExe)) {
     files.push({ rel: 'runtime/pdfium/coreader-pdf.exe', full: pdfWorkerExe, size: statSync(pdfWorkerExe).size });
+  } else if (portable) {
+    throw new Error('Missing PDFium worker: ' + pdfWorkerExe);
   }
   const pdfiumDll = locatePdfiumDll();
   if (!pdfiumDll) throw new Error('Missing pdfium.dll in node_modules/.coreader-pdfium-tools/bin/pdfium.dll');
   files.push({ rel: 'runtime/pdfium/pdfium.dll', full: pdfiumDll, size: statSync(pdfiumDll).size });
+  const pdfiumRoot = dirname(dirname(pdfiumDll));
+  collectFiles(join(pdfiumRoot, 'licenses'), 'runtime/pdfium/licenses', files);
+  const pdfiumLicense = join(pdfiumRoot, 'LICENSE');
+  if (existsSync(pdfiumLicense)) files.push({ rel: 'runtime/pdfium/LICENSE', full: pdfiumLicense, size: statSync(pdfiumLicense).size });
 
   // Bundle ONNX layout model + onnxruntime.dll + sibling provider DLLs
   const layoutModel = join(root, 'release', 'runtime', 'layout', 'PP-DocLayoutV3-fp16.onnx');
@@ -140,6 +147,7 @@ async function buildInstaller(version, label, appExe) {
   await new Promise((res, rej) => ws.end((e) => (e ? rej(e) : res())));
 
   const sha256 = await sha256File(outFile);
+  const zip = portable ? await buildPortable(version, files) : undefined;
   return {
     version,
     label,
@@ -148,7 +156,29 @@ async function buildInstaller(version, label, appExe) {
     fileCount: files.length,
     appExeSha256,
     sha256,
+    ...(zip && { portable: zip }),
   };
+}
+
+async function buildPortable(version, files) {
+  const staged = mkdtempSync(join(outDir, '.portable-'));
+  const folder = join(staged, 'CoReader');
+  const zip = join(outDir, `CoReader-${version}-win-x64.zip`);
+  try {
+    mkdirSync(folder);
+    for (const file of files) {
+      const dest = join(folder, file.rel === 'CoReader-Rust-Test.exe' ? 'CoReader.exe' : file.rel);
+      mkdirSync(dirname(dest), { recursive: true });
+      copyFileSync(file.full, dest);
+    }
+    writeFileSync(join(folder, 'portable-mode'), '');
+    const result = spawnSync('tar.exe', ['-a', '-cf', zip, '-C', staged, 'CoReader'], { stdio: 'inherit' });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error('Failed to archive the Windows portable edition.');
+    return { file: zip, sha256: await sha256File(zip) };
+  } finally {
+    rmSync(staged, { recursive: true, force: true });
+  }
 }
 
 mkdirSync(outDir, { recursive: true });
@@ -159,8 +189,10 @@ if (rcVersion || transitionVersion) {
   if (rcVersion && !/^\d+\.\d+\.\d+-rc\.[1-9]\d*$/.test(rcVersion)) throw new Error('Expected a Rust release candidate version.');
   if (transitionVersion && !/^\d+\.\d+\.\d*$/.test(transitionVersion)) throw new Error('Expected a stable version number for the Electron updater.');
   if (!process.env.COREADER_RUST_APP_EXE_A) throw new Error('Set COREADER_RUST_APP_EXE_A to the Rust application binary.');
-  const installer = await buildInstaller(rcVersion || transitionVersion, rcVersion ? 'release-candidate' : 'electron-transition', appExeA);
-  writeFileSync(join(outDir, 'SHA256SUMS.txt'), `${installer.sha256}  ${relative(outDir, installer.file)}\n`, 'utf8');
+  const installer = await buildInstaller(rcVersion || transitionVersion, rcVersion ? 'release-candidate' : 'electron-transition',
+    appExeA, Boolean(transitionVersion && process.env.COREADER_RUST_PORTABLE === '1'));
+  const artifacts = [installer, installer.portable].filter(Boolean);
+  writeFileSync(join(outDir, 'SHA256SUMS.txt'), artifacts.map(({ file, sha256 }) => `${sha256}  ${relative(outDir, file)}\n`).join(''), 'utf8');
   console.log(JSON.stringify({ installers: [installer] }, null, 2));
 } else {
   const a = await buildInstaller('0.2.5-test.1', 'A', appExeA);

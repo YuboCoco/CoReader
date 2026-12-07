@@ -21,7 +21,7 @@
   overflow-wrap: anywhere;
   user-select: text;
   transform-origin: center bottom;
-  animation: elr-note-preview-in 450ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  animation: elr-note-preview-in var(--duration-md) var(--ease-out);
 }
 
 .elr-note-preview[data-side="below"] .elr-note-preview-card { transform-origin: center top; }
@@ -32,5 +32,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .elr-note-preview-card { animation: none; }
+  .elr-note-preview-card { animation: elr-note-preview-fade var(--duration-reduced) var(--ease-out); }
 }
+
+@keyframes elr-note-preview-fade { from { opacity: 0; } to { opacity: 1; } }

@@ -1,3 +1,4 @@
+import { motionTiming } from './surface-motion.js';
 const margin = 16;
 const gap = 8;
 const viewportChrome = '.elr-reader-capsule, .pl-masthead, .model-center-chrome, [data-elr-fixed-bar]';
@@ -83,7 +84,7 @@ export function watchFloatingSurface(node, anchor, { point, matchWidth = false, 
       dismiss();
       return;
     }
-    fading = node.animate([{ opacity: getComputedStyle(node).opacity }, { opacity: 0 }], { duration: 140, easing: 'ease-out', fill: 'forwards' });
+    fading = node.animate([{ opacity: getComputedStyle(node).opacity }, { opacity: 0 }], { ...motionTiming('sm', 'exit'), fill: 'forwards' });
     fading.finished.then(dismiss, () => {});
   };
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : null;

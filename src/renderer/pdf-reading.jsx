@@ -24,7 +24,7 @@ const scopes = { page: '翻译本页', chapter: '翻译本章', paper: '翻译�
 const minOriginalWidth = 32;
 const minTranslationWidth = 28;
 
-export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, pdfJob, container, readText, formatLines, services = electronParallel }) {
+export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, pdfJob, container, readText, formatLines, transition, services = electronParallel }) {
   const [mode, setMode] = useState('pdf');
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [outline, setOutline] = useState({ status: 'loading', nodes: [] });
@@ -32,6 +32,8 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   const [target, setTarget] = useState(null);
   const [selectedParagraph, setSelectedParagraph] = useState(null);
   const [hover, setHover] = useState(null);
+  const [selectedHighlight, setSelectedHighlight] = useState(null);
+  const hasHover = useRef(false);
   const [ratio, setRatio] = useState(() =>
     Math.min(100 - minTranslationWidth, Math.max(minOriginalWidth, Number(readStore('pdf-compare-width', 52)) || 52)));
   const [translatedRead, setTranslatedRead] = useState(null);
@@ -415,6 +417,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     if (next === mode) return;
     setHover(null);
     setSelectedParagraph(null);
+    setSelectedHighlight(null);
     let location = anchor.current?.page === page ? anchor.current : { page };
     if (['pdf', 'compare'].includes(mode) && owner.current === 'pdf') location = originalLocation();
     restore.current = location;
@@ -444,6 +447,9 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
       return;
     }
     owner.current = 'navigation';
+    setSelectedHighlight([location.x, location.y, location.right, location.bottom].every(Number.isFinite) ? { page: location.page, block: location.block || {
+      bounds: [location.x, location.bottom, location.right, location.y],
+    } } : null);
     setSelectedParagraph(Number.isInteger(location.index) ? { page: location.page, index: location.index } : null);
     setAnchor({ ...location, navigation: ++navigation.current, preserveTranslationScroll: true });
     setPage(location.page);
@@ -460,22 +466,35 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   useLayoutEffect(() => {
     const viewer = pdfState.current?.viewer;
     if (!viewer || !ready) return;
-    if (mode === 'compare' && originalScale.current === null) {
-      originalScale.current = viewer.currentScale;
-      viewer.currentScaleValue = 'page-width';
-    } else if (mode !== 'compare' && originalScale.current !== null) {
-      viewer.currentScale = originalScale.current;
-      originalScale.current = null;
-    }
-    if (restore.current && ['pdf', 'compare'].includes(mode)) {
+    const apply = () => {
+      if (mode === 'compare' && originalScale.current === null) {
+        originalScale.current = viewer.currentScale;
+        viewer.currentScaleValue = 'page-width';
+      } else if (mode !== 'compare' && originalScale.current !== null) {
+        viewer.currentScale = originalScale.current;
+        originalScale.current = null;
+      }
       const location = restore.current;
       restore.current = null;
+      if (!location) return;
       if (mode === 'compare') keepOriginalInView(location, true);
-      else goOriginal(location);
-    } else {
-      restore.current = null;
-    }
-  }, [mode, ready]);
+      else if (mode === 'pdf') goOriginal(location);
+    };
+    const duration = transition?.current.duration || 0;
+    if (!duration) { apply(); return; }
+    transition.current.duration = 0;
+    const finish = () => {
+      clearTimeout(timer);
+      transition.current.finish = null;
+      try { apply(); } finally { transition.current.end?.(); }
+    };
+    const timer = setTimeout(finish, duration);
+    transition.current.finish = finish;
+    return () => {
+      clearTimeout(timer);
+      if (transition.current.finish === finish) transition.current.finish = null;
+    };
+  }, [mode, ready, transition]);
 
   useEffect(() => {
     if (mode !== 'compare' || !ready) return;
@@ -547,7 +566,10 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     const clear = () => {
       cancelAnimationFrame(pending);
       pending = 0;
-      setHover(null);
+      if (hasHover.current) {
+        hasHover.current = false;
+        setHover(null);
+      }
     };
     const hitPoint = (pageElement, page, clientX, clientY) => {
       const view = viewer.getPageView(page - 1);
@@ -557,9 +579,10 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
         (clientY - box.top) * view.viewport.height / box.height);
     };
     const move = (event) => {
+      if (event.buttons !== 0) return;
       cancelAnimationFrame(pending);
       const pageElement = event.target.closest('.page[data-page-number]');
-      if (!pageElement || event.buttons) {
+      if (!pageElement) {
         clear();
         return;
       }
@@ -573,6 +596,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
       pending = requestAnimationFrame(() => {
         const point = hitPoint(pageElement, page, clientX, clientY);
         const block = point && request?.page === page && request.blocks && blockAtPoint(request.blocks, ...point);
+        hasHover.current = Boolean(block);
         setHover((previous) => block ? previous?.page === page && previous.block === block ? previous : { page, block } : null);
       });
     };
@@ -599,6 +623,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
       const block = blockAtPoint(blocks, ...point);
       if (!block || block.kind) return;
       owner.current = 'navigation';
+      setSelectedHighlight({ page: number, block });
       setSelectedParagraph({ page: number, index: block.index });
       setAnchor({ page: number, index: block.index, x: block.x, y: block.y, right: block.right, bottom: block.bottom,
         centerTranslation: true, navigation: ++navigation.current });
@@ -628,24 +653,35 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   }, [paper, edition, mode, ready]);
 
   useLayoutEffect(() => {
-    if (mode !== 'compare' || !hover) return;
-    const view = pdfState.current?.viewer.getPageView(hover.page - 1);
+    const highlight = hover || selectedHighlight;
+    if (mode !== 'compare' || !highlight) return;
+    const state = pdfState.current;
+    const view = state?.viewer.getPageView(highlight.page - 1);
     if (!view?.div || !view.viewport) return;
     const layer = document.createElement('div');
     layer.className = 'elr-pdf-hover-layer';
     layer.setAttribute('aria-hidden', 'true');
-    for (const rect of hover.block.boxes || [hover.block.bounds]) {
+    const paint = () => {
+      layer.replaceChildren();
+      for (const rect of highlight.block.boxes || [highlight.block.bounds]) {
       const [x1, y1, x2, y2] = viewportBounds(view.viewport, rect);
       const marker = document.createElement('span');
       Object.assign(marker.style, {
         left: Math.min(x1, x2) + 'px', top: Math.min(y1, y2) + 'px',
         width: Math.abs(x2 - x1) + 'px', height: Math.abs(y2 - y1) + 'px',
       });
-      layer.append(marker);
-    }
-    view.div.append(layer);
-    return () => layer.remove();
-  }, [mode, hover]);
+        layer.append(marker);
+      }
+      view.div.append(layer);
+    };
+    const onRendered = (event) => { if (event.pageNumber === highlight.page) paint(); };
+    paint();
+    state.eventBus.on('pagerendered', onRendered);
+    return () => {
+      state.eventBus.off('pagerendered', onRendered);
+      layer.remove();
+    };
+  }, [mode, hover, selectedHighlight]);
 
   function onOriginalPage(number) {
     if (currentMode.current === 'pdf') setPage(number);
@@ -702,6 +738,7 @@ function mediaHit(page, view, assets, x, y) {
 
 export function useOriginalPdfMedia({ enabled, paper, edition, container, pdfState, loadMedia }) {
   const [hover, setHover] = useState(null);
+  const hasHover = useRef(false);
   const pageAt = (target) => {
     const node = target?.closest?.(originalPageSelector);
     const page = Number(node?.dataset.pageNumber);
@@ -728,7 +765,10 @@ export function useOriginalPdfMedia({ enabled, paper, edition, container, pdfSta
       latest = null;
       cancelAnimationFrame(pending);
       pending = 0;
-      setHover(null);
+      if (hasHover.current) {
+        hasHover.current = false;
+        setHover(null);
+      }
     };
     const paint = () => {
       pending = 0;
@@ -744,12 +784,14 @@ export function useOriginalPdfMedia({ enabled, paper, edition, container, pdfSta
         });
       }
       const hit = request.assets && mediaHit(page, view, request.assets, x, y);
+      if (!hit && !hasHover.current) return;
+      hasHover.current = Boolean(hit);
       setHover((previous) => hit?.block === previous?.block && hit?.node === previous?.node ? previous : (hit || null));
     };
     const overAction = (event) => event.target?.closest?.('.elr-pdf-media-action');
     const move = (event) => {
-      if (overAction(event)) return;
-      const location = !event.ctrlKey && !event.buttons && event.pointerType !== 'touch' && pageAt(event.target);
+      if (event.buttons !== 0 || overAction(event)) return;
+      const location = !event.ctrlKey && event.pointerType !== 'touch' && pageAt(event.target);
       if (!location) { clear(); return; }
       latest = { ...location, x: event.clientX, y: event.clientY };
       if (!pending) pending = requestAnimationFrame(paint);
@@ -922,7 +964,7 @@ function savedTranslation(page, block) {
   return record?.source === source ? record : page.bySource.get(source);
 }
 
-export function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePaper = false, target, selectedParagraph, surfaceRef, loadBlocks, getChapter, getModel,
+export const PdfTranslations = React.memo(function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePaper = false, target, selectedParagraph, surfaceRef, loadBlocks, getChapter, getModel,
   onRead, onUserInput, onOriginal, onPage, getAssets, hover, onHover, onExplainMedia, renderModelMenu, services = electronParallel }) {
   const scroll = useRef(null);
   const sheetDrag = useRef(null);
@@ -1454,7 +1496,7 @@ export function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePap
       }}
       onUnmerge={() => editParagraph('unmerge', paragraphMenu.entry)} />}
   </section>;
-}
+});
 
 function ParallelParagraphMenu({ entry, dismiss, actionsDisabled, onTranslate, onHide, onMerge, onUnmerge, renderModelMenu, cachedOnly, allowCachedMerge }) {
   const menu = useRef(null);
@@ -1561,7 +1603,7 @@ function ParallelParagraphMenu({ entry, dismiss, actionsDisabled, onTranslate, o
   </div>;
 }
 
-function TranslationSheet({ page, result, mode, getAssets, sheetHeights, selectedIndex, task, failure,
+const TranslationSheet = React.memo(function TranslationSheet({ page, result, mode, getAssets, sheetHeights, selectedIndex, task, failure,
   onOriginal, translate, hover, onHover, hidden, merged, editBusy, mergeSource, onMerge, onParagraphMenu,
   onExplainMedia, cachedOnly, keepUnmatched }) {
   const label = useRef(null);
@@ -1602,7 +1644,7 @@ function TranslationSheet({ page, result, mode, getAssets, sheetHeights, selecte
         primaryAction={{ label: '查看原文', onClick: () => onOriginal({ page }) }} />
       : !visible.length ? <p className="elr-paragraph-placeholder">此页的译文段落已删除。</p>
       : visible.map((block) => {
-            const anchor = { page, x: block.x, y: block.y, right: block.right, bottom: block.bottom, index: block.index };
+            const anchor = { page, x: block.x, y: block.y, right: block.right, bottom: block.bottom, index: block.index, block };
             const hovered = hover?.page === page && hover.block.index === block.index;
             const track = () => {
               if (mode === 'compare') onHover((previous) => previous?.page === page && previous.block === block ? previous : { page, block });
@@ -1688,4 +1730,4 @@ function TranslationSheet({ page, result, mode, getAssets, sheetHeights, selecte
         {record.model && <small>{record.model}</small>}</li>)}</ul>
     </details>}
   </>;
-}
+});

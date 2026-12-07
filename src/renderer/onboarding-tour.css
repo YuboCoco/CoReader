@@ -347,7 +347,7 @@
   line-height: 1.45;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
-  transition: background 140ms ease, color 140ms ease;
+  transition: background var(--duration-feedback) var(--ease-out), color var(--duration-feedback) var(--ease-out);
 }
 
 .elr-tour-items li:hover,

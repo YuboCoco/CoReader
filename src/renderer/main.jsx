@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Reader, installCss, setHostScheme, translate, readReaderSettings, subscribeReaderSettings } from './reader-view.js';
+import { Reader, installCss, installReaderTheme, translate, readReaderSettings, subscribeReaderSettings } from './reader-view.js';
 import { installLiquidGlass } from './liquid-glass.mjs';
 import { installCustomCursors } from './cursors.mjs';
 import { installBingWallpaper } from './bing-wallpaper.mjs';
@@ -49,7 +49,7 @@ function playStartupClip(video) {
       if (motion.matches) finish(false);
     }, { signal });
     video.muted = true;
-    video.src = matchMedia('(prefers-color-scheme: dark)').matches ? startupDark : startupLight;
+    video.src = document.documentElement.dataset.desktopScheme === 'dark' ? startupDark : startupLight;
     video.play().catch(() => finish(false));
   });
 }
@@ -411,16 +411,9 @@ function App({ issue: startupIssue, onReady }) {
 
 export async function mountApp({ root, signal, onReady, onError }) {
   if (signal.aborted) return;
-  const system = matchMedia('(prefers-color-scheme: dark)');
-  const updateScheme = () => {
-    const scheme = system.matches ? 'dark' : 'light';
-    document.documentElement.dataset.desktopScheme = scheme;
-    setHostScheme(scheme);
-  };
-  system.addEventListener('change', updateScheme, { signal });
-  updateScheme();
+  installReaderTheme(signal);
   installCss();
-  installCustomCursors(readReaderSettings, subscribeReaderSettings);
+  signal.addEventListener('abort', installCustomCursors(), { once: true });
   installBingWallpaper(readReaderSettings, subscribeReaderSettings);
   installAuroraIdle(readReaderSettings, subscribeReaderSettings);
 

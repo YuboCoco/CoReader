@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
@@ -12,12 +14,44 @@ mod windows;
 
 const MAGIC: &[u8; 16] = b"COREADER_SFX_V1\0";
 
-fn default_install_dir() -> PathBuf {
+fn programs_dir() -> PathBuf {
     env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir)
         .join("Programs")
-        .join("CoReader Rust Test")
+}
+
+fn default_install_dir() -> PathBuf {
+    windows::installed_dir().unwrap_or_else(|| {
+        let legacy_rust = programs_dir().join("CoReader Rust Test");
+        if legacy_rust.join("CoReader-Rust-Test.exe").is_file() { legacy_rust }
+        else { programs_dir().join("CoReader") }
+    })
+}
+
+fn validate_target(target: &Path) -> Result<(), String> {
+    if !target.is_absolute() || target.parent().is_none() {
+        return Err("请选择非根目录的完整安装路径。".into());
+    }
+    if let Some(appdata) = env::var_os("APPDATA") {
+        let location = normalize_windows_path(target)?;
+        for name in ["CoReader", "English Lit Reader", "CoReader Rust Test"] {
+            let protected = normalize_windows_path(&PathBuf::from(&appdata).join(name))?;
+            if location.starts_with(&protected) || protected.starts_with(&location) {
+                return Err("安装目录不能与 CoReader 用户数据目录重叠。".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_windows_path(path: &Path) -> Result<PathBuf, String> {
+    let normalized = std::path::absolute(path).map_err(|error| error.to_string())?;
+    let mut clean = PathBuf::new();
+    for component in normalized.components() {
+        if component == Component::ParentDir { clean.pop(); } else { clean.push(component); }
+    }
+    Ok(PathBuf::from(clean.to_string_lossy().to_lowercase()))
 }
 
 fn read_u32_le(r: &mut impl Read) -> Result<u32, String> {
@@ -51,6 +85,9 @@ fn read_payload_info(exe: &Path) -> Result<(File, u64, String), String> {
     file.seek(SeekFrom::Start(payload_offset))
         .map_err(|e| e.to_string())?;
     let ver_len = read_u32_le(&mut file)? as usize;
+    if !(1..=64).contains(&ver_len) || payload_offset + 4 + ver_len as u64 > len - 24 {
+        return Err("安装包版本字段无效。".into());
+    }
     let mut ver_bytes = vec![0u8; ver_len];
     file.read_exact(&mut ver_bytes)
         .map_err(|e| e.to_string())?;
@@ -114,49 +151,49 @@ fn obsolete_files(target: &Path, next: &[String]) -> Result<Vec<String>, String>
     Ok(old.into_iter().collect())
 }
 
-fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid: Option<u32>, verify: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid: Option<u32>, progress: impl Fn(usize), verify: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    validate_target(target_dir)?;
     if let Some(pid) = wait_pid {
-        // Wait briefly for the launching app process to exit before replacing files
-        for _ in 0..40 {
-            let status = Command::new("tasklist")
-                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-                .output();
-            if let Ok(out) = status {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if !text.contains(&pid.to_string()) {
-                    break;
-                }
-            } else {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(150));
+        if !windows::wait_process(pid, Duration::from_secs(30)).map_err(|error| error.to_string())? {
+            return Err("旧 CoReader 仍在运行，无法覆盖安装。".into());
         }
     }
 
-    let (mut file, _, version) = read_payload_info(exe)?;
+    let (mut file, payload_offset, version) = read_payload_info(exe)?;
+    let payload_len = file.metadata().map_err(|error| error.to_string())?.len() - 24 - payload_offset;
+    let mut last_progress = 0;
     let count = read_u32_le(&mut file)?;
+    if !(1..=50_000).contains(&count) { return Err("安装包文件数量无效。".into()); }
     fs::create_dir_all(target_dir)
         .map_err(|e| format!("无法创建安装目录 {}: {e}", target_dir.display()))?;
 
     let pid = std::process::id();
     let stage_dir = target_dir.join(format!(".coreader-stage-{pid}"));
     let rollback_dir = target_dir.join(format!(".coreader-rollback-{pid}"));
-    let _ = fs::remove_dir_all(&stage_dir);
-    let _ = fs::remove_dir_all(&rollback_dir);
-    fs::create_dir_all(&stage_dir).map_err(|e| format!("无法创建暂存目录: {e}"))?;
+    fs::create_dir(&stage_dir).map_err(|e| format!("无法创建暂存目录: {e}"))?;
 
     // Phase 1: Extract all files to staging directory first
     let mut staged_files: Vec<String> = Vec::with_capacity(count as usize);
     let mut buf = vec![0u8; 256 * 1024];
     let extract_res = (|| -> Result<(), String> {
+        let mut entries = BTreeSet::new();
         for _ in 0..count {
             let path_len = read_u32_le(&mut file)? as usize;
+            if !(1..=32768).contains(&path_len) { return Err("安装包文件路径无效。".into()); }
             let mut path_bytes = vec![0u8; path_len];
             file.read_exact(&mut path_bytes)
                 .map_err(|e| e.to_string())?;
             let rel = String::from_utf8(path_bytes).map_err(|_| "归档路径编码无效。")?;
             safe_install_entry(target_dir, &rel)?;
+            let key = rel.replace('\\', "/").to_lowercase();
+            if matches!(key.as_str(), "uninstall.exe" | "install-manifest.txt") || !entries.insert(key) {
+                return Err(format!("安装包包含重复或保留文件：{rel}"));
+            }
             let file_size = read_u64_le(&mut file)?;
+            let offset = file.stream_position().map_err(|error| error.to_string())?;
+            if file_size > payload_offset.saturating_add(payload_len).saturating_sub(offset) {
+                return Err(format!("安装包文件长度无效：{rel}"));
+            }
             let staged_path = stage_dir.join(&rel);
             if let Some(parent) = staged_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("无法创建暂存目录: {e}"))?;
@@ -171,10 +208,21 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
                 out.write_all(&buf[..to_read])
                     .map_err(|e| format!("写入暂存文件失败: {e}"))?;
                 remaining -= to_read as u64;
+                let current = file.stream_position().map_err(|error| error.to_string())?;
+                let percent = ((current - payload_offset) * 85 / payload_len).min(85) as usize;
+                if percent > last_progress { last_progress = percent; progress(percent); }
             }
             out.flush().map_err(|e| e.to_string())?;
             staged_files.push(rel);
         }
+        safe_install_entry(target_dir, "Uninstall.exe")?;
+        let stub = File::open(exe).map_err(|error| error.to_string())?;
+        let mut uninstaller = File::create(stage_dir.join("Uninstall.exe")).map_err(|error| error.to_string())?;
+        let written = std::io::copy(&mut stub.take(payload_offset), &mut uninstaller)
+            .map_err(|error| format!("无法生成卸载程序：{error}"))?;
+        if written != payload_offset { return Err("卸载程序写入不完整。".into()); }
+        staged_files.push("Uninstall.exe".into());
+        progress(90);
         Ok(())
     })();
 
@@ -210,7 +258,7 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
     };
 
     // Phase 2: Back up all existing target files (including install-manifest.txt) that will be replaced
-    fs::create_dir_all(&rollback_dir).map_err(|e| {
+    fs::create_dir(&rollback_dir).map_err(|e| {
         let _ = fs::remove_dir_all(&stage_dir);
         format!("无法创建回滚备份目录: {e}")
     })?;
@@ -307,12 +355,8 @@ fn install(exe: &Path, target_dir: &Path, silent: bool, relaunch: bool, wait_pid
         );
     }
 
-    if relaunch {
-        let app_exe = target_dir.join("CoReader-Rust-Test.exe");
-        if app_exe.is_file() {
-            let _ = Command::new(&app_exe).current_dir(target_dir).spawn();
-        }
-    }
+    progress(100);
+    if relaunch { launch(target_dir)?; }
     Ok(())
 }
 
@@ -329,38 +373,37 @@ fn prune_empty_parents(dir: &Path, stop_at: &Path) {
     }
 }
 
-fn uninstall(target_dir: &Path, silent: bool) -> Result<(), String> {
-    let manifest_path = target_dir.join("install-manifest.txt");
-    if !manifest_path.is_file() {
-        return Err("找不到安装清单 install-manifest.txt，已中止卸载以保护目录内文件。".into());
+fn launch(target: &Path) -> Result<(), String> {
+    let app = target.join("CoReader-Rust-Test.exe");
+    if app.is_file() {
+        Command::new(app).current_dir(target).spawn().map_err(|error| format!("无法打开 CoReader：{error}"))?;
     }
-    let content = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
-    let mut dirs_to_prune: Vec<PathBuf> = Vec::new();
-    for line in content.lines() {
-        let rel = line.trim();
-        if !rel.is_empty() && !rel.contains("..") && !rel.starts_with('/') && !rel.starts_with('\\') {
-            let p = target_dir.join(rel);
-            if p.is_file() {
-                let _ = fs::remove_file(&p);
-            }
-            if let Some(parent) = p.parent() {
-                dirs_to_prune.push(parent.to_path_buf());
-            }
+    Ok(())
+}
+
+fn uninstall(target: &Path, own_exe: Option<&Path>) -> Result<(), String> {
+    validate_target(target)?;
+    let manifest = target.join("install-manifest.txt");
+    safe_install_entry(target, "install-manifest.txt")?;
+    let content = fs::read_to_string(&manifest).map_err(|_| "找不到可靠的安装清单，已中止卸载。")?;
+    let mut files = Vec::new();
+    for entry in content.lines().filter(|entry| !entry.is_empty()) {
+        safe_install_entry(target, entry)?;
+        let path = target.join(entry);
+        if own_exe.is_some() && entry.eq_ignore_ascii_case("Uninstall.exe") { continue; }
+        if path.is_file() {
+            fs::OpenOptions::new().write(true).open(&path)
+                .map_err(|error| format!("请关闭 CoReader 后重试：{error}"))?;
+            files.push(path);
         }
     }
-    let _ = fs::remove_file(&manifest_path);
-    // Remove ONLY empty subdirectories (deepest first); preserve any unrelated/isolated files!
-    dirs_to_prune.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
-    for d in dirs_to_prune {
-        prune_empty_parents(&d, target_dir);
+    for path in files {
+        fs::remove_file(&path).map_err(|error| format!("无法移除 {}：{error}", path.display()))?;
+        if let Some(parent) = path.parent() { prune_empty_parents(parent, target); }
     }
-    let _ = fs::remove_dir(target_dir);
-    if !silent {
-        println!(
-            "已按清单卸载 {}（用户数据目录及目录内非清单文件已保留）。",
-            target_dir.display()
-        );
-    }
+    fs::remove_file(manifest).map_err(|error| error.to_string())?;
+    if let Some(exe) = own_exe { windows::remove_uninstaller_after_exit(exe)?; }
+    else { let _ = fs::remove_dir(target); }
     Ok(())
 }
 
@@ -456,7 +499,9 @@ fn main() {
     let exe = env::current_exe().expect("cannot resolve installer exe path");
     let mut target_dir = default_install_dir();
     let mut silent = false;
-    let mut do_uninstall = false;
+    let self_uninstall = exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Uninstall.exe"))
+        && read_payload_info(&exe).is_err();
+    let mut do_uninstall = self_uninstall;
     let mut show_version = false;
     let mut relaunch = false;
     let mut wait_pid: Option<u32> = None;
@@ -505,11 +550,18 @@ fn main() {
         }
     }
 
-    if from_electron {
-        if let Some(dir) = env::var_os("COREADER_TRANSITION_INSTALL_DIR") { target_dir = PathBuf::from(dir); }
+    if self_uninstall {
+        target_dir = exe.parent().expect("uninstaller should be in the install directory").to_path_buf();
+    } else if from_electron {
+        target_dir = env::var_os("COREADER_TRANSITION_INSTALL_DIR").map(PathBuf::from)
+            .or_else(windows::installed_dir).unwrap_or_else(|| programs_dir().join("CoReader Rust Test"));
     }
     let res = if do_uninstall {
-        uninstall(&target_dir, silent)
+        if !silent && !windows::confirm_uninstall() { return; }
+        uninstall(&target_dir, self_uninstall.then_some(exe.as_path())).and_then(|()| {
+            windows::shortcuts(&target_dir, false, false, true)?;
+            windows::remove_registration(&target_dir)
+        })
     } else if from_electron {
         let parent = windows::ParentProcess::current();
         let legacy = electron_installation(parent.as_ref());
@@ -522,7 +574,22 @@ fn main() {
                 }
                 let source = legacy_data_dir().ok_or("未找到旧 Electron 论文库。")?;
                 if !source.join("library.sqlite").is_file() { return Err("旧 Electron 论文库缺少数据库。".into()); }
-                install(&exe, &target_dir, silent, false, wait_pid, || migrate_legacy_installation(&target_dir, &source))
+                let previous_registration = windows::registration();
+                install(&exe, &target_dir, silent, false, wait_pid, |_| {}, || {
+                    let (_, _, version) = read_payload_info(&exe)?;
+                    windows::register_uninstall(&target_dir, &version)?;
+                    if let Err(mut error) = migrate_legacy_installation(&target_dir, &source) {
+                        let restored = match previous_registration {
+                            Some((path, version)) => windows::register_uninstall(&path, &version),
+                            None => windows::remove_registration(&target_dir),
+                        };
+                        if let Err(restore_error) = restored {
+                            error.push_str(&format!("\n恢复卸载登记失败：{restore_error}"));
+                        }
+                        return Err(error);
+                    }
+                    Ok(())
+                })
             })();
         let receipt = target_dir.join("electron-transition-error.txt");
         match result {
@@ -547,11 +614,23 @@ fn main() {
                 Err(error)
             }
         }
+    } else if silent {
+        install(&exe, &target_dir, true, relaunch, wait_pid, |_| {}, || {
+            let (_, _, version) = read_payload_info(&exe)?;
+            windows::register_uninstall(&target_dir, &version)
+        })
     } else {
-        install(&exe, &target_dir, silent, relaunch || !silent, wait_pid, || Ok(()))
+        read_payload_info(&exe).and_then(|(_, _, version)| {
+            let shown_version = version.clone();
+            windows::interactive_install(target_dir, &shown_version, Box::new(move |target, desktop, menu, progress| {
+                install(&exe, &target, true, false, wait_pid, progress, || windows::register_uninstall(&target, &version))?;
+                windows::shortcuts(&target, desktop, menu, false)?;
+                launch(&target)
+            }))
+        })
     };
     if let Err(e) = res {
-        eprintln!("错误: {e}");
+        if silent { eprintln!("错误: {e}"); } else { windows::show_error(&e); }
         std::process::exit(1);
     }
 }
@@ -571,6 +650,7 @@ mod tests {
         let payload = root.join("archive.dat");
         let rel = b"runtime/translation/engine.bin";
         let mut archive = File::create(&payload).unwrap();
+        archive.write_all(b"test executable").unwrap();
         archive.write_all(&5u32.to_le_bytes()).unwrap();
         archive.write_all(b"0.2.5").unwrap();
         archive.write_all(&1u32.to_le_bytes()).unwrap();
@@ -578,7 +658,7 @@ mod tests {
         archive.write_all(rel).unwrap();
         archive.write_all(&3u64.to_le_bytes()).unwrap();
         archive.write_all(b"new").unwrap();
-        archive.write_all(&0u64.to_le_bytes()).unwrap();
+        archive.write_all(&(b"test executable".len() as u64).to_le_bytes()).unwrap();
         archive.write_all(MAGIC).unwrap();
         (root, target, payload)
     }
@@ -586,7 +666,7 @@ mod tests {
     #[test]
     fn upgrade_cleans_obsolete_files_and_preserves_unlisted_files() {
         let (root, target, payload) = fixture();
-        install(&payload, &target, true, false, None, || Ok(())).unwrap();
+        install(&payload, &target, true, false, None, |_| {}, || Ok(())).unwrap();
         assert!(!target.join("runtime/haidass").exists());
         assert_eq!(fs::read(target.join("runtime/translation/engine.bin")).unwrap(), b"new");
         assert!(target.join("keep.txt").is_file());
@@ -596,7 +676,7 @@ mod tests {
     #[test]
     fn failed_verification_restores_obsolete_files_and_manifest() {
         let (root, target, payload) = fixture();
-        assert!(install(&payload, &target, true, false, None, || Err("test failure".into())).is_err());
+        assert!(install(&payload, &target, true, false, None, |_| {}, || Err("test failure".into())).is_err());
         assert_eq!(fs::read(target.join("runtime/haidass/engine.bin")).unwrap(), b"old");
         assert_eq!(fs::read_to_string(target.join("install-manifest.txt")).unwrap(), "runtime/haidass/engine.bin\n");
         assert!(!target.join("runtime/translation/engine.bin").exists());
@@ -609,7 +689,7 @@ mod tests {
         let (root, target, payload) = fixture();
         let obsolete = target.join("runtime/haidass/engine.bin");
         let locked = fs::OpenOptions::new().read(true).share_mode(1).open(&obsolete).unwrap();
-        let error = install(&payload, &target, true, false, None, || panic!("must not verify a partial installation")).unwrap_err();
+        let error = install(&payload, &target, true, false, None, |_| {}, || panic!("must not verify a partial installation")).unwrap_err();
         assert!(error.contains("旧文件被占用"));
         drop(locked);
         assert_eq!(fs::read(obsolete).unwrap(), b"old");
@@ -617,4 +697,17 @@ mod tests {
         assert!(!target.join("runtime/translation/engine.bin").exists());
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn uninstall_uses_payload_free_stub_and_keeps_unlisted_files() {
+        let (root, target, payload) = fixture();
+        install(&payload, &target, true, false, None, |_| {}, || Ok(())).unwrap();
+        assert_eq!(fs::read(target.join("Uninstall.exe")).unwrap(), b"test executable");
+        assert!(fs::read_to_string(target.join("install-manifest.txt")).unwrap().contains("Uninstall.exe"));
+        uninstall(&target, None).unwrap();
+        assert!(!target.join("Uninstall.exe").exists());
+        assert!(!target.join("runtime/translation/engine.bin").exists());
+        assert!(target.join("keep.txt").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
 }

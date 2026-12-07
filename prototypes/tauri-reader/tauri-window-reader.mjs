@@ -42,6 +42,7 @@ function installNativeDrop() {
 export async function installTauriReader() {
   const invoke = window.__TAURI__?.core?.invoke;
   if (!invoke) throw new Error('请在 Tauri 桌面环境中启动 CoReader。');
+  const nativeWindow = window.__TAURI__.window?.getCurrentWindow?.();
   const api = tauriReaderDesktop(invoke);
   const services = createCardServices(api);
   const info = await api.cardCall('runtime-info');
@@ -64,13 +65,16 @@ export async function installTauriReader() {
 
   window.reader = {
     platform: info.platform || 'win32',
+    systemTheme: nativeWindow && (() => nativeWindow.theme()),
+    onSystemThemeChanged: nativeWindow && ((callback) =>
+      nativeWindow.onThemeChanged(({ payload }) => callback(payload))),
     mediaUrl(path) {
       const url = new URL(path, info.mediaOrigin);
       if (url.origin !== info.mediaOrigin) throw new Error('无效的本地媒体地址。');
       url.searchParams.set('access', info.mediaAccess);
       return url.href;
     },
-    pdfium: { ...api.pdfium, workerExperiment: info.pdfiumWorkerExperiment === true,
+    pdfium: info.pdfiumSupported === false ? null : { ...api.pdfium, workerExperiment: info.pdfiumWorkerExperiment === true,
       advancedSettings: info.pdfiumAdvancedSettings === true || info.pdfiumWorkerExperiment === true },
     offlineModels: {
       list: () => invoke('reader_offline_models'),
@@ -176,7 +180,7 @@ export async function installTauriReader() {
     onSoftwareRendering: noopSubscribe,
     checkForUpdate: (force = false) => api.checkForUpdate(Boolean(force)),
     installUpdate: async (update) => {
-      if (update?.downloadUrl) {
+      if (info.platform === 'win32' && update?.downloadUrl) {
         return invoke('reader_install_update', { input: update });
       }
       if (update?.url) {

@@ -283,15 +283,19 @@ function OfflineModelDownloads({ service, offline }) {
     </div>}
     {data?.models.map((model) => {
       const running = data.active === model.id || pending === model.id;
+      const bundled = model.installed && (model.source === 'bundled' || model.removable === false);
+      const downloaded = model.installed && !bundled;
       return <div className="display-setting-row" key={model.id}>
-        <span>{model.name}{model.installed && <span className="offline-model-installed">已安装</span>}<span className="setting-current-value">
-          {Math.round(model.bytes / 1048576).toLocaleString('zh-CN')} MiB{!model.installed && <> · {running ? <>下载 <span className="stable-percent">{progress?.id === model.id ? progress.percent : 0}%</span></> : '未安装'}</>}
+        <span>{model.name}{downloaded && <span className="offline-model-installed">已安装 · 用户下载</span>}
+          {bundled && <span className="setting-current-value">随应用提供</span>}<span className="setting-current-value">
+          {Math.round(model.bytes / 1048576).toLocaleString('zh-CN')} MiB
+          {running ? <> · 下载 <span className="stable-percent">{progress?.id === model.id ? progress.percent : 0}%</span></> : !model.installed && ' · 未安装'}
         </span></span>
         <div className="offline-model-actions">
-          <button type="button" disabled={!running && (busy || (model.installed && model.removable === false))}
+          <button type="button" disabled={!running && busy}
             onClick={() => running ? service.cancel().catch(() => setProblem('无法取消下载。'))
-              : model.installed ? void run('remove', () => service.remove(model.id)) : void run(model.id, () => service.download(model.id))}>
-            <StableLabel busy={running}>{running ? '取消下载' : model.installed ? '卸载' : '下载'}</StableLabel>
+              : downloaded ? void run('remove', () => service.remove(model.id)) : void run(model.id, () => service.download(model.id))}>
+            <StableLabel busy={running}>{running ? '取消下载' : downloaded ? '卸载' : bundled ? '下载到模型目录' : '下载'}</StableLabel>
           </button>
         </div>
       </div>;
@@ -343,7 +347,7 @@ function DisplaySettings({ api = window.reader, value, onChange, highlightedSect
 
   const tones = {
     light: [['blue', '雨后天青'], ['green', '山间松雾'], ['amber', '秋日麦穗'], ['pink', '蔷薇薄雾'], ['prism-light', '晴光流彩']],
-    dark: [['default', '玄灰夜幕'], ['navy', '深海子夜'], ['ink', '墨池听雨'], ['forest', '松林入夜'], ['plum', '暮紫星河'], ['ember', '炉边夜话'], ['prism-dark', '极夜流光']],
+    dark: [['slate', '玄灰夜幕'], ['navy', '深海子夜'], ['ink', '墨池听雨'], ['forest', '松林入夜'], ['plum', '暮紫星河'], ['ember', '炉边夜话'], ['prism-dark', '北境极光']],
     duo: [['duo-blue', '白蓝'], ['duo-orange', '灰橘'], ['duo-green', '米绿'], ['duo-purple', '雾紫']],
   };
   return <div className="display-settings">
@@ -351,6 +355,7 @@ function DisplaySettings({ api = window.reader, value, onChange, highlightedSect
       <h3>界面主题</h3>
       <label>主题
         <select aria-label="界面主题" value={value.uiTone || 'default'} onChange={(event) => onChange({ uiTone: event.target.value })}>
+          <option value="default">跟随系统</option>
           <optgroup label="浅色主题">{tones.light.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</optgroup>
           <optgroup label="深色主题">{tones.dark.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</optgroup>
           <optgroup label="双拼主题">{tones.duo.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</optgroup>

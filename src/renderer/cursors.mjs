@@ -5,8 +5,6 @@
 //    for resize & directional cursors.
 // Sized at 20-22px so cursors feel light, sharp, and unobtrusive on dense PDF text.
 
-const DARK_UI_TONES = new Set(['navy', 'ink', 'forest', 'plum', 'ember', 'prism-dark']);
-
 const PALETTES = {
   light: {
     top: '#223045',
@@ -233,13 +231,8 @@ async function loadPngCursorSet(scheme) {
 let activeSchemeApplied = '';
 let applySeq = 0;
 
-function applyCursors(root, readSettings, darkQuery) {
-  const settings = readSettings?.() || {};
-  const tone = settings.uiTone || 'default';
-  const scheme = tone === 'default'
-    ? (darkQuery.matches ? 'dark' : 'light')
-    : (DARK_UI_TONES.has(tone) ? 'dark' : 'light');
-
+function applyCursors(root) {
+  const scheme = root.dataset.desktopScheme === 'dark' ? 'dark' : 'light';
   const seq = ++applySeq;
   const applyResolved = (vars) => {
     if (seq !== applySeq) return;
@@ -260,15 +253,10 @@ function applyCursors(root, readSettings, darkQuery) {
   }
 }
 
-export function installCustomCursors(readSettings, subscribe) {
+export function installCustomCursors() {
   const root = document.documentElement;
-  const darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
-  const sync = () => applyCursors(root, readSettings, darkQuery);
-  sync();
-  const unsubscribe = typeof subscribe === 'function' ? subscribe(sync) : () => {};
-  darkQuery.addEventListener('change', sync);
-  return () => {
-    unsubscribe();
-    darkQuery.removeEventListener('change', sync);
-  };
+  const observer = new MutationObserver(() => applyCursors(root));
+  observer.observe(root, { attributes: true, attributeFilter: ['data-desktop-scheme'] });
+  applyCursors(root);
+  return () => observer.disconnect();
 }

@@ -24,9 +24,21 @@ export function normalizeTex(source) {
 }
 
 const katexOptions = { strict: 'ignore', trust: false, output: 'html', throwOnError: true };
-function mathHtml(tex, display) {
+const mathCache = new Map();
+const MATH_CACHE_LIMIT = 512;
+
+export function mathHtml(tex, display) {
   const cleaned = normalizeTex(tex).trim();
   if (!cleaned) return '';
+  const key = (display ? '1:' : '0:') + cleaned;
+  if (mathCache.has(key)) return mathCache.get(key);
+  const html = renderTex(cleaned, display);
+  if (mathCache.size >= MATH_CACHE_LIMIT) mathCache.delete(mathCache.keys().next().value);
+  mathCache.set(key, html);
+  return html;
+}
+
+function renderTex(cleaned, display) {
   try { return katex.renderToString(cleaned, { ...katexOptions, displayMode: display }); }
   catch {
     // Tags are valid on standalone equations but can be rejected when nested.

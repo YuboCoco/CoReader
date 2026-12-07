@@ -112,10 +112,24 @@ export function mergeSelectionLineRects(rects) {
 export function captureHighlightAnchors(container, ranges) {
   if (!container || !ranges.length) return [];
   const anchors = [];
-  for (const layer of container.querySelectorAll('.pdfViewer .page[data-page-number] .textLayer')) {
+  const pages = new Set();
+  for (const range of ranges) {
+    const ancestor = range.commonAncestorContainer || container;
+    const element = ancestor.nodeType === 1 ? ancestor : ancestor.parentElement;
+    const page = element?.closest('.pdfViewer .page[data-page-number]');
+    if (page && container.contains(page)) {
+      pages.add(page);
+    } else {
+      for (const candidate of element?.querySelectorAll('.page[data-page-number]') || []) {
+        if (container.contains(candidate) && range.intersectsNode(candidate)) pages.add(candidate);
+      }
+    }
+  }
+  for (const page of pages) {
+    const layer = page.querySelector('.textLayer');
+    if (!layer) continue;
     const covering = ranges.filter((range) => range.intersectsNode(layer));
     if (!covering.length) continue;
-    const page = layer.closest('.page[data-page-number]');
     const bounds = highlightSurface(page).getBoundingClientRect();
     const rects = [];
     for (const node of textLayerNodes(layer)) {
@@ -127,6 +141,64 @@ export function captureHighlightAnchors(container, ranges) {
       }
     }
     if (rects.length) anchors.push({ page: Number(page.dataset.pageNumber), rects });
+  }
+  return anchors;
+}
+
+export function cachePdfSelectionPage(page, pageCache) {
+  if (!page) return null;
+  const wrapper = highlightSurface(page);
+  const layer = page.querySelector('.textLayer');
+  const existing = pageCache?.get(page);
+  if (existing?.wrapper === wrapper && existing.layer === layer) return existing;
+  const wrapperRect = wrapper.getBoundingClientRect();
+  const spanEntries = [];
+  const indices = new Map();
+  const spans = page.querySelectorAll('.textLayer span:not(.markedContent)');
+  for (const span of spans) {
+    const node = span.firstChild;
+    if (node?.nodeType !== 3 || !node.length) continue;
+    const rect = span.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    indices.set(node, spanEntries.length);
+    spanEntries.push({ node, rect });
+  }
+  const entry = { wrapper, layer, wrapperRect, spanEntries, indices };
+  pageCache?.set(page, entry);
+  return entry;
+}
+
+export function captureCachedSelectionAnchors(range, pageCache, container) {
+  if (!range || range.collapsed || !container) return [];
+  const { startContainer, endContainer, startOffset, endOffset } = range;
+  const selector = '.page[data-page-number]';
+  const first = startContainer.parentElement?.closest(selector);
+  const last = endContainer.parentElement?.closest(selector);
+  if (!first || !last || !container.contains(first) || !container.contains(last)) return [];
+  const anchors = [];
+  const firstPage = Number(first.dataset.pageNumber);
+  const lastPage = Number(last.dataset.pageNumber);
+  for (let number = firstPage; number <= lastPage; number++) {
+    const page = number === firstPage ? first : number === lastPage ? last
+      : container.querySelector(`.page[data-page-number="${number}"]`);
+    const cached = cachePdfSelectionPage(page, pageCache);
+    if (!cached) continue;
+    const { wrapperRect, spanEntries, indices } = cached;
+    const start = number === firstPage ? indices.get(startContainer) : 0;
+    const end = number === lastPage ? indices.get(endContainer) : spanEntries.length - 1;
+    if (start === undefined || end === undefined || !wrapperRect.width || !wrapperRect.height) continue;
+    const rects = [];
+    for (let index = start; index <= end; index++) {
+      const { node, rect } = spanEntries[index];
+      const from = node === startContainer ? startOffset : 0;
+      const to = node === endContainer ? endOffset : node.length;
+      const boxes = from === 0 && to === node.length ? [rect] : textRects(node, from, to);
+      for (const box of boxes) {
+        const normalized = normalizedRect(box, wrapperRect);
+        if (normalized) rects.push(normalized);
+      }
+    }
+    if (rects.length) anchors.push({ page: number, rects, wrapperRect });
   }
   return anchors;
 }

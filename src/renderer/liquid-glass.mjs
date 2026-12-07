@@ -4,7 +4,7 @@ const surfaces = {
   '.elr-reader-capsule': .12,
   '.elr-parallel-actions': .10,
   '.elr-reading-round, .elr-find, .elr-zoom-menu, .elr-reader-options, .elr-settings-panel, .elr-pdf-outline': 0,
-  '.elr-selection-tools, .elr-popup, .elr-note-bubble, .elr-term-popover, .elr-formula-card': 0,
+  '.elr-selection-tools, .elr-popup, .elr-note-bubble, .elr-formula-card': 0,
   '.elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card], .elr-card-menu, .elr-menu, .elr-agent-model-menu': 0,
   '.elr-pdf-translations.is-parallel, .elr-parallel-status, .elr-workspace-tab, .desktop-update': 0,
   '.pl-dialog, .settings.model-center, .settings.connection-detail, .settings.pdf-password, .report-dialog': 0,
@@ -304,6 +304,9 @@ export function installLiquidGlass(readSettings, subscribe) {
   function gestureActive() {
     return document.getElementById('elr-card-drag-shield')
       || document.querySelector('[data-elr-fold-preview]')
+      || document.querySelector('[data-elr-pdf-selecting]')
+      || document.body.hasAttribute('data-elr-card-holding')
+      || document.body.hasAttribute('data-elr-compare-motion')
       || document.body.classList.contains('elr-card-dragging')
       || document.body.classList.contains('elr-gesturing');
   }
@@ -594,10 +597,16 @@ export function installLiquidGlass(readSettings, subscribe) {
       if (uninitialized.length) initializeReaderMaterials(uninitialized);
       postponeCardSampling();
     }
-    if (document.getElementById('elr-card-drag-shield')) return;
+    if (document.getElementById('elr-card-drag-shield') || document.body.hasAttribute('data-elr-card-holding')
+      || document.querySelector('[data-elr-pdf-selecting]')) return;
     if (cardDropUntil > performance.now()) { updateSoon(); return; }
     for (const record of records) {
       if (record.type === 'attributes') {
+        if (record.attributeName === 'class' && record.target.matches('.elr-pdf-container')) {
+          const withoutSelection = (value) => (value || '').split(/\s+/)
+            .filter((name) => name && name !== 'has-selection-overlay').sort().join(' ');
+          if (withoutSelection(record.oldValue) === withoutSelection(record.target.className)) continue;
+        }
         if (record.target === root || record.target.matches(relevance)) {
           initializeReaderMaterials();
           updateSoon();
@@ -612,7 +621,7 @@ export function installLiquidGlass(readSettings, subscribe) {
     }
   });
   changes.observe(root, {
-    subtree: true, childList: true, attributes: true,
+    subtree: true, childList: true, attributes: true, attributeOldValue: true,
     attributeFilter: ['class', 'open', 'hidden', 'data-desktop-scheme', 'data-elr-page-theme', 'data-reading-mode', 'data-capsule-position', 'data-elr-folding', 'data-elr-fold-preview'],
   });
   settingsChanged();

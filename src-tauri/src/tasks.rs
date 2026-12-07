@@ -1040,7 +1040,8 @@ impl TaskManager {
         let prompt = format!(
             "历史对话：\n{recent_hist}\n\n检索到的论文原文：\n{snippets}\n\n用户问题：{question}\n\n请基于上述论文原文用简体中文回答，并在引用处标注页码（如 [p.3]）。"
         );
-        let out = self.models.complete_model(
+        let mut last_progress = None;
+        let out = self.models.complete_with_progress(
             sel,
             key,
             &format!("{AGENT_PROMPT} {MATH_FORMAT}"),
@@ -1048,6 +1049,13 @@ impl TaskManager {
             None,
             Some(cancel),
             Some(4096),
+            |text| {
+                let now = Instant::now();
+                if last_progress.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(100)) {
+                    Self::set_progress(job, cancel, "answering", text);
+                    last_progress = Some(now);
+                }
+            },
         )?;
         let turn = json!({
             "id": job_id,
@@ -1114,7 +1122,7 @@ fn is_uuid_like(s: &str) -> bool {
 }
 
 fn iso_now() -> String {
-    format!("{}", crate::library_ext::now_ms())
+    crate::library_ext::format_utc_iso_ms(crate::library_ext::now_ms() as u64)
 }
 
 fn split_parallel_result(text: &str) -> Result<Vec<String>, String> {
