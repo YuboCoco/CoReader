@@ -1,0 +1,86 @@
+name: Publish verified CoReader Rust 0.2.7
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-rust-0.2.7.yml]
+  workflow_dispatch:
+
+concurrency: coreader-release-0.2.7
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERIFIED_RUN: '47833782392'
+      RELEASE_TAG: v0.2.7
+    steps:
+      - name: Confirm the tag identifies the tested source
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_sha=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)
+          gh api "repos/$GH_REPO/actions/runs/$VERIFIED_RUN" > "$RUNNER_TEMP/validation.json"
+          jq -e --arg sha "$tag_sha" '
+            .name == "Verify CoReader Rust 0.2.7"
+            and .head_branch == "codex/verify-v0.2.7"
+            and .head_sha == $sha and .conclusion == "success"
+          ' "$RUNNER_TEMP/validation.json"
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.VERIFIED_RUN }}
+          path: packages
+          merge-multiple: true
+      - name: Verify, publish, and verify the public downloads
+        working-directory: packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(
+            CoReader-0.2.7-Setup-win-x64.exe
+            CoReader-0.2.7-win-x64.zip
+            CoReader-0.2.7-mac-arm64.zip
+            CoReader-0.2.7-mac-x64.zip
+          )
+          test "$(wc -l < SHA256SUMS.txt)" -eq "${#files[@]}"
+          diff -u <(printf '%s\n' "${files[@]}" | sort) <(awk '{print $2}' SHA256SUMS.txt | sort)
+          sha256sum --strict -c SHA256SUMS.txt
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            cat > "$RUNNER_TEMP/release-v0.2.7.md" <<'EOF'
+          ## CoReader v0.2.7
+
+          - **阅读与卡片**。改善胶囊起拖、合并拆分和底栏切换，减少拖动时的重复渲染。优化双语对照拖选和术语卡片布局。
+          - **阅读助手与外观**。阅读助手在卡片重排时继续输出，论文分析和图表公式解析显示生成时间。重做北境极光，支持减少动态，并修复 Windows 上「跟随系统」误用浅色的问题。
+          - **设置与更新**。修复用户下载的离线模型无法卸载和壁纸保存目录显示异常。完善更新下载校验和失败回滚。
+          - **平台**。Windows x64 提供安装版和便携版。macOS 提供 Apple Silicon 和 Intel 版，阅读器使用 PDF.js。
+          EOF
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title 'CoReader v0.2.7' --notes-file "$RUNNER_TEMP/release-v0.2.7.md"
+          fi
+          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true ]; then
+            gh release upload "$RELEASE_TAG" "${files[@]}" SHA256SUMS.txt --clobber
+            release_id=$(gh api "repos/$GH_REPO/releases?per_page=50" |
+              jq -er --arg tag "$RELEASE_TAG" '.[] | select(.tag_name == $tag and .draft) | .id')
+            gh api "repos/$GH_REPO/releases/$release_id/assets?per_page=20" > "$RUNNER_TEMP/release-assets.json"
+            test "$(jq length "$RUNNER_TEMP/release-assets.json")" -eq 5
+            for file in "${files[@]}" SHA256SUMS.txt; do
+              expected="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+              jq -e --arg file "$file" --arg digest "$expected" '
+                any(.[]; .name == $file and .state == "uploaded" and .digest == $digest)
+              ' "$RUNNER_TEMP/release-assets.json"
+            done
+            gh release edit "$RELEASE_TAG" --draft=false --latest
+          fi
+          mkdir "$RUNNER_TEMP/downloaded"
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/downloaded"
+          cmp SHA256SUMS.txt "$RUNNER_TEMP/downloaded/SHA256SUMS.txt"
+          cd "$RUNNER_TEMP/downloaded"
+          sha256sum --strict -c SHA256SUMS.txt
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
