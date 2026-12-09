@@ -1,7 +1,35 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { linkedDockKeys, normalizeCardGroups, normalizeDockRows, placeInDock, planCardDrop, planDockedSplit, planFloatingSplit, sideCardGeometry } from '../src/renderer/card-workspace.mjs';
+import { linkedDockKeys, normalizeCardGroups, normalizeDockRows, placeInDock, planCardDrop, planDockedSplit, planFloatingSplit, sideCardGeometry, trackDockPair } from '../src/renderer/card-workspace.mjs';
 import { CARD_KEYS, applyWorkspaceDrop, moveWorkspaceCard, restoreCardWorkspace, saveCardWorkspace, splitWorkspaceGroup } from '../src/renderer/card-registry.mjs';
+
+test('docking a pair requires staying in the same slot until its preview is visible', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let previews = 0;
+  const pair = trackDockPair(() => { previews++; });
+  const left = { row: 0, anchor: 'terms', slot: 'left', split: true };
+  const right = { ...left, slot: 'right', split: false, fillsSlot: true };
+  const line = { row: 0, anchor: 'terms', slot: 'wide', after: true };
+  assert.equal(pair.preview(left), null);
+  t.mock.timers.tick(130);
+  assert.equal(pair.drop(left), null);
+  assert.equal(pair.preview(right), null);
+  t.mock.timers.tick(179);
+  assert.equal(previews, 0);
+  t.mock.timers.tick(1);
+  assert.equal(previews, 1);
+  assert.equal(pair.drop(right), null);
+  assert.deepEqual(pair.preview({ ...right }), right);
+  assert.equal(pair.drop(left), null);
+  assert.equal(pair.drop(right), right);
+  assert.equal(pair.preview(line), line);
+  assert.equal(pair.drop(right), null);
+  assert.equal(pair.drop(line), line);
+  assert.equal(pair.preview(left), null);
+  pair.clear();
+  t.mock.timers.tick(200);
+  assert.equal(previews, 1);
+});
 
 test('card gestures preserve independent columns and swap a dragged pair through its peer', () => {
   const rows = [{ left: 'notes', right: 'terms' }, { left: 'marks', right: 'clock' }, { wide: 'summary' }];

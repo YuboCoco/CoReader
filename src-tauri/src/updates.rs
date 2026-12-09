@@ -13,8 +13,6 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_RELEASES_API: &str = "https://api.github.com/repos/YuboCoco/CoReader/releases/latest";
 const DEFAULT_RELEASES_WEB: &str = "https://github.com/YuboCoco/CoReader/releases/latest";
-const TRUSTED_RELEASE_TAG_PREFIX: &str = "https://github.com/YuboCoco/CoReader/releases/tag/v";
-const TRUSTED_RELEASE_DL_PREFIX: &str = "https://github.com/YuboCoco/CoReader/releases/download/";
 
 /// Coalesces high-frequency download chunk callbacks into smooth UI progress events,
 /// always preserving the initial download-start event and the final 100% completion event.
@@ -139,21 +137,19 @@ fn is_trusted_download_url(url: &str) -> bool {
         || url.starts_with("http://localhost")
 }
 
-fn fetch_sha256sums_url(url: &str, current_version: &str) -> Vec<(String, String)> {
+fn fetch_sha256sums_url(url: &str, current_version: &str) -> Result<Vec<(String, String)>, String> {
     if !is_trusted_download_url(url) {
-        return Vec::new();
+        return Err("校验清单地址不受信任。".into());
     }
     let mut req = HttpRequest::get(url);
     req.timeout = Duration::from_secs(10);
     req.headers
         .push(("User-Agent".into(), format!("CoReader/{current_version}")));
-    let Ok(resp) = http_client::send(&req) else {
-        return Vec::new();
-    };
-    if resp.status < 200 || resp.status >= 300 {
-        return Vec::new();
+    let resp = http_client::send(&req)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("HTTP {}。", resp.status));
     }
-    parse_sha256sums(&resp.text())
+    Ok(parse_sha256sums(&resp.text()))
 }
 
 fn is_matching_rust_win_x64_asset(
@@ -183,31 +179,41 @@ impl UpdateManager {
         let custom_endpoint = std::env::var("COREADER_UPDATE_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let endpoint = custom_endpoint
-            .clone()
-            .unwrap_or_else(|| DEFAULT_RELEASES_API.to_string());
-        let mut req = HttpRequest::get(&endpoint);
+        self.check_at(
+            current_version,
+            custom_endpoint.as_deref().unwrap_or(DEFAULT_RELEASES_API),
+            custom_endpoint.is_none().then_some(DEFAULT_RELEASES_WEB),
+        )
+    }
+
+    fn check_at(
+        &self,
+        current_version: &str,
+        api_endpoint: &str,
+        web_latest_url: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut req = HttpRequest::get(api_endpoint);
         req.timeout = Duration::from_secs(12);
         req.headers
             .push(("Accept".into(), "application/vnd.github+json".into()));
         req.headers
             .push(("User-Agent".into(), format!("CoReader/{current_version}")));
-        let api_result = http_client::send(&req);
-        match api_result {
-            Ok(resp) if resp.status >= 200 && resp.status < 300 => {
+        let api_failure = match http_client::send(&req) {
+            Ok(resp) if (200..300).contains(&resp.status) => {
                 return self.parse_api_release(current_version, &resp.body);
             }
-            Ok(resp) if custom_endpoint.is_none() && (resp.status == 403 || resp.status == 429 || resp.status >= 500) => {
-                return self.check_via_web_redirect(current_version, DEFAULT_RELEASES_WEB, TRUSTED_RELEASE_DL_PREFIX);
+            Ok(resp) if matches!(resp.status, 403 | 429) || resp.status >= 500 => {
+                format!("HTTP {}", resp.status)
             }
             Ok(resp) => return Err(format!("检查更新失败（HTTP {}）。", resp.status)),
-            Err(err) if custom_endpoint.is_none() => {
-                return self
-                    .check_via_web_redirect(current_version, DEFAULT_RELEASES_WEB, TRUSTED_RELEASE_DL_PREFIX)
-                    .map_err(|_| err);
-            }
-            Err(err) => return Err(err),
+            Err(err) => err,
+        };
+        if let Some(web_latest_url) = web_latest_url {
+            return self.check_via_web_redirect(current_version, web_latest_url).map_err(|err| {
+                format!("更新 API 不可用（{api_failure}），GitHub 发布页回退失败。{err}")
+            });
         }
+        Err(format!("检查更新失败（{api_failure}）。"))
     }
 
     fn parse_api_release(&self, current_version: &str, body: &[u8]) -> Result<Value, String> {
@@ -254,7 +260,7 @@ impl UpdateManager {
                         .or_else(|| a.get("url"))
                         .and_then(Value::as_str)
                 })
-                .map(|u| fetch_sha256sums_url(u, current_version))
+                .and_then(|u| fetch_sha256sums_url(u, current_version).ok())
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -272,13 +278,17 @@ impl UpdateManager {
         };
         let sha256 = extract_asset_sha256(chosen, &sums).unwrap_or_default();
 
+        let release_url = payload.get("html_url").and_then(Value::as_str)
+            .filter(|url| !url.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("https://github.com/YuboCoco/CoReader/releases/tag/v{latest}"));
         Ok(json!({
             "available": true,
             "current": current.to_string(),
             "version": latest.to_string(),
             "latest": latest.to_string(),
             "notes": payload.get("body").and_then(Value::as_str).unwrap_or(""),
-            "url": payload.get("html_url").and_then(Value::as_str).unwrap_or(""),
+            "url": release_url,
             "downloadUrl": chosen.get("browser_download_url").or_else(|| chosen.get("url")).and_then(Value::as_str).unwrap_or(""),
             "assetName": chosen.get("name").and_then(Value::as_str).unwrap_or(""),
             "sha256": sha256,
@@ -290,23 +300,26 @@ impl UpdateManager {
         &self,
         current_version: &str,
         web_latest_url: &str,
-        download_base: &str,
     ) -> Result<Value, String> {
+        let web_latest = url::Url::parse(web_latest_url).map_err(|_| "发布页地址无效。")?;
+        let tag_prefix = web_latest.join("tag/v").map_err(|_| "发布页地址无效。")?;
         let mut req = HttpRequest::get(web_latest_url);
         req.timeout = Duration::from_secs(12);
         req.follow_redirects = false;
         req.headers
             .push(("User-Agent".into(), format!("CoReader/{current_version}")));
-        let resp = http_client::send(&req)?;
-        if !(300..400).contains(&resp.status) {
-            return Err(format!("检查更新失败（HTTP {}）。", resp.status));
+        let resp = http_client::send(&req).map_err(|err| format!("读取最新发布页失败。{err}"))?;
+        if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            return Err(format!("读取最新发布页失败（HTTP {}）。", resp.status));
         }
-        let location = resp.header("location").unwrap_or("").trim();
+        let location = resp.header("location")
+            .and_then(|value| web_latest.join(value.trim()).ok())
+            .ok_or("最新发布页缺少版本跳转地址。")?;
         let tag_suffix = location
-            .strip_prefix(TRUSTED_RELEASE_TAG_PREFIX)
-            .or_else(|| location.rsplit("/tag/v").next().filter(|_| location.contains("/releases/tag/v")))
-            .unwrap_or("");
-        let latest = Version::parse(tag_suffix).map_err(|_| "更新版本号无效。")?;
+            .as_str()
+            .strip_prefix(tag_prefix.as_str())
+            .ok_or("最新发布页跳转到了非预期地址。")?;
+        let latest = Version::parse(tag_suffix).map_err(|_| "发布页版本号无效。")?;
         let current = Version::parse(current_version.trim_start_matches('v'))
             .unwrap_or_else(|_| Version::new(0, 1, 0));
         if latest <= current {
@@ -317,18 +330,17 @@ impl UpdateManager {
             }));
         }
 
-        let base = format!("{}/v{latest}", download_base.trim_end_matches('/'));
-        let sums = fetch_sha256sums_url(&format!("{base}/SHA256SUMS.txt"), current_version);
+        let base = web_latest.join(&format!("download/v{latest}/")).map_err(|_| "下载地址无效。")?;
+        let sums = fetch_sha256sums_url(&format!("{base}SHA256SUMS.txt"), current_version)
+            .map_err(|err| format!("读取 v{latest} 的 SHA-256 校验清单失败。{err}"))?;
         let Some((asset_name, sha256)) = sums
             .into_iter()
-            .find(|(name, _)| is_rust_win_x64_installer_name(name, &latest))
+            .find(|(name, _)| {
+                name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    && is_rust_win_x64_installer_name(name, &latest)
+            })
         else {
-            return Ok(json!({
-                "available": false,
-                "current": current.to_string(),
-                "latest": latest.to_string(),
-                "reason": "no-compatible-verified-asset",
-            }));
+            return Err(format!("v{latest} 的校验清单缺少可验证的 Windows x64 安装包。"));
         };
         Ok(json!({
             "available": true,
@@ -336,8 +348,8 @@ impl UpdateManager {
             "version": latest.to_string(),
             "latest": latest.to_string(),
             "notes": "",
-            "url": location,
-            "downloadUrl": format!("{base}/{asset_name}"),
+            "url": location.as_str(),
+            "downloadUrl": format!("{base}{asset_name}"),
             "assetName": asset_name,
             "sha256": sha256,
             "channel": "rust-win-x64",
@@ -537,21 +549,15 @@ mod tests {
             }
         });
 
-        let prev = std::env::var("COREADER_UPDATE_URL").ok();
-        std::env::set_var("COREADER_UPDATE_URL", format!("http://127.0.0.1:{port}/latest"));
+        let endpoint = format!("http://127.0.0.1:{port}/latest");
         let mgr = UpdateManager::default();
-        let r1 = mgr.check("0.2.5-test.1", true).unwrap();
+        let r1 = mgr.check_at("0.2.5-test.1", &endpoint, None).unwrap();
         assert_eq!(r1["available"], false);
-        let r2 = mgr.check("0.2.5-test.1", true).unwrap();
+        let r2 = mgr.check_at("0.2.5-test.1", &endpoint, None).unwrap();
         assert_eq!(r2["available"], false);
-        let r3 = mgr.check("0.2.5-test.1", true).unwrap();
+        let r3 = mgr.check_at("0.2.5-test.1", &endpoint, None).unwrap();
         assert_eq!(r3["available"], true);
         assert_eq!(r3["version"], "0.2.5-test.2");
-        if let Some(p) = prev {
-            std::env::set_var("COREADER_UPDATE_URL", p);
-        } else {
-            std::env::remove_var("COREADER_UPDATE_URL");
-        }
     }
 
     #[test]
@@ -631,47 +637,44 @@ mod tests {
     }
 
     #[test]
-    fn web_redirect_and_sha256sums_fallback_resolves_stable_installer() {
+    fn api_403_falls_back_to_release_redirect_and_requires_sha256() {
         let hash = "c".repeat(64);
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
         let port = listener.local_addr().unwrap().port();
         let sums_body = format!("{hash}  CoReader-0.2.6-Setup-win-x64.exe\n");
-        std::thread::spawn(move || {
-            for (idx, stream) in listener.incoming().flatten().take(2).enumerate() {
+        let server = std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().flatten().take(8).enumerate() {
                 let mut s = stream;
                 let mut buf = [0u8; 2048];
-                let _ = s.read(&mut buf);
-                if idx == 0 {
-                    let resp = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/YuboCoco/CoReader/releases/tag/v0.2.6\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = s.write_all(resp.as_bytes());
-                } else {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        sums_body.len(),
-                        sums_body
-                    );
-                    let _ = s.write_all(resp.as_bytes());
-                }
+                let len = s.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..len]);
+                let (path, status, headers, body) = match idx {
+                    0 | 3 | 5 => ("/api/latest", "403 Forbidden", "", ""),
+                    1 | 4 | 6 => ("/releases/latest", "302 Found", "Location: /releases/tag/v0.2.6\r\n", ""),
+                    2 => ("/releases/download/v0.2.6/SHA256SUMS.txt", "200 OK", "", sums_body.as_str()),
+                    _ => ("/releases/download/v0.2.6/SHA256SUMS.txt", "404 Not Found", "", ""),
+                };
+                assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+                write!(s, "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
 
         let mgr = UpdateManager::default();
-        let res = mgr
-            .check_via_web_redirect(
-                "0.2.5",
-                &format!("http://127.0.0.1:{port}/YuboCoco/CoReader/releases/latest"),
-                &format!("http://127.0.0.1:{port}/YuboCoco/CoReader/releases/download"),
-            )
-            .unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let api = format!("{origin}/api/latest");
+        let web = format!("{origin}/releases/latest");
+        let res = mgr.check_at("0.2.5", &api, Some(&web)).unwrap();
         assert_eq!(res["available"], true);
         assert_eq!(res["version"], "0.2.6");
         assert_eq!(res["assetName"], "CoReader-0.2.6-Setup-win-x64.exe");
         assert_eq!(res["sha256"], hash);
         assert_eq!(
             res["downloadUrl"],
-            format!("http://127.0.0.1:{port}/YuboCoco/CoReader/releases/download/v0.2.6/CoReader-0.2.6-Setup-win-x64.exe")
+            format!("{origin}/releases/download/v0.2.6/CoReader-0.2.6-Setup-win-x64.exe")
         );
+        assert_eq!(mgr.check_at("0.2.6", &api, Some(&web)).unwrap()["available"], false);
+        let err = mgr.check_at("0.2.5", &api, Some(&web)).unwrap_err();
+        assert!(err.contains("HTTP 403") && err.contains("校验清单") && err.contains("HTTP 404"), "{err}");
+        server.join().unwrap();
     }
 }

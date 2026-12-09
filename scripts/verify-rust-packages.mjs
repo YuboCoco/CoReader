@@ -6,6 +6,7 @@ import { access, cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promise
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { prepareProfile } from '../prototypes/tauri-reader/prepare-profile.mjs';
+import { openLibrary } from '../src/library.mjs';
 
 const { version } = JSON.parse(await readFile('package.json', 'utf8'));
 const packages = resolve(process.env.COREADER_RUST_OUT || 'release');
@@ -19,7 +20,7 @@ const exec = (cmd, args) => execFileSync(cmd, args, { stdio: 'inherit', env: tes
 const uninstaller = 'Uninstall.exe';
 const exists = (file) => access(file).then(() => true, () => false);
 
-async function verifyPdf(executable, portable = false) {
+async function verifyPdf(executable, portable = false, expectedVersion = version) {
   const receipt = join(parent, randomUUID() + '.ready');
   const env = { ...testEnv,
     COREADER_TRANSITION_READY: receipt, COREADER_VERIFY_PDF: '1',
@@ -31,7 +32,7 @@ async function verifyPdf(executable, portable = false) {
   try {
     for (let tries = 0; tries < 240; tries++) {
       if (await exists(receipt)) {
-        assert.equal(await readFile(receipt, 'utf8'), version);
+        assert.equal(await readFile(receipt, 'utf8'), expectedVersion);
         console.log('Packaged reader opened and rendered the sample PDF:', executable);
         return;
       }
@@ -45,13 +46,53 @@ async function verifyPdf(executable, portable = false) {
   }
 }
 
+async function upgradeFixture() {
+  const library = openLibrary(profile);
+  try {
+    const { id: paper } = await library.seedSamplePaper(join('assets', 'samples', 'Attention Is All You Need.pdf'));
+    const note = library.createNote(paper);
+    const saved = library.saveNote(note.id, {
+      ...note, title: 'Note before upgrade', page: 1,
+      body: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Keep this note.' }] }] },
+    });
+    const [mark] = library.addMark(paper, {
+      page: 1, kind: 'note', quote: 'Attention Is All You Need', note: 'Annotation before upgrade',
+      rects: [{ x: 0.2, y: 0.2, w: 0.2, h: 0.02 }],
+    });
+    return { paper, saved, mark };
+  } finally {
+    library.close();
+  }
+}
+
 if (process.platform === 'win32' && !process.argv.includes('--portable-only')) {
   const setup = join(packages, `CoReader-${version}-Setup-win-x64.exe`);
   const installed = join(parent, 'installed');
   const reg = `HKCU\\Software\\${isolatedRegistry}\\Uninstall\\CoReader`;
+  const installedExe = join(installed, 'CoReader-Rust-Test.exe');
+  const previousSetup = process.env.COREADER_RUST_PREVIOUS_SETUP;
+  const previousVersion = process.env.COREADER_RUST_PREVIOUS_VERSION;
+  let fixture;
+  if (previousSetup || previousVersion) {
+    assert.ok(previousSetup && previousVersion && previousVersion !== version, 'Specify a distinct previous installer version');
+    fixture = await upgradeFixture();
+    exec(previousSetup, ['--silent', '--dir', installed]);
+    await verifyPdf(installedExe, false, previousVersion);
+  }
   exec(setup, ['--silent', '--dir', installed]);
   exec('reg.exe', ['query', reg, '/v', 'DisplayVersion']);
-  await verifyPdf(join(installed, 'CoReader-Rust-Test.exe'));
+  await verifyPdf(installedExe);
+  if (fixture) {
+    const library = openLibrary(profile);
+    try {
+      assert.ok(library.find(fixture.paper));
+      assert.deepEqual(library.getNote(fixture.saved.id), fixture.saved);
+      assert.deepEqual(library.records(fixture.paper).marks, [fixture.mark]);
+    } finally {
+      library.close();
+    }
+    console.log(`Verified ${previousVersion} to ${version} overwrite with the existing PDF, note, and annotation.`);
+  }
 
   // A normal overwrite must preserve an unrelated user file in the target.
   const preserved = join(installed, 'keep.txt');

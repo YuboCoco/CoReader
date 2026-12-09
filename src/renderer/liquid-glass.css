@@ -23,6 +23,41 @@ html:root :is(.elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card], 
   box-shadow: none;
 }
 
+@media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
+  html:root .elr-sec:is([data-elr-docked-card], [data-elr-floating-card])[data-elr-liquid][data-elr-liquid-ink] {
+    --elr-card-glass-rim-light: rgb(255 255 255 / .74);
+    --elr-card-glass-rim-shade: rgb(26 44 66 / .21);
+    --elr-card-glass-rim-cool: rgb(111 182 250 / .35);
+    --elr-card-glass-rim-warm: rgb(237 169 130 / .29);
+    --elr-frosted-background:
+      radial-gradient(ellipse at 5% 0%, rgb(255 255 255 / calc(var(--elr-liquid-highlight) * .8)), transparent 62%),
+      radial-gradient(ellipse at 100% 100%, color-mix(in srgb, var(--dsw-alias-brand-primary) 9%, transparent), transparent 58%),
+      color-mix(in srgb, var(--elr-liquid-base) calc(100% * var(--elr-liquid-opacity)), transparent);
+    --elr-frosted-filter: blur(6px) saturate(var(--elr-liquid-saturation)) brightness(var(--elr-liquid-brightness));
+    background: var(--elr-frosted-background);
+    backdrop-filter: var(--elr-frosted-filter);
+  }
+
+  html:root .elr-sec:is([data-elr-docked-card], [data-elr-floating-card])[data-elr-liquid][data-elr-liquid-ink="light"] {
+    --elr-card-glass-rim-light: rgb(255 255 255 / .41);
+    --elr-card-glass-rim-shade: rgb(0 0 0 / .34);
+    --elr-card-glass-rim-cool: rgb(110 181 254 / .30);
+    --elr-card-glass-rim-warm: rgb(250 168 121 / .26);
+  }
+
+  @supports (mask-composite: exclude) {
+    html:root .elr-sec:is([data-elr-docked-card], [data-elr-floating-card])[data-elr-liquid][data-elr-liquid-ink]::after {
+      /* Paint only the rounded rim. The card's single backdrop filter stays on its shell. */
+      padding: 2px;
+      background:
+        linear-gradient(151deg, var(--elr-card-glass-rim-light), transparent 35%, var(--elr-card-glass-rim-shade) 82%, transparent),
+        linear-gradient(27deg, var(--elr-card-glass-rim-warm), transparent 34%, transparent 62%, var(--elr-card-glass-rim-cool));
+      mask: linear-gradient(white 0 0) content-box, linear-gradient(white 0 0);
+      mask-composite: exclude;
+    }
+  }
+}
+
 html:root .elr-reading-round[data-elr-liquid]:is(:active, [aria-expanded="true"]) {
   box-shadow: var(--elr-liquid-shadow), inset 0 0 0 28px color-mix(in srgb, currentColor 15%, transparent);
 }
@@ -67,17 +102,56 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
       inset 0 -1px 0 var(--elr-glass-rim-shade);
   }
 
-  html:root .settings:is(.model-center, .connection-detail)[open][data-settings-glass]:not([data-elr-liquid]) {
+  html:root .settings:where(.model-center, .connection-detail:not([data-elr-liquid]))[open][data-settings-glass] {
     background: radial-gradient(ellipse at top left, light-dark(rgb(255 255 255 / .3), rgb(255 255 255 / .1)), transparent 55%),
       light-dark(rgb(255 255 255 / .22), rgb(20 20 24 / .38));
     backdrop-filter: blur(2px) saturate(1.7);
     box-shadow: inset 0 1px 0 var(--elr-glass-rim-light), inset 0 -1px 0 var(--elr-glass-rim-shade);
   }
 
-  /* The curtain stays the same size while the two tinted panes move over it. */
-  html:root .elr-resize-curtain-clip {
+  html:root .settings.model-center[open][data-settings-glass] {
+    --elr-settings-glass-fill: light-dark(
+      color-mix(in srgb, white clamp(18%, calc(30% * var(--elr-liquid-preference-light, 1)), 50%), transparent),
+      color-mix(in srgb, rgb(20 20 24) clamp(26%, calc(43% * var(--elr-liquid-preference-dark, 1)), 62%), transparent)
+    );
+    background: radial-gradient(ellipse at top left, light-dark(rgb(255 255 255 / .3), rgb(255 255 255 / .1)), transparent 55%),
+      var(--elr-settings-glass-fill);
+  }
+
+  html:root :is(.settings:is(.model-center, .connection-detail)[open][data-settings-glass], .elr-marks[data-marks-glass]) {
+    --elr-settings-track: light-dark(rgb(30 50 66 / .09), rgb(8 10 17 / .34));
+    --elr-settings-track-rim: inset 0 1px 0 light-dark(rgb(255 255 255 / .46), rgb(255 255 255 / .11)),
+      inset 0 0 0 1px light-dark(rgb(32 58 76 / .14), rgb(255 255 255 / .08));
+    --elr-settings-control-sheen: linear-gradient(165deg, light-dark(rgb(255 255 255 / .36), rgb(255 255 255 / .13)), transparent 72%);
+    --elr-settings-control-fill: light-dark(rgb(255 255 255 / .44), rgb(255 255 255 / .075));
+    --elr-settings-control-hover: light-dark(rgb(255 255 255 / .74), rgb(255 255 255 / .16));
+    --elr-settings-control-edge: light-dark(rgb(45 75 99 / .22), rgb(255 255 255 / .18));
+    --elr-settings-control-rim: inset 0 1px 0 light-dark(rgb(255 255 255 / .73), rgb(255 255 255 / .17)),
+      inset 0 -1px 0 light-dark(rgb(51 75 92 / .1), rgb(0 0 0 / .25));
+    --elr-settings-selected-fill: light-dark(rgb(255 255 255 / .81), rgb(255 255 255 / .19));
+    --elr-settings-selected-edge: color-mix(in srgb, var(--dsw-alias-brand-primary) 36%, var(--elr-settings-control-edge));
+    --elr-settings-selected-rim: var(--elr-settings-control-rim), 0 2px 7px light-dark(rgb(37 65 86 / .11), rgb(0 0 0 / .29));
+  }
+  html:root .elr-sec[data-elr-liquid][data-elr-liquid-ink="light"] .elr-marks { color-scheme: dark; }
+
+  @supports (appearance: base-select) and selector(select::picker(select)) {
+    html:root .settings.model-center[open][data-settings-glass] select::picker(select) {
+      background: var(--elr-settings-control-sheen),
+        light-dark(rgb(248 251 255 / .84), rgb(22 25 33 / .82));
+      backdrop-filter: blur(12px) saturate(1.55);
+    }
+  }
+
+  html:root .elr-resize-curtain-clip:not(.is-workspace-preview) {
     background: color-mix(in srgb, var(--dsw-alias-bg-base) 26%, transparent);
     backdrop-filter: blur(18px) saturate(var(--elr-glass-saturation));
+  }
+
+  /* Keep the large workspace preview independent of live PDF and card layers. */
+  html:root .elr-resize-curtain-clip.is-workspace-preview {
+    background: radial-gradient(ellipse at 82% 100%, color-mix(in srgb, var(--dsw-alias-brand-primary) 19%, transparent), transparent 72%),
+      radial-gradient(ellipse at 20% 0%, color-mix(in srgb, var(--elr-glass-rim-light) 36%, transparent), transparent 66%),
+      var(--dsw-alias-bg-base);
   }
 
   html:root .elr-resize-curtain-clip > .elr-resize-pane {

@@ -645,6 +645,39 @@ html:root .elr-drag-ghost { justify-items: center; padding-inline: 11px; }
   will-change: transform, opacity;
 }
 .elr-card-drag-shell.is-fold-preview { will-change: transform; }
+.elr-floating-lift-layer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  z-index: 200;
+  pointer-events: none;
+}
+.elr-floating-lift-layer[data-active]::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  cursor: var(--elr-cur-grabbing, grabbing);
+  pointer-events: auto;
+}
+.elr-floating-lift-motion {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  will-change: translate;
+}
+.elr-floating-lift-layer[data-active] > .elr-floating-lift-motion { opacity: 1; }
+.elr-floating-lift-motion > :is(.elr-card-drag-shell, .elr-fold-preview-label) {
+  position: absolute;
+}
+.elr-card-drag-shell.is-floating-lift { will-change: transform; }
+.elr-card-drag-shell.elr-drag-capsule-glass { visibility: hidden; }
+.elr-floating-lift-layer[data-active][data-capsule-glass]:not([data-capsule-vertical]) > .elr-drag-capsule-glass:not(.is-vertical),
+.elr-floating-lift-layer[data-active][data-capsule-glass][data-capsule-vertical] > .elr-drag-capsule-glass.is-vertical {
+  visibility: visible;
+}
+.elr-floating-lift-layer[data-capsule-glass] > .elr-floating-lift-motion { z-index: 200; }
 html:root .elr-sec[data-elr-fold-preview] .elr-album-photo { animation: none; transition: none; }
 .elr-fold-preview-label:not(.is-vertical) {
   max-width: min(42vw, var(--elr-drag-label-span, 320px));

@@ -584,6 +584,10 @@ fn dispatch_phase1_rust(reader: &Reader, action: &str, data: &Value) -> Option<R
             let id = data.get("id").and_then(Value::as_str).unwrap_or("");
             Some(reader.library.research(id))
         }
+        "research-summary-draft" => {
+            let id = data.get("id").and_then(Value::as_str).unwrap_or("");
+            Some(reader.library.summary_draft(id))
+        }
         "research-delete-figure" => {
             let paper = data.get("paper").and_then(Value::as_str).unwrap_or("");
             let figure = data.get("figure").and_then(Value::as_str).unwrap_or("");
@@ -887,18 +891,27 @@ fn open_external_url(address: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "", parsed.as_str()])
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|_| "无法打开系统浏览器。")?;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+        let address: Vec<u16> = parsed.as_str().encode_utf16().chain([0]).collect();
+        let result = unsafe {
+            ShellExecuteW(null_mut(), null(), address.as_ptr(), null(), null(), 1)
+        } as isize;
+        if result <= 32 {
+            return Err(format!("无法打开系统浏览器（Windows 错误 {result}）。"));
+        }
     }
     #[cfg(target_os = "macos")]
-    std::process::Command::new("open")
-        .arg(parsed.as_str())
-        .spawn()
-        .map_err(|_| "无法打开系统浏览器。")?;
+    {
+        let status = std::process::Command::new("open")
+            .arg(parsed.as_str())
+            .status()
+            .map_err(|_| "无法打开系统浏览器。")?;
+        if !status.success() {
+            return Err("无法打开系统浏览器。".into());
+        }
+    }
     Ok(())
 }
 

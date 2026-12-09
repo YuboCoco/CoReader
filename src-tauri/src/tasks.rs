@@ -3,7 +3,9 @@ use crate::library::Library;
 use crate::local_inference::LocalInference;
 use crate::models::{local_model_label, normalize_local_model_id, ModelCenter};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +14,7 @@ use std::time::{Duration, Instant};
 const PAGE_BREAK: &str = "[[COREADER_PAGE_BREAK]]";
 const MATH_FORMAT: &str = r"数学符号和公式使用 KaTeX 兼容 LaTeX，行内 $...$，独立公式 $$...$$，多行使用 \begin{aligned}...\end{aligned}，勿用反引号或 Unicode 上下标代替。";
 const AGENT_PROMPT: &str = "你是严谨的论文阅读助手，只能依据提供的论文原文作答，不得编造不存在的结论。PDF 文本若丢失上下标或分式，只在上下文能支持时还原，否则说明不确定。";
+const AGENT_FOLLOWUP_MARKER: &str = "<<<FOLLOW_UP_QUESTIONS>>>";
 const VALID_ROUTES: &[&str] = &[
     "translate",
     "agent",
@@ -29,6 +32,15 @@ const VALID_ROUTES: &[&str] = &[
 struct ProgressState {
     phase: String,
     text: String,
+    preview: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SummaryDraft {
+    fingerprint: String,
+    notes: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_report: Option<Value>,
 }
 
 struct JobState {
@@ -156,7 +168,7 @@ impl TaskManager {
                 st.done,
                 st.progress
                     .as_ref()
-                    .map(|p| json!({ "phase": p.phase, "text": p.text })),
+                    .map(|p| json!({ "phase": p.phase, "text": p.text, "preview": p.preview })),
                 st.result.clone(),
                 st.error.clone(),
             )
@@ -191,6 +203,7 @@ impl TaskManager {
                 st.progress = Some(ProgressState {
                     phase: phase.to_string(),
                     text: text.to_string(),
+                    preview: None,
                 });
             }
         }
@@ -338,120 +351,233 @@ impl TaskManager {
                 reply["latex"] = json!(latex);
                 Ok(reply)
             }
-            "summary" => {
-                let paper = input.get("paper").and_then(Value::as_str).unwrap_or("");
-                let raw_text = input.get("text").and_then(Value::as_str).unwrap_or("");
-                if raw_text.is_empty() || raw_text.len() > 12_000_000 {
-                    return Err("论文文字超出可处理的范围。".into());
-                }
-                let body = body_only_paper(raw_text);
-                Self::set_progress(job, cancel, "analyzing", "正在分析论文正文…");
-                let max_direct_chars = (sel.context_window * 2).clamp(24_000, 180_000);
-                let (summary_text, actual_model, mode, chunks_total, failed_chunks) =
-                    if body.chars().count() <= max_direct_chars {
-                        let direct_system = format!(
-                            "你是资深学术论文精读专家。请用结构化简体中文 Markdown 输出论文深度分析，涵盖：1) 研究问题与核心贡献；2) 方法架构与关键设计；3) 实验设置、主要结果与消融发现；4) 局限性与启发。{MATH_FORMAT}"
-                        );
-                        let out = self.models.complete_model(
-                            &sel,
-                            &key,
-                            &direct_system,
-                            &json!(format!("以下是论文正文内容：\n\n{body}")),
-                            None,
-                            Some(cancel),
-                            Some(8192),
-                        )?;
-                        (out.text, out.actual_model, "direct", 1usize, 0usize)
-                    } else {
-                        let chunks = split_chunks(&body, 32_000);
-                        let total = chunks.len();
-                        let mut notes = Vec::new();
-                        let mut failed = 0usize;
-                        for (idx, chunk) in chunks.iter().enumerate() {
-                            if cancel.load(Ordering::Acquire) {
-                                return Err("已取消分析。".into());
-                            }
-                            Self::set_progress(
-                                job,
-                                cancel,
-                                "extracting",
-                                &format!("正在分段提炼（{}/{total}）…", idx + 1),
-                            );
-                            let prompt = format!(
-                                "这是论文第 {}/{total} 段正文，请提炼关键研究动机、方法细节、公式与实验数据（简体中文要点）：\n\n{chunk}",
-                                idx + 1
-                            );
-                            let chunk_system = format!("你是学术论文分段提炼助手。{MATH_FORMAT}");
-                            match self.models.complete_model(
-                                &sel,
-                                &key,
-                                &chunk_system,
-                                &json!(prompt),
-                                None,
-                                Some(cancel),
-                                Some(3072),
-                            ) {
-                                Ok(r) => {
-                                    notes.push(format!("### 片段 {}\n{}", idx + 1, r.text));
-                                }
-                                Err(_) => {
-                                    // Retry once before counting as failed
-                                    match self.models.complete_model(
-                                        &sel,
-                                        &key,
-                                        &chunk_system,
-                                        &json!(prompt),
-                                        None,
-                                        Some(cancel),
-                                        Some(3072),
-                                    ) {
-                                        Ok(r) => {
-                                            notes.push(format!("### 片段 {}\n{}", idx + 1, r.text));
-                                        }
-                                        Err(_) => failed += 1,
-                                    }
-                                }
-                            }
-                        }
-                        if notes.is_empty() {
-                            return Err("论文分段提炼全部失败，请检查模型配置后重试。".into());
-                        }
-                        Self::set_progress(job, cancel, "synthesizing", "正在汇总生成完整论文分析…");
-                        let combined = notes.join("\n\n");
-                        let synth_system = format!(
-                            "你是资深学术论文精读专家。请基于分段提炼笔记综合撰写一份完整的简体中文 Markdown 论文分析报告。{MATH_FORMAT}"
-                        );
-                        let synth = self.models.complete_model(
-                            &sel,
-                            &key,
-                            &synth_system,
-                            &json!(combined),
-                            None,
-                            Some(cancel),
-                            Some(8192),
-                        )?;
-                        (synth.text, synth.actual_model, "chunked", total, failed)
-                    };
-                let meta = make_meta(&actual_model);
-                let record = json!({
-                    "format": "detailed-markdown",
-                    "text": summary_text,
-                    "mode": mode,
-                    "coverage": { "total": chunks_total, "completed": chunks_total.saturating_sub(failed_chunks) },
-                    "failedChunks": failed_chunks,
-                    "metadata": meta,
-                });
-                self.library.save_research(paper, "summary", "", &record)?;
-                let mut reply = record;
-                reply["ok"] = json!(true);
-                Ok(reply)
-            }
+            "summary" => self.run_summary(input, &sel, &key, cancel, job, make_meta),
             "references" | "references/segment" | "references/fields" | "references/resolve" => {
                 self.run_references(route, input, &sel, &key, cancel, job, make_meta)
             }
             "agent" => self.run_agent(input, job_id, &sel, &key, cancel, job, make_meta),
             _ => Err("不支持的任务路由。".into()),
         }
+    }
+
+    fn run_summary(
+        &self,
+        input: &Value,
+        sel: &crate::models::ModelSelection,
+        key: &str,
+        cancel: &AtomicBool,
+        job: &Arc<Mutex<JobState>>,
+        make_meta: impl Fn(&str) -> Value,
+    ) -> Result<Value, String> {
+        let began = Instant::now();
+        let paper = input["paper"].as_str().unwrap_or_default();
+        let source = input["text"].as_str().unwrap_or_default();
+        if source.trim().is_empty() || source.len() > 12_000_000 {
+            return Err("论文文字超出可处理的范围。".into());
+        }
+        let body = body_only_paper(source);
+        let retry = !input["summaryDraft"].is_null();
+        let report_limit = (sel.context_window / 4).clamp(256, 4096);
+        let input_budget = (sel.context_window / 10 * 9)
+            .saturating_sub(report_limit + 512);
+        if input_budget < 256 {
+            return Err("模型上下文窗口太小，无法分析论文。".into());
+        }
+        let report_prompt = format!(
+            "你是学术论文精读助手。只根据给出的材料，以简体中文 Markdown 输出分析。依次写：论文概览与贡献、方法与关键公式、实验设置与结果、局限与复现。优先给出可核实的细节和实验数值，概览先写，材料未提供的内容明确说明。{MATH_FORMAT}"
+        );
+        let body_tokens = summary_tokens(&body);
+        let can_direct = body_tokens <= input_budget.min(16_000);
+        let chunk_budget = if can_direct {
+            input_budget.min(6_000).min((body_tokens / 2).max(256))
+        } else {
+            input_budget.min(6_000)
+        };
+        let fingerprint = crate::crypto::hex_encode(&Sha256::digest(
+            format!("summary-v1:{chunk_budget}\n{body}").as_bytes(),
+        ));
+        let saved_draft = serde_json::from_value::<SummaryDraft>(self.library.summary_draft(paper)?)
+            .ok()
+            .filter(|draft| draft.fingerprint == fingerprint);
+        if can_direct && !retry && saved_draft.is_none() {
+            let result = self.stream_summary(
+                sel, key, &report_prompt, &body, report_limit as u32, cancel, job,
+                "analyzing", "正在分析论文正文…",
+            );
+            match result {
+                Ok(out) => {
+                    let record = summary_record(out, "direct", 1, 1, make_meta);
+                    self.library.finish_summary(paper, &record)?;
+                    return Ok(record);
+                }
+                Err(error) => {
+                    let has_preview = job.lock().is_ok_and(|state| {
+                        state.progress.as_ref().is_some_and(|p| p.preview.is_some())
+                    });
+                    if cancel.load(Ordering::Acquire) || body_tokens <= chunk_budget
+                        || !(summary_context_error(&error) || summary_timed_out(&error) && !has_preview) {
+                        return Err(error);
+                    }
+                    Self::set_progress(job, cancel, "extracting", "正文直出未完成，正在切换为分段提炼…");
+                }
+            }
+        }
+
+        let chunks = summary_chunks(&body, chunk_budget);
+        let total = chunks.len();
+        let mut draft = saved_draft.filter(|d| d.notes.len() == total)
+            .unwrap_or_else(|| SummaryDraft { fingerprint, notes: vec![None; total], partial_report: None });
+        let mut completed = draft.notes.iter().flatten().count();
+        if retry && completed == 0 {
+            return Err("当前论文没有匹配的分段笔记，请重新分析。".into());
+        }
+
+        if !retry {
+            let pending: Vec<_> = (0..total).filter(|&index| draft.notes[index].is_none()).collect();
+            let chunk_prompt = format!(
+                "从论文片段中提取精简要点以供后续汇总。保留关键方法、定义、实验指标与数值、局限。只记录片段提供的信息，避免复述。{MATH_FORMAT}"
+            );
+            let map_deadline = began + Duration::from_secs(300);
+            let note_limit = (report_limit / 3).clamp(128, 1200) as u32;
+            let mut cursor = 0;
+            let mut concurrency = 2;
+            Self::set_progress(job, cancel, "extracting", &format!("正在分段提炼，已完成 {completed}/{total} 段"));
+            while cursor < pending.len() && Instant::now() < map_deadline {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("已取消分析。".into());
+                }
+                let end = (cursor + concurrency).min(pending.len());
+                let mut throttled = false;
+                let mut recover = Vec::new();
+                std::thread::scope(|scope| -> Result<(), String> {
+                    let (send, receive) = std::sync::mpsc::channel();
+                    for &index in &pending[cursor..end] {
+                        let send = send.clone();
+                        let system = &chunk_prompt;
+                        let fragment = chunks[index];
+                        scope.spawn(move || {
+                            let result = self.summary_note(sel, key, system, fragment, index, total, note_limit, cancel);
+                            let _ = send.send((index, result));
+                        });
+                    }
+                    drop(send);
+                    for (index, result) in receive {
+                        match result {
+                            Ok(note) => {
+                                draft.notes[index] = Some(note);
+                                self.library.save_research(paper, "summary-draft", "", &json!(&draft))?;
+                                completed += 1;
+                            }
+                            Err(ref error) if summary_rate_limited(error) => {
+                                throttled = true;
+                                recover.push(index);
+                            }
+                            Err(ref error) if summary_context_error(error) || summary_timed_out(error) => {
+                                recover.push(index);
+                            }
+                            Err(_) => {}
+                        }
+                        Self::set_progress(job, cancel, "extracting", &format!("正在分段提炼，已完成 {completed}/{total} 段"));
+                    }
+                    Ok(())
+                })?;
+                if throttled {
+                    concurrency = 1;
+                    Self::set_progress(job, cancel, "throttled", &format!("模型限流，改为逐段提炼，已完成 {completed}/{total} 段"));
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                for index in recover {
+                    if cancel.load(Ordering::Acquire) || Instant::now() >= map_deadline {
+                        break;
+                    }
+                    let fragment = chunks[index];
+                    let retry_budget = summary_tokens(fragment).div_ceil(2).max(1);
+                    let (first, second) = fragment.split_at(summary_prefix(fragment, retry_budget).len());
+                    if second.trim().is_empty() {
+                        continue;
+                    }
+                    Self::set_progress(job, cancel, "extracting", &format!("正在重试第 {} 段，已完成 {completed}/{total} 段", index + 1));
+                    let mut notes = Vec::new();
+                    for part in [first, second] {
+                        if cancel.load(Ordering::Acquire) || Instant::now() >= map_deadline {
+                            break;
+                        }
+                        match self.summary_note(sel, key, &chunk_prompt, part, index, total, note_limit / 2, cancel) {
+                            Ok(note) => notes.push(note),
+                            Err(_) => break,
+                        }
+                    }
+                    if notes.len() == 2 {
+                        draft.notes[index] = Some(notes.join("\n\n"));
+                        self.library.save_research(paper, "summary-draft", "", &json!(&draft))?;
+                        completed += 1;
+                    }
+                }
+                cursor = end;
+            }
+        }
+
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消分析。".into());
+        }
+        if completed == 0 {
+            return Err("分段提炼未完成，请检查模型连接或尝试其他模型。".into());
+        }
+        let per_note = input_budget.saturating_sub(completed * 16) / completed;
+        if per_note < 64 {
+            return Err(format!("汇总需要更大的模型上下文，已保存 {completed}/{total} 段笔记。"));
+        }
+        let notes = draft.notes.iter().enumerate().filter_map(|(index, note)| {
+            note.as_deref().map(|note| format!("### 片段 {}\n{}", index + 1, summary_prefix(note, per_note)))
+        }).collect::<Vec<_>>().join("\n\n");
+        let synth_prompt = format!(
+            "{report_prompt}\n将分段笔记综合成一份连贯的正文分析。已提炼 {completed}/{total} 段，若覆盖不完整，请明确说明。"
+        );
+        let out = self.stream_summary(
+            sel, key, &synth_prompt, &notes, report_limit as u32, cancel, job,
+            "synthesizing", &format!("正在汇总报告，已提炼 {completed}/{total} 段"),
+        ).map_err(|error| format!("汇总失败，已保存 {completed}/{total} 段笔记。{error}"))?;
+        let record = summary_record(out, "chunked", total, completed, make_meta);
+        if completed == total {
+            self.library.finish_summary(paper, &record)?;
+        } else {
+            draft.partial_report = Some(record.clone());
+            self.library.save_research(paper, "summary-draft", "", &json!(&draft))?;
+        }
+        Ok(record)
+    }
+
+    fn summary_note(
+        &self, sel: &crate::models::ModelSelection, key: &str, system: &str,
+        text: &str, index: usize, total: usize, max_tokens: u32, cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        let input = json!(format!("第 {}/{total} 段：\n\n{text}", index + 1));
+        self.models.complete_model(sel, key, system, &input, None, Some(cancel), Some(max_tokens))
+            .map(|out| out.text)
+    }
+
+    fn stream_summary(
+        &self, sel: &crate::models::ModelSelection, key: &str, system: &str,
+        text: &str, max_tokens: u32, cancel: &AtomicBool, job: &Arc<Mutex<JobState>>,
+        phase: &str, label: &str,
+    ) -> Result<crate::models::CompletionResult, String> {
+        Self::set_progress(job, cancel, phase, label);
+        let mut last = None;
+        self.models.complete_with_progress(
+            sel, key, system, &json!(text), None, Some(cancel), Some(max_tokens),
+            |preview| {
+                let now = Instant::now();
+                if last.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(140))
+                    && !cancel.load(Ordering::Acquire) {
+                    if let Ok(mut st) = job.lock() {
+                        st.progress = Some(ProgressState {
+                            phase: phase.into(), text: label.into(), preview: Some(preview.into()),
+                        });
+                    }
+                    last = Some(now);
+                }
+            },
+        )
     }
 
     fn run_translate(&self, input: &Value, cancel: &AtomicBool) -> Result<Value, String> {
@@ -1041,31 +1167,43 @@ impl TaskManager {
             "历史对话：\n{recent_hist}\n\n检索到的论文原文：\n{snippets}\n\n用户问题：{question}\n\n请基于上述论文原文用简体中文回答，并在引用处标注页码（如 [p.3]）。"
         );
         let mut last_progress = None;
+        let mut last_preview = String::new();
         let out = self.models.complete_with_progress(
             sel,
             key,
-            &format!("{AGENT_PROMPT} {MATH_FORMAT}"),
+            &format!(
+                "{AGENT_PROMPT} {MATH_FORMAT}\n回答完成后另起一行，先输出 {AGENT_FOLLOWUP_MARKER}，接着输出 JSON 字符串数组，恰好包含三条简短、互不重复、紧扣本轮回答和论文原文的追问。不要使用 Markdown 代码围栏。"
+            ),
             &json!(prompt),
             None,
             Some(cancel),
             Some(4096),
             |text| {
                 let now = Instant::now();
-                if last_progress.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(100)) {
-                    Self::set_progress(job, cancel, "answering", text);
+                let preview = split_agent_answer(text, true).0;
+                if preview != last_preview && last_progress.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(100)) {
+                    Self::set_progress(job, cancel, "answering", preview);
+                    preview.clone_into(&mut last_preview);
                     last_progress = Some(now);
                 }
             },
         )?;
+        let (answer, trailer) = split_agent_answer(&out.text, false);
+        if answer.is_empty() {
+            return Err("阅读助手没有返回可保存的回答，请重试。".into());
+        }
+        let citations = extract_page_citations(answer, input["pageCount"].as_u64().unwrap_or(0) as usize);
+        let cited_page = citations.first().and_then(|citation| citation["page"].as_u64());
+        let followups = agent_followups(trailer, question, cited_page.unwrap_or(current_page));
         let turn = json!({
             "id": job_id,
             "question": question,
-            "answer": out.text.trim(),
+            "answer": answer,
             "mode": mode,
             "page": current_page,
-            "citations": extract_page_citations(&out.text, input["pageCount"].as_u64().unwrap_or(0) as usize),
+            "citations": citations,
             "quotes": input["quotes"].as_array().map(|items| items.iter().take(6).collect::<Vec<_>>()).unwrap_or_default(),
-            "followUps": [],
+            "followUps": followups,
             "metadata": make_meta(&out.actual_model),
         });
         let saved = self.library.append_agent_turn(paper, &turn)?;
@@ -1161,22 +1299,73 @@ fn extract_references_section(text: &str) -> String {
     slice.chars().take(40_000).collect()
 }
 
-fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    for para in text.split("\n\n") {
-        if current.chars().count() + para.chars().count() > max_chars && !current.is_empty() {
-            chunks.push(std::mem::take(&mut current));
+fn summary_token_units(ch: char) -> usize {
+    if ch.is_ascii() { 2 } else { 9 }
+}
+
+fn summary_tokens(text: &str) -> usize {
+    text.chars().map(summary_token_units).sum::<usize>().div_ceil(6)
+}
+
+fn summary_prefix(text: &str, budget: usize) -> &str {
+    let mut units = 0;
+    for (index, ch) in text.char_indices() {
+        units += summary_token_units(ch);
+        if units > budget * 6 {
+            return &text[..index];
         }
-        if !current.is_empty() {
-            current.push_str("\n\n");
-        }
-        current.push_str(para);
     }
-    if !current.is_empty() {
-        chunks.push(current);
+    text
+}
+
+fn summary_chunks(mut text: &str, budget: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    while !text.trim_start().is_empty() {
+        text = text.trim_start();
+        let prefix = summary_prefix(text, budget);
+        if prefix.len() == text.len() {
+            chunks.push(text.trim_end());
+            break;
+        }
+        let split = prefix.rfind("\n\n").filter(|index| *index >= prefix.len() / 2)
+            .or_else(|| prefix.rfind(char::is_whitespace))
+            .filter(|index| *index >= prefix.len() / 2)
+            .unwrap_or(prefix.len());
+        chunks.push(text[..split].trim_end());
+        text = &text[split..];
     }
     chunks
+}
+
+fn summary_context_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("context length") || error.contains("context_length")
+        || error.contains("context window") || error.contains("too many tokens")
+        || error.contains("上下文长度")
+}
+
+fn summary_rate_limited(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("429") || error.contains("rate limit") || error.contains("rate_limit")
+        || error.contains("too many requests") || error.contains("限流")
+}
+
+fn summary_timed_out(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("timeout") || error.contains("timed out")
+        || error.contains("超时") || error.contains("504")
+}
+
+fn summary_record(
+    out: crate::models::CompletionResult, mode: &str, total: usize, completed: usize,
+    make_meta: impl Fn(&str) -> Value,
+) -> Value {
+    json!({
+        "ok": true, "format": "detailed-markdown", "text": out.text, "mode": mode,
+        "coverage": { "total": total, "completed": completed },
+        "failedChunks": total - completed,
+        "metadata": make_meta(&out.actual_model),
+    })
 }
 
 fn strip_code_fences(text: &str) -> &str {
@@ -1301,6 +1490,41 @@ fn select_relevant_pages(pages: &[Value], question: &str, mode: &str, current_pa
         .join("\n\n")
 }
 
+fn split_agent_answer(text: &str, streaming: bool) -> (&str, Option<&str>) {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if let Some(trailer) = line.trim_start().strip_prefix(AGENT_FOLLOWUP_MARKER) {
+            let start = offset + line.len() - trailer.len();
+            return (text[..offset].trim_end(), Some(text[start..].trim()));
+        }
+        offset += line.len();
+    }
+    let (previous, last) = text.rsplit_once('\n').unwrap_or(("", text));
+    let last = last.trim_start();
+    if streaming && !last.is_empty() && AGENT_FOLLOWUP_MARKER.starts_with(last) {
+        return (previous.trim(), None);
+    }
+    (text.trim(), None)
+}
+
+fn agent_followups(trailer: Option<&str>, question: &str, page: u64) -> Vec<String> {
+    let normalize = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let comparison_key = |value: &str| value.trim_end_matches(['?', '？', '.', '。']).to_lowercase();
+    let mut seen = std::collections::HashSet::from([comparison_key(&normalize(question))]);
+    let parsed = trailer.and_then(|value| serde_json::from_str::<Vec<Value>>(value).ok()).unwrap_or_default();
+    let fallback = [
+        format!("第 {page} 页的原文如何支撑这段回答？"),
+        "刚才提到的方法依赖哪些假设？".to_owned(),
+        "论文中有哪些实验或结果可以验证刚才的解释？".to_owned(),
+        "这段回答涉及的结论有哪些适用范围或局限？".to_owned(),
+    ];
+    parsed.iter().filter_map(Value::as_str).chain(fallback.iter().map(String::as_str))
+        .map(normalize)
+        .filter(|value| !value.is_empty() && value.chars().count() <= 100 && seen.insert(comparison_key(value)))
+        .take(3)
+        .collect()
+}
+
 fn extract_page_citations(answer: &str, max_page: usize) -> Vec<Value> {
     let re = Regex::new(r"\[p\.(\d+)\]").unwrap();
     let mut seen = std::collections::BTreeSet::new();
@@ -1317,6 +1541,23 @@ fn extract_page_citations(answer: &str, max_page: usize) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_followups_keep_metadata_out_of_the_answer_and_fill_missing_items() {
+        let text = "原文支持这项结论。[p.5]\r\n<<<FOLLOW_UP_QUESTIONS>>>\r\n[\"  为什么成立？ \", \"为什么成立?\", 12, \"原问题?\"]";
+        let (answer, trailer) = split_agent_answer(text, false);
+        assert_eq!(answer, "原文支持这项结论。[p.5]");
+        let questions = agent_followups(trailer, "原问题？", 5);
+        assert_eq!(questions.len(), 3);
+        assert_eq!(questions[0], "为什么成立？");
+        assert!(questions[1].contains("第 5 页"));
+        let partial = format!("{answer}\n<<<FOLLOW_UP_");
+        assert_eq!(split_agent_answer(&partial, true), (answer, None));
+        assert_eq!(split_agent_answer(text, true).0, answer);
+        assert_eq!(agent_followups(Some("malformed"), "原问题", 5).len(), 3);
+        let valid = agent_followups(Some(r#"["实验如何设计？","有哪些对照？","结果如何解释？"]"#), "原问题", 5);
+        assert_eq!(valid, ["实验如何设计？", "有哪些对照？", "结果如何解释？"]);
+    }
 
     #[test]
     fn visual_routes_distinguish_formula_table_and_figure() {
@@ -1343,6 +1584,18 @@ mod tests {
         let body = body_only_paper(&doc);
         assert!(body.contains("Introduction"));
         assert!(!body.contains("Vaswani"));
+    }
+
+    #[test]
+    fn summary_chunks_bound_long_paragraphs_and_keep_all_unicode_text() {
+        let source = format!("{}\n\n{}", "results and metrics ".repeat(120), "公式与实验结果".repeat(200));
+        let chunks = summary_chunks(&source, 256);
+        assert!(chunks.len() > 3);
+        assert!(chunks.iter().all(|chunk| summary_tokens(chunk) <= 256));
+        assert_eq!(
+            chunks.concat().split_whitespace().collect::<Vec<_>>().join(""),
+            source.split_whitespace().collect::<Vec<_>>().join(""),
+        );
     }
 
     #[test]

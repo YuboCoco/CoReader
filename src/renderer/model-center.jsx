@@ -29,7 +29,7 @@ import { reduceMotion } from './surface-motion.js';
 import { notifyOfflineModelsChanged, useOfflineModels } from './offline-models.js';
 import { StableLabel } from './stable-label.jsx';
 
-export function ModelCenter({ api = window.reader, version, availableUpdate, initialTab = 'models', initialSection = '', navigationKey = 0, onUpdateFound, onClose, onSave, onConnectionsChange, onReplayTour }) {
+export function ModelCenter({ api = window.reader, version, availableUpdate, initialTab = 'models', initialSection = '', navigationKey = 0, onUpdateFound, onOpenUpdate, onClose, onSave, onConnectionsChange, onReplayTour }) {
   const dialog = useRef(null);
   const mounted = useRef(false);
   const connectionUpdates = useRef({});
@@ -41,11 +41,15 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
   const [accountProblem, setAccountProblem] = useState(null);
   const [updating, setUpdating] = useState(0);
   const [tab, setTab] = useState(() => (['models', 'display', 'reading'].includes(initialTab) ? initialTab : 'models'));
+  const [surfaceReady, setSurfaceReady] = useState(false);
+  const [visitedTabs, setVisitedTabs] = useState([]);
   const [highlightedSection, setHighlightedSection] = useState('');
   const [display, setDisplay] = useState(() => readReaderSettings());
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMessage, setUpdateMessage] = useState('');
-  const offline = useOfflineModels(api?.offlineModels);
+  const tabMounted = (id) => surfaceReady && (tab === id || visitedTabs.includes(id));
+  const modelsMounted = tabMounted('models');
+  const offline = useOfflineModels(modelsMounted ? api?.offlineModels : null);
 
   async function checkUpdateNow() {
     if (checkingUpdate) return;
@@ -74,13 +78,25 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
 
   useLayoutEffect(() => {
     const node = dialog.current;
+    mounted.current = true;
     node.showModal();
     primeGlassSurface(node);
-    return () => { if (node.open) node.close(); };
+    let timer;
+    const frame = requestAnimationFrame(() => { timer = setTimeout(() => setSurfaceReady(true), 0); });
+    return () => {
+      mounted.current = false;
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+      if (node.open) node.close();
+    };
   }, []);
 
   useEffect(() => {
-    mounted.current = true;
+    if (surfaceReady) setVisitedTabs((previous) => previous.includes(tab) ? previous : [...previous, tab]);
+  }, [surfaceReady, tab]);
+
+  useEffect(() => {
+    if (!modelsMounted) return;
     api.getModel().then((config) => {
       if (mounted.current) setValue(config);
     }).catch((error) => {
@@ -98,13 +114,15 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
         if (!connectionUpdates.current[provider]) applyConnection({ provider, models: [], problem: error.message });
       });
     }
-    return () => { mounted.current = false; };
-  }, []);
+  }, [api, modelsMounted]);
 
   useEffect(() => {
     const nextTab = ['models', 'display', 'reading'].includes(initialTab) ? initialTab : 'models';
     setTab(nextTab);
-    if (!initialSection) {
+  }, [initialTab, navigationKey]);
+
+  useEffect(() => {
+    if (!initialSection || !surfaceReady) {
       setHighlightedSection('');
       return undefined;
     }
@@ -123,7 +141,7 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
       window.cancelAnimationFrame(raf);
       if (timer) window.clearTimeout(timer);
     };
-  }, [initialTab, initialSection, navigationKey]);
+  }, [initialTab, initialSection, navigationKey, surfaceReady]);
 
   async function refresh(provider, force = true) {
     connectionUpdates.current[provider] = true;
@@ -204,7 +222,9 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
         <div className="model-center-version">
           {version && <span>CoReader {version}</span>}
           {api?.checkForUpdate && (availableUpdate ? (
-            <a href={availableUpdate.url}>查看新版 {availableUpdate.version}</a>
+            <button type="button" className="model-center-update-check" onClick={onOpenUpdate}>
+              查看新版 {availableUpdate.version}
+            </button>
           ) : (
             <button type="button" className="model-center-update-check" disabled={checkingUpdate} onClick={checkUpdateNow}>
               {checkingUpdate ? '检查中…' : '检查更新'}
@@ -216,7 +236,7 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
           <button type="button" className="quiet" aria-label="关闭设置" onClick={close}>×</button>
         </div>
       </header>
-      <div className="model-center-tabs" role="tablist" aria-label="设置分类">
+      <div className="model-center-tabs" data-active-tab={tab} role="tablist" aria-label="设置分类">
         {tabs.map((item, index) => {
           const selected = tab === item.id;
           return <button key={item.id} id={'model-center-tab-' + item.id} type="button" role="tab"
@@ -226,6 +246,7 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
       </div>
     </div>
     <section id="model-center-panel-models" role="tabpanel" aria-labelledby="model-center-tab-models" className="model-center-pane" hidden={tab !== 'models'}>
+      {modelsMounted && <>
       {problem && <p className="model-center-error" role="alert">{problem}</p>}
       <AccountConnections api={api} connections={connections} glassEnabled={display.glassEnabled !== false} tone={tone} onUpdate={update} onRefresh={(provider, force) => provider === 'chatgpt'
         ? useAccount(() => api.chatgptStatus(), 'refresh') : refresh(provider, force)}
@@ -239,12 +260,13 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
           {[0, 1, 2].map((row) => <div key={row} aria-hidden="true"><span /><span /><span /></div>)}
         </div>}
       {api?.offlineModels && <OfflineModelDownloads service={api.offlineModels} offline={offline} />}
+      </>}
     </section>
     <section id="model-center-panel-display" role="tabpanel" aria-labelledby="model-center-tab-display" className="model-center-pane" hidden={tab !== 'display'}>
-      <DisplaySettings api={api} value={display} onChange={updateDisplay} highlightedSection={highlightedSection} />
+      {tabMounted('display') && <DisplaySettings api={api} value={display} onChange={updateDisplay} highlightedSection={highlightedSection} />}
     </section>
     <section id="model-center-panel-reading" role="tabpanel" aria-labelledby="model-center-tab-reading" className="model-center-pane" hidden={tab !== 'reading'}>
-      <ReadingSettings value={display} onChange={updateDisplay} onReplayTour={onReplayTour} />
+      {tabMounted('reading') && <ReadingSettings value={display} onChange={updateDisplay} onReplayTour={onReplayTour} />}
     </section>
   </dialog>;
 }
@@ -292,7 +314,7 @@ function OfflineModelDownloads({ service, offline }) {
           {running ? <> · 下载 <span className="stable-percent">{progress?.id === model.id ? progress.percent : 0}%</span></> : !model.installed && ' · 未安装'}
         </span></span>
         <div className="offline-model-actions">
-          <button type="button" disabled={!running && busy}
+          <button type="button" className={running ? undefined : downloaded ? 'is-destructive' : 'primary'} disabled={!running && busy}
             onClick={() => running ? service.cancel().catch(() => setProblem('无法取消下载。'))
               : downloaded ? void run('remove', () => service.remove(model.id)) : void run(model.id, () => service.download(model.id))}>
             <StableLabel busy={running}>{running ? '取消下载' : downloaded ? '卸载' : bundled ? '下载到模型目录' : '下载'}</StableLabel>

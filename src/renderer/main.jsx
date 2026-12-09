@@ -159,6 +159,7 @@ function ReleaseNotes({ notes }) {
 function UpdateDialog({ update, currentVersion, state, onStart, onCancelDownload, onIgnore, onClose }) {
   const modal = useRef(null);
   const { stage, progress, errorText } = state;
+  const [releaseLinkError, setReleaseLinkError] = useState('');
 
   useEffect(() => {
     modal.current?.showModal();
@@ -169,6 +170,16 @@ function UpdateDialog({ update, currentVersion, state, onStart, onCancelDownload
       onCancelDownload();
     }
     onIgnore();
+  }
+
+  async function openReleasePage() {
+    setReleaseLinkError('');
+    try {
+      await api.openLink(update.url);
+      onClose();
+    } catch (error) {
+      setReleaseLinkError(error?.message || '无法打开发布页，请检查系统默认浏览器设置。');
+    }
   }
 
   const busy = stage === 'downloading' || stage === 'installing';
@@ -206,11 +217,11 @@ function UpdateDialog({ update, currentVersion, state, onStart, onCancelDownload
       </div>
     )}
     {errorText && <p className="form-error" role="alert">{errorText}</p>}
+    {releaseLinkError && <p className="form-error" role="alert">{releaseLinkError}</p>}
     <footer className="update-dialog-footer">
-      <button type="button" className="quiet update-release-link" onClick={() => {
-        api.openLink(update.url).catch(() => {});
-        onClose();
-      }}>前往 Release 页面</button>
+      {update.url && <button type="button" className="quiet update-release-link" onClick={openReleasePage}>
+        前往 Release 页面
+      </button>}
       <div className="dialog-actions">
         {stage === 'downloading' ? (
           <>
@@ -226,6 +237,37 @@ function UpdateDialog({ update, currentVersion, state, onStart, onCancelDownload
       </div>
     </footer>
   </dialog>;
+}
+
+class ReaderRecovery extends React.Component {
+  state = { failed: false, retried: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch(error, info) {
+    console.error('CoReader reading surface failed:', error, info.componentStack);
+    try {
+      sessionStorage.setItem('coreader:last-reader-error', JSON.stringify({
+        at: new Date().toISOString(),
+        message: error?.message || String(error),
+        stack: error?.stack,
+        componentStack: info.componentStack,
+      }));
+    } catch {}
+  }
+
+  render() {
+    if (!this.state.failed) return React.cloneElement(this.props.children, { recovering: this.state.retried });
+    return <section className="desktop-reader-recovery" role="alert">
+      <h2>阅读器暂时无法显示</h2>
+      <button type="button" className="elr-btn" onClick={() => {
+        this.props.onRetry();
+        this.setState({ failed: false, retried: true });
+      }}>重新打开阅读器</button>
+    </section>;
+  }
 }
 
 function App({ issue: startupIssue, onReady }) {
@@ -248,6 +290,10 @@ function App({ issue: startupIssue, onReady }) {
   const openModelCenter = (target) => {
     const opts = target && typeof target === 'object' && ('tab' in target || 'section' in target) ? target : {};
     setModelCenter({ tab: opts.tab || 'models', section: opts.section || '', nonce: Date.now() });
+  };
+  const openUpdateDetails = () => {
+    setModelCenter(null);
+    setUpdateModalOpen(true);
   };
 
   useEffect(() => {
@@ -370,7 +416,9 @@ function App({ issue: startupIssue, onReady }) {
     {issue && <aside className="desktop-error" role="alert">
       <span>{issue}</span><button className="quiet" aria-label="关闭提示" onClick={() => setIssue('')}>×</button>
     </aside>}
-    <Reader t={translate} version={version} availableUpdate={update} updateState={updateState} onOpenUpdate={() => setUpdateModalOpen(true)} nativeFullscreen={nativeFullscreen} modelRevision={revision} onModelSettings={openModelCenter} onPdfPassword={setPassword} />
+    <ReaderRecovery onRetry={() => setPassword(null)}>
+      <Reader t={translate} version={version} availableUpdate={update} updateState={updateState} onOpenUpdate={openUpdateDetails} nativeFullscreen={nativeFullscreen} modelRevision={revision} onModelSettings={openModelCenter} onPdfPassword={setPassword} />
+    </ReaderRecovery>
     {password && <PdfPassword request={password} onClose={() => setPassword(null)} />}
     {update && updateModalOpen && <UpdateDialog
       update={update}
@@ -386,12 +434,12 @@ function App({ issue: startupIssue, onReady }) {
     />}
     {modelCenter && <ModelCenter version={version} availableUpdate={update}
       initialTab={modelCenter.tab} initialSection={modelCenter.section} navigationKey={modelCenter.nonce}
+      onOpenUpdate={openUpdateDetails}
       onUpdateFound={(next) => {
         setUpdate(next);
         if (next) {
           writeIgnoredUpdateVersion('');
-          setModelCenter(null);
-          setUpdateModalOpen(true);
+          openUpdateDetails();
         }
       }}
       onClose={() => setModelCenter(null)}

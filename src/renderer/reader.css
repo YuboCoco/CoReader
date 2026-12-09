@@ -38,6 +38,16 @@ button, input, select, textarea { font: inherit; }
   -webkit-app-region: drag;
 }
 .desktop-error { display: flex; flex: 0 0 auto; justify-content: space-between; align-items: center; padding: 4px 13px; color: var(--dsw-alias-state-error-primary); }
+.desktop-reader-recovery {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+}
+.desktop-reader-recovery h2 { margin: 0; font-size: 18px; }
 .desktop-update {
   --elr-frosted-fill: var(--elr-glass-floating-fill);
   --elr-frosted-blur: var(--elr-glass-floating-blur);
@@ -245,10 +255,73 @@ html:root dialog.settings[open] { max-inline-size: calc(100vw - 32px); max-block
 .model-center-update-status { font-size: 12px; color: var(--dsw-alias-label-tertiary); }
 .settings .model-center-header .quiet { width: 32px; height: 32px; padding: 0; border-radius: 50%; font-size: 20px; line-height: 1; }
 .settings .model-center-header .quiet:hover { background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 70%, transparent); }
-.model-center-tabs, .kimi-connection-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 4px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--dsw-alias-bg-base) 40%, transparent); }
-.settings :is(.model-center-tabs, .kimi-connection-tabs) button { min-height: 32px; padding: 4px 12px; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--dsw-alias-label-secondary); }
-.settings :is(.model-center-tabs, .kimi-connection-tabs) button:hover { color: var(--dsw-alias-label-primary); }
-.settings :is(.model-center-tabs, .kimi-connection-tabs) button:is([aria-pressed="true"], [aria-selected="true"]) { background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 75%, transparent); border-color: var(--dsw-alias-border-l1); color: var(--dsw-alias-brand-primary); }
+.model-center-tabs, .kimi-connection-tabs, .elr-marks-filter { display: grid; gap: 4px; padding: 4px; border-radius: 999px; background: var(--elr-settings-track); }
+:is(.model-center-tabs, .elr-marks-filter) {
+  --elr-segment-inset: 4px;
+  --elr-segment-gap: 4px;
+  --elr-segment-count: 3;
+  position: relative;
+  isolation: isolate;
+  overflow: clip;
+  grid-template-columns: repeat(var(--elr-segment-count), minmax(0, 1fr));
+  gap: var(--elr-segment-gap);
+  padding: var(--elr-segment-inset);
+  box-shadow: var(--elr-settings-track-rim);
+}
+:is(.model-center-tabs, .elr-marks-filter)::before {
+  content: "";
+  position: absolute;
+  inset-block: var(--elr-segment-inset);
+  inset-inline-start: var(--elr-segment-inset);
+  z-index: 0;
+  inline-size: calc((100% - 2 * var(--elr-segment-inset) - (var(--elr-segment-count) - 1) * var(--elr-segment-gap)) / var(--elr-segment-count));
+  box-sizing: border-box;
+  pointer-events: none;
+  border: 1px solid var(--elr-settings-selected-edge);
+  border-radius: 999px;
+  background: var(--elr-settings-control-sheen), var(--elr-settings-selected-fill);
+  box-shadow: var(--elr-settings-selected-rim);
+  translate: 0;
+  transition: translate var(--duration-column) var(--ease-spring);
+}
+:is(.model-center-tabs[data-active-tab="display"], .elr-marks-filter[data-active-tab="hl"])::before { translate: calc(100% + var(--elr-segment-gap)) 0; }
+:is(.model-center-tabs[data-active-tab="reading"], .elr-marks-filter[data-active-tab="note"])::before { translate: calc(200% + 2 * var(--elr-segment-gap)) 0; }
+.elr-marks-filter[data-active-tab="underline"]::before { translate: calc(300% + 3 * var(--elr-segment-gap)) 0; }
+:is(.model-center-tabs, .elr-marks-filter):has(> button:focus-visible)::before { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  :is(.model-center-tabs, .elr-marks-filter)::before { transition: none; }
+}
+
+html:root .settings.model-center .model-center-tabs > button[role="tab"] {
+  position: relative;
+  z-index: 1;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-color: transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-weight: 550;
+}
+html:root .settings.model-center .model-center-tabs > button[role="tab"][aria-selected="true"] {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 700;
+}
+@media (hover: hover) and (pointer: fine) {
+  html:root .settings.model-center .model-center-tabs > button[role="tab"][aria-selected="false"]:hover {
+    background-color: var(--elr-settings-control-fill);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+@media (forced-colors: active) {
+  :is(.model-center-tabs, .elr-marks-filter)::before { forced-color-adjust: none; background: Highlight; border-color: Highlight; }
+  html:root :is(.settings.model-center .model-center-tabs > button[role="tab"][aria-selected="true"],
+    .elr-marks .elr-marks-filter > .elr-seg[aria-pressed="true"]) {
+    forced-color-adjust: none;
+    background: transparent;
+    color: HighlightText;
+  }
+}
 .elr-segmented-control {
   display: grid;
   grid-auto-flow: column;
@@ -554,6 +627,179 @@ html:root dialog.settings[open] { max-inline-size: calc(100vw - 32px); max-block
 .settings button:disabled { opacity: .5; cursor: default; }
 .settings button.primary { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); background: var(--dsw-alias-bg-layer-2); font-weight: 600; }
 .settings :is(button,input,select):focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+html:root :is(.settings:is(.model-center, .connection-detail)[open], .elr-marks) {
+  --elr-settings-track: var(--dsw-alias-bg-base);
+  --elr-settings-track-rim: inset 0 0 0 1px var(--dsw-alias-border-l1);
+  --elr-settings-control-sheen: none;
+  --elr-settings-control-fill: var(--dsw-alias-bg-layer-1);
+  --elr-settings-control-hover: var(--dsw-alias-bg-layer-2);
+  --elr-settings-control-edge: var(--dsw-alias-border-l2);
+  --elr-settings-control-rim: none;
+  --elr-settings-selected-fill: var(--dsw-alias-bg-layer-2);
+  --elr-settings-selected-edge: color-mix(in srgb, var(--dsw-alias-brand-primary) 54%, var(--dsw-alias-border-l2));
+  --elr-settings-selected-rim: var(--elr-settings-control-rim);
+}
+
+html:root .settings.model-center[open] select {
+  border-color: var(--elr-settings-control-edge);
+  border-radius: var(--radius-md);
+  background: var(--elr-settings-control-sheen), var(--elr-settings-control-fill);
+  box-shadow: var(--elr-settings-control-rim);
+}
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  html:root .settings.model-center[open] select,
+  html:root .settings.model-center[open] select::picker(select) { appearance: base-select; }
+  html:root .settings.model-center[open] select { column-gap: 6px; }
+  html:root .settings.model-center[open] select:open { border-color: var(--elr-settings-selected-edge); }
+  html:root .settings.model-center[open] select::picker-icon {
+    content: "";
+    align-self: center;
+    flex: none;
+    inline-size: 6px;
+    block-size: 6px;
+    margin-block: 0 3px;
+    margin-inline: auto 4px;
+    border-inline-end: 1.5px solid currentColor;
+    border-block-end: 1.5px solid currentColor;
+    rotate: 45deg;
+  }
+  html:root .settings.model-center[open] select:open::picker-icon { rotate: 225deg; margin-block: 3px 0; }
+  html:root .settings.model-center[open] select::picker(select) {
+    box-sizing: border-box;
+    min-inline-size: min(anchor-size(width), calc(100vw - 20px));
+    max-inline-size: calc(100vw - 20px);
+    max-block-size: min(52dvh, 360px);
+    margin-block: 4px;
+    padding: 4px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border: 1px solid var(--elr-settings-control-edge);
+    border-radius: var(--radius-md);
+    background: var(--elr-settings-control-sheen), var(--dsw-alias-bg-overlay);
+    box-shadow: var(--elr-settings-selected-rim), 0 8px 22px rgb(0 0 0 / .22);
+    color: var(--dsw-alias-label-primary);
+  }
+  .settings.model-center select option {
+    min-block-size: 28px;
+    padding: 4px 7px;
+    border-radius: var(--radius-sm);
+  }
+  .settings.model-center select option:checked {
+    background: var(--elr-settings-selected-fill);
+    font-weight: 650;
+  }
+  .settings.model-center select option:is(:hover, :focus-visible):not(:disabled) {
+    background: var(--elr-settings-control-hover);
+  }
+  .settings.model-center select option::checkmark { order: 1; margin-inline-start: auto; color: var(--dsw-alias-brand-primary); }
+  .settings.model-center select option:disabled { color: var(--dsw-alias-label-secondary); }
+  .settings.model-center select optgroup:not(:first-child) { margin-block-start: 4px; }
+}
+
+html:root .elr-marks .elr-marks-filter {
+  --elr-segment-count: 4;
+  --elr-segment-inset: 3px;
+  --elr-segment-gap: 2px;
+  flex: 0 0 auto;
+  margin: 0 var(--elr-card-inset) var(--elr-card-content-gap) var(--elr-card-leading);
+}
+html:root .elr-marks .elr-marks-filter > .elr-seg {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  padding: 4px 2px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: calc(11px + var(--elr-card-font-adjust, 0px));
+  line-height: 1.45;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html:root .elr-marks .elr-marks-filter > .elr-seg[aria-pressed="true"] { color: var(--dsw-alias-label-primary); font-weight: 700; }
+html:root .elr-marks .elr-marks-filter > .elr-seg:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+@media (hover: hover) and (pointer: fine) {
+  html:root .elr-marks .elr-marks-filter > .elr-seg[aria-pressed="false"]:hover { background: var(--elr-settings-control-fill); color: var(--dsw-alias-label-primary); }
+}
+@media (forced-colors: active) {
+  html:root .elr-marks .elr-marks-filter > .elr-seg[aria-pressed="true"] { color: HighlightText; }
+}
+
+html:root .elr-marks :is(.elr-marks-list, .elr-detail-content, .elr-marks-empty) {
+  background: var(--elr-settings-track);
+  box-shadow: var(--elr-settings-track-rim);
+}
+html:root .elr-marks .elr-mark-item {
+  border-color: var(--elr-settings-control-edge);
+  background: var(--elr-settings-control-sheen), var(--elr-settings-control-fill);
+  box-shadow: var(--elr-settings-control-rim);
+}
+html:root .elr-marks .elr-mark-select[aria-pressed="true"] {
+  border-color: var(--elr-settings-selected-edge);
+  background-color: var(--elr-settings-selected-fill);
+  box-shadow: var(--elr-settings-selected-rim);
+}
+html:root .elr-marks :is(.elr-mark-row > button, .elr-detail-heading > button, .elr-note-inline button, .elr-marks-empty .elr-btn) {
+  border-color: var(--elr-settings-control-edge);
+  border-radius: 999px;
+  background: var(--elr-settings-control-sheen), var(--elr-settings-control-fill);
+  box-shadow: var(--elr-settings-control-rim);
+}
+html:root .elr-marks :is(.elr-mark-preview, .elr-mark-row > button, .elr-detail-heading > button, .elr-note-inline button, .elr-marks-empty .elr-btn):hover:not(:disabled, [aria-pressed="true"]) {
+  background-color: var(--elr-settings-control-hover);
+}
+
+html:root .settings:is(.model-center, .connection-detail)[open] button:where(:not(.model-center-tabs > button, .bing-wallpaper-card, .connection-card)) {
+  border-color: var(--elr-settings-action-edge, var(--elr-settings-control-edge));
+  border-radius: 999px;
+  background: var(--elr-settings-action-sheen, var(--elr-settings-control-sheen)), var(--elr-settings-action-fill, var(--elr-settings-control-fill));
+  box-shadow: var(--elr-settings-action-rim, var(--elr-settings-control-rim));
+  color: var(--elr-settings-action-ink, var(--dsw-alias-label-primary));
+}
+html:root .settings.model-center[open] button.connection-card {
+  background: var(--elr-settings-control-sheen), var(--elr-settings-control-fill);
+  box-shadow: var(--elr-settings-control-rim);
+}
+
+.settings:is(.model-center, .connection-detail) :is(.elr-segmented-control, .kimi-connection-tabs) {
+  background: var(--elr-settings-track);
+  border-radius: 999px;
+  box-shadow: var(--elr-settings-track-rim);
+}
+.settings:is(.model-center, .connection-detail) :is(.elr-segmented-control, .kimi-connection-tabs) > button {
+  --elr-settings-action-fill: transparent;
+  --elr-settings-action-sheen: none;
+  --elr-settings-action-edge: transparent;
+  --elr-settings-action-rim: none;
+  --elr-settings-action-ink: var(--dsw-alias-label-secondary);
+}
+.settings:is(.model-center, .connection-detail) button:is(.primary, [aria-pressed="true"], .kimi-connection-tabs > [aria-selected="true"]) {
+  --elr-settings-action-fill: var(--elr-settings-selected-fill);
+  --elr-settings-action-sheen: var(--elr-settings-control-sheen);
+  --elr-settings-action-edge: var(--elr-settings-selected-edge);
+  --elr-settings-action-rim: var(--elr-settings-selected-rim);
+  --elr-settings-action-ink: var(--dsw-alias-label-primary);
+  font-weight: 650;
+}
+.settings:is(.model-center, .connection-detail) button.is-destructive {
+  --elr-settings-action-fill: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, var(--elr-settings-control-fill));
+  --elr-settings-action-edge: color-mix(in srgb, var(--dsw-alias-state-error-primary) 50%, var(--elr-settings-control-edge));
+  --elr-settings-action-ink: var(--dsw-alias-state-error-primary);
+}
+@media (hover: hover) and (pointer: fine) {
+  .settings:is(.model-center, .connection-detail) button:hover:where(:enabled):not(.model-center-tabs > button, .bing-wallpaper-card, .connection-card) {
+    --elr-settings-action-fill: color-mix(in srgb, var(--elr-settings-action-edge, var(--elr-settings-control-edge)) 22%, var(--elr-settings-control-hover));
+  }
+  html:root .settings.model-center[open] button.connection-card:hover {
+    background-color: var(--elr-settings-control-hover);
+  }
+}
+.settings:is(.model-center, .connection-detail) button:active:where(:enabled):not(.model-center-tabs > button, .bing-wallpaper-card, .connection-card) {
+  --elr-settings-action-rim: inset 0 1px 3px color-mix(in srgb, currentColor 25%, transparent);
+}
 .settings .check-label { display: flex; align-items: center; font-weight: 400; gap: 6px; }
 .settings .check-label input { width: auto; min-height: 0; }
 .settings :is(.dialog-actions,.account-actions) { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }

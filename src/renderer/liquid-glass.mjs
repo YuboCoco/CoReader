@@ -20,6 +20,10 @@ const sceneSelector = '.elr-view, .elr-reading-space, .elr-pdf-container, .elr-p
 const inkKey = 'coreader:liquid-glass-ink';
 const paperSelector = '.pdfViewer .page[data-page-number]';
 const originalPdfSelector = '.elr-reading-space[data-reading-mode="pdf"] .elr-pdf-container';
+const originalPdfChromeSelector = '.elr-reading-space[data-reading-mode="pdf"] :is(.elr-reader-capsule, .elr-reading-round, .elr-find)';
+const glassSampleGrid = Array.from({ length: 15 }, (_, index) => index);
+// In the fixed PDF controls, use a staggered grid across the same backdrop.
+const pdfChromeSampleGrid = [1, 3, 5, 7, 9, 11, 13];
 const pdfScrollIdleMs = 180;
 const pdfSampleFrameMs = 4;
 const black = [0, 0, 0];
@@ -132,6 +136,7 @@ export function glassMaterial(scene, scheme, previousInk, preference, readable, 
 
 function backgroundSampler() {
   let bitmaps = new WeakMap();
+  let dirtyPages = new WeakSet();
   const thumbnail = document.createElement('canvas');
   const context = thumbnail.getContext('2d', { willReadFrequently: true });
   const colors = new Map();
@@ -158,6 +163,9 @@ function backgroundSampler() {
   function pdfPixel(page, x, y) {
     const wrapper = page.querySelector('.canvasWrapper');
     if (!wrapper) return null;
+    if (dirtyPages.delete(page)) {
+      wrapper.querySelectorAll('canvas').forEach((canvas) => bitmaps.delete(canvas));
+    }
     const darkPage = Boolean(wrapper.closest('[data-elr-page-dark]'));
     const paper = cssColor(getComputedStyle(wrapper, '::before').backgroundColor) || (darkPage ? [27, 32, 40] : white);
     for (const canvas of wrapper.querySelectorAll('canvas:not(.elr-hl-overlay):not(.elr-find-overlay)')) {
@@ -222,7 +230,8 @@ function backgroundSampler() {
     }) : [];
     const within = (box, x, y) => x >= box.left && x < box.right && y >= box.top && y < box.bottom;
     const points = [];
-    for (let index = 0; index < 15; index++) {
+    const grid = surface.matches(originalPdfChromeSelector) ? pdfChromeSampleGrid : glassSampleGrid;
+    for (const index of grid) {
       const x = clamp(rect.left + ((index % 5) + .5) * rect.width / 5, 0, Math.max(0, innerWidth - 1));
       const y = clamp(rect.top + (Math.floor(index / 5) + .5) * rect.height / 3, 0, Math.max(0, innerHeight - 1));
       const underDialog = pages.find(({ rect, box }) => within(rect, x, y) && within(box, x, y));
@@ -239,8 +248,11 @@ function backgroundSampler() {
   }
 
   function refresh(page) {
-    if (!page) bitmaps = new WeakMap();
-    else page.querySelectorAll('.canvasWrapper canvas').forEach((canvas) => bitmaps.delete(canvas));
+    if (page) dirtyPages.add(page);
+    else {
+      bitmaps = new WeakMap();
+      dirtyPages = new WeakSet();
+    }
   }
   return { scene, refresh };
 }
@@ -303,9 +315,11 @@ export function installLiquidGlass(readSettings, subscribe) {
 
   function gestureActive() {
     return document.getElementById('elr-card-drag-shield')
+      || document.getElementById('elr-floating-lift-layer')
       || document.querySelector('[data-elr-fold-preview]')
       || document.querySelector('[data-elr-pdf-selecting]')
       || document.body.hasAttribute('data-elr-card-holding')
+      || document.body.hasAttribute('data-elr-pane-resizing')
       || document.body.hasAttribute('data-elr-compare-motion')
       || document.body.classList.contains('elr-card-dragging')
       || document.body.classList.contains('elr-gesturing');
@@ -597,7 +611,8 @@ export function installLiquidGlass(readSettings, subscribe) {
       if (uninitialized.length) initializeReaderMaterials(uninitialized);
       postponeCardSampling();
     }
-    if (document.getElementById('elr-card-drag-shield') || document.body.hasAttribute('data-elr-card-holding')
+    if (document.getElementById('elr-card-drag-shield') || document.getElementById('elr-floating-lift-layer')
+      || document.body.hasAttribute('data-elr-card-holding')
       || document.querySelector('[data-elr-pdf-selecting]')) return;
     if (cardDropUntil > performance.now()) { updateSoon(); return; }
     for (const record of records) {
@@ -607,16 +622,26 @@ export function installLiquidGlass(readSettings, subscribe) {
             .filter((name) => name && name !== 'has-selection-overlay').sort().join(' ');
           if (withoutSelection(record.oldValue) === withoutSelection(record.target.className)) continue;
         }
-        if (record.target === root || record.target.matches(relevance)) {
+        if (record.target === root || record.target.matches(surfaceSelector)) {
           initializeReaderMaterials();
           updateSoon();
           break;
         }
-      } else if ([...record.addedNodes, ...record.removedNodes].some((node) =>
-        node instanceof Element && (node.matches(relevance) || node.querySelector(relevance)))) {
-        initializeReaderMaterials();
-        updateSoon();
-        break;
+        if (record.target.matches(relevance)) schedule();
+      } else {
+        const inPdfPage = record.target instanceof Element && record.target.closest(paperSelector);
+        if (inPdfPage) {
+          if (!record.target.closest('.textLayer, .annotationLayer')
+            && [...record.addedNodes, ...record.removedNodes].some((node) => node.matches?.('.canvasWrapper, canvas'))) schedule();
+          continue;
+        }
+        const changed = [...record.addedNodes, ...record.removedNodes].filter((node) => node instanceof Element);
+        if (changed.some((node) => node.matches(surfaceSelector) || node.querySelector(surfaceSelector))) {
+          initializeReaderMaterials();
+          updateSoon();
+          break;
+        }
+        if (changed.some((node) => node.matches(relevance) || node.querySelector(relevance))) schedule();
       }
     }
   });

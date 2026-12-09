@@ -5,6 +5,49 @@ export const CARD_HOLD_DELAY = 220;
 export const CARD_MIN_HEIGHT = 155;
 export const CARD_GAP = 8;
 
+const dockPairHoldMs = 180;
+
+export function trackDockPair(onReady) {
+  let candidate;
+  let ready = false;
+  let shown = false;
+  let timer;
+
+  const needsHold = (target) => target && !target.origin && (target.split || target.fillsSlot);
+  const sameSlot = (target) => candidate && target.row === candidate.row && target.anchor === candidate.anchor
+    && target.slot === candidate.slot;
+  const clear = () => {
+    clearTimeout(timer);
+    candidate = null;
+    ready = false;
+    shown = false;
+  };
+
+  return {
+    preview(target) {
+      if (!needsHold(target)) {
+        if (candidate) clear();
+        return target;
+      }
+      if (sameSlot(target)) {
+        shown = ready;
+        return shown ? target : null;
+      }
+      clear();
+      candidate = target;
+      timer = setTimeout(() => {
+        ready = true;
+        onReady();
+      }, dockPairHoldMs);
+      return null;
+    },
+    drop(target) {
+      return !needsHold(target) || (shown && sameSlot(target)) ? target : null;
+    },
+    clear,
+  };
+}
+
 export function isOverBottomDock(rect, x, y, wasVertical) {
   if (!rect) return false;
   const edge = wasVertical ? -4 : 4;

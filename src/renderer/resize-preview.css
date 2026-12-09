@@ -1,8 +1,10 @@
 .elr-resize-curtain-clip { position: fixed; z-index: 140; box-sizing: border-box; display: flex; padding: 8px; overflow: hidden; pointer-events: none; contain: strict; background: var(--dsw-alias-bg-base); }
+.elr-resize-curtain-clip[hidden] { display: none; }
 .elr-resize-curtain-clip.is-bottom { flex-direction: column; }
 .elr-resize-curtain-clip.is-right { flex-direction: row; }
 .elr-resize-curtain-clip.is-left { flex-direction: row-reverse; }
 .elr-resize-pane { display: grid; place-items: center; box-sizing: border-box; overflow: hidden; border-radius: 16px; border: 1px solid color-mix(in srgb, var(--dsw-alias-border-l2) 55%, var(--dsw-alias-border-l1)); contain: layout style paint; animation: elr-resize-pane-in var(--duration-sm) var(--ease-out-strong) both; }
+.elr-resize-curtain-clip.is-workspace-preview > .elr-resize-pane { animation: none; }
 @keyframes elr-resize-pane-in { from { border-radius: 0; opacity: .76; } to { border-radius: 16px; opacity: 1; } }
 .elr-resize-pane.is-reader { flex: 1 1 0; min-width: 0; min-height: 0; background: radial-gradient(circle at 28% 22%, color-mix(in srgb, var(--dsw-alias-brand-primary) 7%, transparent), transparent 58%), var(--dsw-alias-bg-layer-1); }
 .elr-resize-pane.is-side { flex: 0 0 auto; background: radial-gradient(circle at 70% 26%, color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent), transparent 60%), color-mix(in srgb, var(--dsw-alias-bg-layer-2) 68%, var(--dsw-alias-bg-layer-1)); }

@@ -12,6 +12,7 @@ const api = window.reader;
 export const readerDesktop = api && electronReaderDesktop(api, location.href);
 const prefix = 'elr.';
 const cache = new Map();
+const pendingMarkWrites = new Map();
 const formats = { summary: 'detailed-markdown' };
 pdfjsLib.GlobalWorkerOptions.workerSrc = worker;
 const asset = (folder) => new URL('/pdf-assets/' + folder + '/', location.href).href;
@@ -49,9 +50,18 @@ export function writeStore(key, value) {
   const saved = localSave(key, value);
   const match = /^(marks|terms|result|figures)\.([a-f0-9]{64})$/.exec(key);
   if (match) {
-    api.saveReaderData(match[2], match[1], value).catch((error) => {
+    const save = () => api.saveReaderData(match[2], match[1], value);
+    const reportError = (error) => {
       window.dispatchEvent(new CustomEvent('reader-storage-error', { detail: error.message || '文献记录保存失败。' }));
-    });
+    };
+    if (match[1] === 'marks') {
+      const previous = pendingMarkWrites.get(key);
+      const pending = (previous ? previous.then(save) : save()).catch(reportError);
+      pendingMarkWrites.set(key, pending);
+      void pending.then(() => { if (pendingMarkWrites.get(key) === pending) pendingMarkWrites.delete(key); });
+    } else {
+      save().catch(reportError);
+    }
     return true;
   }
   return saved;
@@ -75,6 +85,7 @@ function toRecent(record) {
 export async function getStoredFile(id) {
   if (!paperId.test(id)) return null;
   const record = await readerDesktop.open(id);
+  await pendingMarkWrites.get('marks.' + id);
   const saved = await api.readerData(id);
   for (const [kind, entry] of Object.entries(saved)) {
     const key = kind + '.' + id;
@@ -207,22 +218,28 @@ export async function fetchReader(path, options = {}) {
   return Response.json(result);
 }
 
-export async function postReader(path, body, timeoutMs = 300000, signal) {
+export async function postReader(path, body, timeoutMs = 300000, signal, onProgress) {
   const request = crypto.randomUUID();
   const timeout = AbortSignal.timeout(timeoutMs);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   combined.throwIfAborted();
   const cancel = () => api.cancelJob(request).catch(() => {});
-  combined.addEventListener('abort', cancel, { once: true });
+  const withProgress = onProgress && api.readerRequestWithProgress;
+  if (!withProgress) combined.addEventListener('abort', cancel, { once: true });
   try {
-    const result = await api.readerRequest(path, { ...body, request });
-    if (timeout.aborted && !signal?.aborted) {
-      const error = new Error('ELR_TIMEOUT');
-      error.timeout = true;
-      throw error;
-    }
+    const input = { ...body, request };
+    const result = await (withProgress
+      ? withProgress(path, input, combined, onProgress)
+      : api.readerRequest(path, input));
     combined.throwIfAborted();
     return result;
+  } catch (error) {
+    if (timeout.aborted && !signal?.aborted) {
+      const timeoutError = new Error('ELR_TIMEOUT');
+      timeoutError.timeout = true;
+      throw timeoutError;
+    }
+    throw error;
   } finally {
     combined.removeEventListener('abort', cancel);
   }

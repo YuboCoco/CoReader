@@ -6,7 +6,7 @@ import { createPortal, flushSync } from 'react-dom';
 import { NotesPanel } from './notes-panel.jsx';
 import { CardPreview } from './card-preview.jsx';
 import { CARD_CAPSULE_WIDTH, CARD_CAPSULE_HEIGHT, CARD_HOLD_DELAY, CARD_MERGE_DELAY, detachCardGroup, isOverBottomDock, mergeCardGroups, normalizeDockRows, placeInDock, normalizeCardGroups,
-  planDockedSplit, planFloatingSplit } from './card-workspace.mjs';
+  planDockedSplit, planFloatingSplit, trackDockPair } from './card-workspace.mjs';
 import './card-workspace.css';
 import { cardMergeHit, rectContains } from './card-pointer.mjs';
 import { ANALYSIS_CARD_KEYS, CARD_KEYS, CARD_LAYOUT_FIELDS, CARD_OPEN_FIELDS } from './card-registry.mjs';
@@ -47,12 +47,14 @@ import { EmptyState } from './empty-state.jsx';
 import ZoomOut from 'kubai-icons-react/duotone/icons/zoom-out';
 import * as desktop from './desktop-runtime.js';
 import { alignPageTextLayer } from './pdf-text-align.mjs';
+import { createPdfTextLayerQueue } from './pdf-text-layer-queue.mjs';
 import { createPdfiumRaster } from './pdfium-raster.mjs';
 import { pickNextAmbientIndex } from '../ambient-shared.mjs';
 import { ambientTrackIcon } from './ambient-icons.js';
 import { createAgentSession } from './agent-session.mjs';
 import { AgentPanel } from './agent-panel.jsx';
 import { transferGlassMaterial } from './liquid-glass.mjs';
+import { createGlassLens, supportsGlassLens } from './glass-lens.mjs';
 import { createResizePreview } from './resize-preview.js';
 import { TranslationModelMenu } from './translation-model-menu.jsx';
 import { useTranslationFont, translationFontMin, translationFontMax } from './translation-font.js';
@@ -71,7 +73,9 @@ import { blockAtPoint, mediaCrop, viewportBounds } from './pdf-media.mjs';
 import { readPdfPageText, referenceReadingOrder } from './pdf-page-text.mjs';
 import { TermsPanel } from './terms-panel.jsx';
 import { generationTime } from './generation-time.mjs';
-import { cachePdfSelectionPage, captureCachedSelectionAnchors, captureHighlightAnchors, HIGHLIGHT_COLORS, highlightAnchors, highlightSurface, mergeSelectionLineRects } from './pdf-mark-geometry.mjs';
+import { cachePdfSelectionPage, captureCachedSelectionAnchors, captureHighlightAnchors, HIGHLIGHT_COLORS,
+  highlightAnchors, highlightSurface, markAnchorGroups, markFrame, mergeSelectionLineRects, normalizedRect,
+  overlapsPdfRect, pdfMarkKind as markKind, UNDERLINE_COLOR } from './pdf-mark-geometry.mjs';
 import { readingAgentLimits } from '../reading-agent.mjs';
 import { availableEfforts, effortLabels, localTranslationModels } from '../model-capabilities.mjs';
 import { useOfflineModels } from './offline-models.js';
@@ -102,6 +106,7 @@ const FIGURE_SORT_ORDERS = ['document-asc', 'document-desc', 'time-asc', 'time-d
 const figureNumberOrder = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 // (v13 #1) One coalesced decoration pass per burst of pdf.js page events.
 const DECORATE_DEBOUNCE_MS = 160;
+const PDF_SCROLL_IDLE_MS = 180;
 const SELECTION_DEBOUNCE_MS = 350;
 const CSS_ID = 'english-lit-reader-css';
 const BASE = '/reader';
@@ -144,20 +149,31 @@ const MARKS_CARD_MIN_H = 140;
 const SIDE_TOP_MIN = 90;
 const ZOOM_MIN = 0.25;
 const ZOOM_MAX = 6;
+const ZOOM_REDRAW_DELAY = 130;
 const PDF_CANVAS_MAX_EDGE = 8192;
 const PDF_CANVAS_MAX_PIXELS = 16 * 1024 * 1024;
 const PDF_OVERLAY_MAX_EDGE = 4096;
 const PDF_OVERLAY_MAX_PIXELS = 4 * 1024 * 1024;
 
-function sizePdfOverlay(canvas, { width, height }) {
+function pdfOverlaySize({ width, height }) {
   const scale = Math.min(3, Math.max(1, window.devicePixelRatio || 1),
     PDF_OVERLAY_MAX_EDGE / width, PDF_OVERLAY_MAX_EDGE / height,
     Math.sqrt(PDF_OVERLAY_MAX_PIXELS / (width * height)));
-  canvas.width = Math.max(1, Math.floor(width * scale));
-  canvas.height = Math.max(1, Math.floor(height * scale));
-  canvas.style.width = '100%';
-  canvas.style.height = '100%';
+  return { width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)), scale };
+}
+
+function sizePdfOverlay(canvas, bounds) {
+  const { width, height, scale } = pdfOverlaySize(bounds);
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
   return scale;
+}
+
+function nearbyPdfPages(viewer) {
+  const visible = [...(viewer?._getVisiblePages().ids ?? [])];
+  if (!visible.length) return viewer ? [viewer.currentPageNumber] : [];
+  return [...new Set([viewer.currentPageNumber, ...visible, Math.min(...visible) - 1, Math.max(...visible) + 1])]
+    .filter((page) => page >= 1 && page <= viewer.pagesCount);
 }
 // (v20 #3) Presets offered by the zoom dropdown; the free-form number input
 // accepts anything inside ZOOM_MIN..ZOOM_MAX.
@@ -176,6 +192,7 @@ const NOTE_POPUP_MIN = { w: 344, h: 214 };
 const RECENT_KEY = 'recent';
 // (v24 #2) Which records the "highlights & notes" list shows: 'all' | 'hl' | 'note'.
 const MARK_FILTER_KEY = 'markFilter';
+const MARK_FILTERS = ['all', 'hl', 'note', 'underline'];
 const SNAP_KEY = 'snapshot';
 const TEXT_SNAP_KEY = 'reader-text';
 const SELECTION_SNAP_KEY = 'reader-selection';
@@ -194,11 +211,19 @@ function sameHighlightLocation(first, second) {
     );
   });
 }
-const SELECTION_TOOL_WIDTH = 274;
+function sameSavedInk(mark, kind, anchors) {
+  if (markKind(mark) !== kind) return false;
+  const existing = highlightAnchors(mark);
+  if (sameHighlightLocation(anchors, existing)) return true;
+  const lines = (parts) => parts.map((part) => ({ ...part, rects: mergeSelectionLineRects(part.rects) }));
+  return sameHighlightLocation(lines(anchors), lines(existing));
+}
+const SELECTION_TOOL_WIDTH = 312;
 const SELECTION_TOOL_HEIGHT = 42;
 const SELECTION_TOOL_GAP = 8;
 const { readStore, writeStore, reviveStoredFile, getStoredFile, deleteStoredFile, openPaper, fetchReader, postReader, savePosition, markPagesRead } = desktop;
 const fileCache = new Map();
+const readerRecoveryPositions = new WeakMap();
 
 const resultKey = (id) => RESULT_PREFIX + id;
 const loadResult = (id) => (id ? readStore(resultKey(id), null) : null);
@@ -355,8 +380,7 @@ const setPaperTerms = (id, entries) => {
 const normalizeMark = (m) => {
   const note = String((m && m.note) || '');
   const trimmed = note.trim();
-  const wanted = m && m.kind === 'hl' ? 'hl' : (m && m.kind === 'note' ? 'note' : '');
-  const kind = wanted || (trimmed ? 'note' : 'hl');
+  const kind = markKind(m);
   return {
     id: m && m.id ? m.id : String(Date.now()) + '-' + Math.random().toString(36).slice(2, 7),
     text: String((m && m.text) || ''),
@@ -373,7 +397,7 @@ const normalizeMark = (m) => {
 };
 const loadMarks = (id) => {
   const v = id ? readStore(marksKey(id), []) : [];
-  return Array.isArray(v) ? v.map(normalizeMark).filter((mark) => mark.hl || mark.note) : [];
+  return Array.isArray(v) ? v.map(normalizeMark).filter((mark) => mark.hl || mark.note || mark.kind === 'underline') : [];
 };
 const saveMarks = (id, list) => { if (id) writeStore(marksKey(id), list); };
 
@@ -462,10 +486,7 @@ const DEFAULT_SHARED = {
   agentModel: null,
   sideWidth: SIDE_DEFAULT, dualSideWidth: SIDE_DUAL_DEFAULT, sideHeight: SIDE_H_DEFAULT, dock: 'right', sideDock: 'right',
   panMode: false,
-  // (v19 #4) Pages across: 0 = one page, 1 = two pages, 2 = three pages. It used
-  // to be a boolean; a number keeps the old value readable (see the migration
-  // below) and gives the toolbar a real three-way choice.
-  spreadMode: 0,
+  spreadMode: 0, // 0 = one page, 1 = two pages.
   pdfOffsetX: 0,
   capsulePosition: 'top',
   glassEnabled: true, glassTintLight: 1, glassTintDark: 1,
@@ -605,12 +626,9 @@ delete shared.darkMode;
 shared.sideDock = shared.sideDock === 'left' ? 'left' : 'right';
 if (!PAGE_THEMES.includes(shared.theme)) shared.theme = 'default';
 if (shared.capsulePosition !== 'bottom') shared.capsulePosition = 'top';
-// (v19 #4) `spreadMode` was a boolean (false = one page, true = two pages) and is
-// now a page count minus one. Translate any stored boolean once, here.
-if (shared.spreadMode === true) shared.spreadMode = 1;
-else if (shared.spreadMode === false || shared.spreadMode == null) shared.spreadMode = 0;
-else if (!Number.isFinite(Number(shared.spreadMode))) shared.spreadMode = 0;
-else shared.spreadMode = Math.max(0, Math.min(2, Math.trunc(Number(shared.spreadMode))));
+// Old boolean and three-page preferences both migrate to the closest supported spread.
+const savedSpreadMode = shared.spreadMode;
+shared.spreadMode = Number.isFinite(Number(savedSpreadMode)) && Number(savedSpreadMode) >= 1 ? 1 : 0;
 shared.pdfOffsetX = Number.isFinite(Number(shared.pdfOffsetX)) ? Math.max(-100, Math.min(100, Math.round(Number(shared.pdfOffsetX)))) : 0;
 // (v20) The full-text translation column and the three-column layout and the
 // translation overlay were removed at the user's request. Drop their stored
@@ -748,6 +766,7 @@ if (oldSnapshot) {
 const legacyPaperId = savedView.paperId;
 const legacyAnalysis = keepLegacySnapshot ? pickSnapshot(ANALYSIS_KEYS) : null;
 const dirtySnapshot = new Set(oldSnapshot ? [SNAP_KEY] : []);
+if (savedSpreadMode !== shared.spreadMode) dirtySnapshot.add(SNAP_KEY);
 let snapshotTimer = null;
 const flushSnapshot = () => {
   if (snapshotTimer !== null) clearTimeout(snapshotTimer);
@@ -985,16 +1004,13 @@ const CSS = [
   '.elr-divider { box-sizing: border-box; flex: 0 0 ' + PANE_DIVIDER_SIZE + 'px; position: relative; display: grid; place-items: center; cursor: col-resize; touch-action: none; user-select: none; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 78%, transparent); border-inline: 1px solid var(--dsw-alias-border-l1); transition: background var(--duration-feedback) var(--ease-out), border-color var(--duration-feedback) var(--ease-out); }',
   '.elr-divider::before { content: ""; position: absolute; inset: 0 -5px; }',
   '.elr-divider::after { content: ""; width: 4px; height: 56px; max-height: 100%; border-radius: 999px; background: var(--dsw-alias-brand-primary); opacity: .68; transform: scaleY(.46); transition: transform var(--duration-feedback) var(--ease-out), opacity var(--duration-feedback) var(--ease-out), box-shadow var(--duration-feedback) var(--ease-out); pointer-events: none; }',
-  '.elr-divider:is(:hover,.active,:focus-visible)::after { transform: scaleY(1); opacity: 1; box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 50%, transparent); }',
+  '.elr-divider:is(:hover,:focus-visible):not([data-resize-released])::after, .elr-divider.active::after { transform: scaleY(1); opacity: 1; box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 50%, transparent); }',
   '.elr-divider.axis-row { cursor: row-resize; border-inline: 0; border-block: 1px solid var(--dsw-alias-border-l1); }',
   '.elr-divider.axis-row::before { inset: -5px 0; }',
   '.elr-divider.axis-row::after { width: 56px; height: 4px; max-width: 100%; transform: scaleX(.46); }',
-  '.elr-divider.axis-row:is(:hover,.active,:focus-visible)::after { transform: scaleX(1); box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 50%, transparent); }',
-  '@media (prefers-reduced-motion: reduce) { .elr-divider::after { transition-property: opacity; } }',
-  '.elr-body.is-resizing-panes { user-select: none; }',
-  '.elr-body.is-resizing-panes .elr-main, .elr-body.is-resizing-panes .elr-side { visibility: hidden; pointer-events: none !important; contain: strict; }',
-  '.elr-body.is-resizing-panes > .elr-resizer { opacity: 0; }',
-  '.elr-body.is-resizing-panes .elr-feature-column > .elr-sec, .elr-body.is-resizing-panes .elr-pdf-container > .pdfViewer { transition: none; }',
+  '.elr-divider.axis-row:is(:hover,:focus-visible):not([data-resize-released])::after, .elr-divider.axis-row.active::after { transform: scaleX(1); box-shadow: 0 0 8px color-mix(in srgb, var(--dsw-alias-brand-primary) 50%, transparent); }',
+  '.elr-resizer::after { transition: transform 85ms var(--ease-out); will-change: transform; }',
+  '@media (prefers-reduced-motion: reduce) { .elr-divider::after { transition-property: opacity; } .elr-resizer::after { transition: none; } }',
   '.elr-resizer { z-index: 6; }',
   // (v8 #7) Reorderable side sections (recent reading, notes, selection).
   // (v31 #1) Each section is a self-contained CARD now: its own border,
@@ -1042,6 +1058,8 @@ const CSS = [
   '.elr-drag-ghost { position: fixed; inset: 0 auto auto 0; z-index: 200; pointer-events: none; box-sizing: border-box; display: grid; place-items: center; padding: 6px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--radius-lg, 15px); color: var(--dsw-alias-label-primary); background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 82%, transparent); backdrop-filter: blur(16px) saturate(1.4); -webkit-backdrop-filter: blur(16px) saturate(1.4); box-shadow: 0 10px 26px rgb(10 18 30 / .20), var(--elr-frosted-rim); overflow: hidden; transform: translate(-50%, -50%); will-change: translate, transform, opacity; contain: layout style paint; transition: width 160ms var(--ease-out), height 160ms var(--ease-out); }',
   '.elr-drag-ghost[data-elr-lifting] { visibility: hidden; transition: none; }',
   '.elr-sec[data-elr-lift-source] { opacity: 0 !important; pointer-events: none; }',
+  '.elr-sec[data-elr-floating-lift] .elr-card-fold-content { content-visibility: hidden; }',
+  '.elr-card-drag-shell.is-drop-expanding { z-index: 201; will-change: transform; }',
   '.elr-card-drag-shield { position: fixed; inset: 0; z-index: 198; cursor: grabbing; user-select: none; }',
   '.elr-drag-ghost-label { max-width: 100%; max-height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 650; }',
   '.elr-drag-ghost.is-vertical .elr-drag-ghost-label { writing-mode: vertical-rl; }',
@@ -1051,8 +1069,8 @@ const CSS = [
   '.elr-drop-line { position: absolute; z-index: 5; pointer-events: none; border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-label-primary) 18%, transparent); animation: elr-drop-line-fade 120ms var(--ease-out) both; }',
   '@keyframes elr-drop-line-fade { from { opacity: 0; } to { opacity: 1; } }',
   // Ripple avoidance on sibling cards while dragging (transform-only, quick spring).
-  '.elr-side-top.drag-active .elr-sec[data-elr-docked-card]:not(.dragging) { will-change: transform; transition: transform 250ms var(--ease-in-out) var(--elr-ripple-delay, 0ms), border-color var(--duration-feedback) var(--ease-out), box-shadow var(--duration-feedback) var(--ease-out); transform: translate3d(var(--elr-ripple-x, 0px), var(--elr-ripple-y, 0px), 0); }',
-  '@media (prefers-reduced-motion: reduce) { .elr-drop-line { animation: none; } .elr-side-top.drag-active .elr-sec[data-elr-docked-card]:not(.dragging) { transition: none; transform: none; } }',
+  '.elr-side-top .elr-sec[data-elr-docked-card]:not(.dragging) { transition: translate var(--duration-sm) var(--ease-out-strong) var(--elr-ripple-delay, 0ms), border-color var(--duration-feedback) var(--ease-out), box-shadow var(--duration-feedback) var(--ease-out); translate: var(--elr-dock-ripple, none); }',
+  '@media (prefers-reduced-motion: reduce) { .elr-drop-line { animation: none; } .elr-side-top .elr-sec[data-elr-docked-card]:not(.dragging) { transition: none; translate: none; } }',
   // (v17 #2) `min-height: 0` instead of a hard 120px: a fixed minimum made the
   // analysis/translation column overflow the side panel (which clips) instead
   // of letting `.elr-out` scroll on its own. `flex-basis: 0` is what makes the
@@ -1381,7 +1399,7 @@ const CSS = [
   // misalignment reported in v7. `.canvasWrapper` is now the positioning
   // context and its rect is also the measuring origin.
   '.elr-pdf-container .pdfViewer .page .canvasWrapper { position: relative; }',
-  '.elr-hl-overlay { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; mix-blend-mode: multiply; }',
+  ':is(.elr-hl-overlay, .elr-live-mark-ink) { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; z-index: 3; mix-blend-mode: multiply; }',
   '.elr-hl-note { cursor: help; }',
   // ---- (v44 #3) 纸张纹理 / 护眼黄: repaint ONLY the white paper ----
   // WHAT WAS WRONG (v8 and earlier): the tint was a `::after` on `.page`, i.e.
@@ -1426,9 +1444,9 @@ const CSS = [
   '.elr-pdf-container[data-elr-page-theme="ivory"] { --elr-paper-color: #faf8f1; }',
   '.elr-pdf-container[data-elr-page-dark] .pdfViewer .page, .elr-pdf-container[data-elr-page-dark] .pdfViewer .page .canvasWrapper { background-color: var(--elr-paper-color); }',
   '.elr-pdf-container[data-elr-page-dark] .pdfViewer .page { box-shadow: 0 2px 12px rgb(0 0 0 / .45), inset 0 0 0 1px rgb(255 255 255 / .08); }',
-  '.elr-pdf-container[data-elr-page-dark] .pdfViewer .page .canvasWrapper > canvas:not(.elr-hl-overlay):not(.elr-find-overlay):not(.elr-selection-overlay) { filter: invert(1) hue-rotate(180deg) contrast(.94) brightness(.90); }',
+  '.elr-pdf-container[data-elr-page-dark] .pdfViewer .page .canvasWrapper > canvas:not(.elr-hl-overlay, .elr-live-mark-ink, .elr-find-overlay, .elr-selection-overlay) { filter: invert(1) hue-rotate(180deg) contrast(.94) brightness(.90); }',
   '.elr-pdf-container[data-elr-page-dark] .pdfViewer .page .canvasWrapper::before { background-color: var(--elr-paper-color); content: ""; position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; mix-blend-mode: lighten; border-radius: 2px; }',
-  '.elr-pdf-container[data-elr-page-dark] .elr-hl-overlay, .elr-pdf-container[data-elr-page-dark] .elr-find-overlay { mix-blend-mode: screen; }',
+  '.elr-pdf-container[data-elr-page-dark] :is(.elr-hl-overlay, .elr-live-mark-ink, .elr-find-overlay) { mix-blend-mode: screen; }',
   '.elr-pdf-container[data-elr-page-theme="dark-slate"] { --elr-paper-color: #1b2028; }',
   '.elr-pdf-container[data-elr-page-theme="dark-midnight"] { --elr-paper-color: #141d2b; }',
   '.elr-pdf-container[data-elr-page-theme="dark-sepia"] { --elr-paper-color: #211c17; }',
@@ -1458,22 +1476,6 @@ const CSS = [
   // (v37) `max-height: 200px` → `flex: 1 1 auto`: the annotations list follows the
   // 功能栏 instead of stopping at a fixed 200px.
   '.elr-marks-list { display: grid; align-content: start; gap: 6px; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 8px 8px; }',
-  // (v24 #2) Segmented control under the "高亮与批注" header: 全部 / 仅高亮 / 仅批注.
-  // (v41) It used to be glued to the header: `margin: 0 10px 8px` left no space
-  // above it, and the segments inherited `.elr-seg`'s `bg-layer-2` background —
-  // the SAME tone as the header bar — so the whole thing read as one crammed
-  // block. Now it is its own band: a `bg-base` pill tray with real vertical
-  // spacing above and below, transparent segments inside it (only the active
-  // one is filled), so header / filter / list are three distinct rows.
-  '.elr-marks-filter { flex: 0 0 auto; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 2px; margin: 0 var(--elr-card-inset) var(--elr-card-content-gap) var(--elr-card-leading); padding: 2px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: var(--dsw-alias-bg-base); }',
-  '.elr-marks-filter .elr-seg { min-width: 0; text-align: center; padding: 3px 4px; font-size: calc(11px + var(--elr-card-font-adjust, 0px)); line-height: 1.45; border-radius: 4px; background: transparent; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
-  // The base `.elr-seg + .elr-seg` divider belongs to the JOINED toolbar control;
-  // inside this tray the segments are separate pills, so drop the rule.
-  '.elr-marks-filter .elr-seg + .elr-seg { border-left: none; }',
-  '.elr-marks-filter .elr-seg:hover { color: var(--dsw-alias-label-primary); }',
-  '.elr-marks-filter .elr-seg.active { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); }',
-  '.elr-body.dock-bottom .elr-marks-filter { align-self: flex-start; grid-template-columns: repeat(3, minmax(35px, 1fr)); max-width: calc(100% - var(--elr-card-inset)); }',
-  '.elr-body.dock-bottom .elr-marks-filter .elr-seg { padding-block: 2px; }',
   '.elr-mark-item { display: grid; gap: 3px; box-sizing: border-box; min-width: 0; padding: 5px 7px 7px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px; background: var(--dsw-alias-bg-layer-1); }',
   '.elr-mark-row { display: flex; align-items: center; gap: 3px; min-width: 0; }',
   '.elr-mark-badge { display: inline-flex; align-items: center; gap: 4px; margin-inline-end: auto; font-size: calc(11px + var(--elr-card-font-adjust, 0px)); font-weight: 600; color: var(--dsw-alias-brand-primary); }',
@@ -1574,8 +1576,6 @@ const CSS = [
   // column to its page means the pages can never overlap — when three of them no
   // longer fit, the container scrolls horizontally instead, exactly like pdf.js's
   // own two-page spread does.
-  '.elr-pdf-container.elr-three .pdfViewer { display: grid; grid-template-columns: repeat(3, max-content); column-gap: 12px; row-gap: 12px; justify-content: start; align-items: start; width: max-content; margin: 0 auto; padding: 10px; }',
-  '.elr-pdf-container.elr-three .pdfViewer .page { margin: 0 auto; }',
   // ---- v20 #3: zoom percentage control ----
   // (v28 #3) The number field types an arbitrary percentage; the preset list is
   // a visible <select> beside it. The native spinner arrows are suppressed
@@ -1742,8 +1742,10 @@ const CSS = [
   '@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) { .settings:is(.model-center,.connection-detail)[open], .elr-settings-panel, .elr-card-menu, .elr-note-bubble { background: var(--dsw-alias-bg-layer-1); backdrop-filter: none; } }',
   '.elr-feature-workspace { position: relative; flex: 1 1 auto; min-height: 0; height: 100%; overflow: hidden; background: radial-gradient(ellipse at 82% 6%, var(--elr-duo-side-ambient, var(--elr-glass-ambient)), transparent 72%), radial-gradient(ellipse at 14% 85%, var(--elr-workspace-reflection, var(--elr-glass-bounce)), transparent 69%), var(--elr-duo-side, var(--dsw-alias-bg-base)); }',
   '.elr-card-head.elr-workspace-head { position: absolute; inset: 0 0 auto 0; z-index: 6; box-sizing: border-box; min-height: ' + BOTTOM_DOCK_HEAD_H + 'px; margin-bottom: 0; padding: 9px 12px 10px; background: transparent; container-type: inline-size; isolation: isolate; }',
-  '.elr-card-head.elr-workspace-head::before { content: ""; position: absolute; inset: 0 0 -18px 0; z-index: -1; pointer-events: none; background: linear-gradient(180deg, color-mix(in srgb, var(--elr-duo-side, var(--dsw-alias-bg-base)) 82%, transparent) 0%, color-mix(in srgb, var(--elr-duo-side, var(--dsw-alias-bg-base)) 46%, transparent) 58%, transparent 100%); }',
-  '@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) { .elr-card-head.elr-workspace-head::before { background: linear-gradient(180deg, var(--elr-duo-side, var(--dsw-alias-bg-base)) 68%, transparent 100%); backdrop-filter: none; -webkit-backdrop-filter: none; } }',
+  '.elr-card-head.elr-workspace-head::before { content: ""; position: absolute; inset: 0 0 -28px 0; z-index: -1; pointer-events: none; background: linear-gradient(180deg, color-mix(in srgb, var(--elr-duo-side, var(--dsw-alias-bg-base)) 72%, transparent), color-mix(in srgb, var(--elr-duo-side, var(--dsw-alias-bg-base)) 38%, transparent) 52%, transparent 100%); }',
+  '.elr-workspace-frost { position: absolute; inset: 0 0 -28px; z-index: -2; pointer-events: none; }',
+  '@supports (mask-image: linear-gradient(black, transparent)) { .elr-workspace-frost { backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); mask-image: linear-gradient(to bottom, black 28%, rgb(0 0 0 / .78) 50%, rgb(0 0 0 / .36) 72%, rgb(0 0 0 / .09) 89%, transparent 98%); } }',
+  '@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) { .elr-workspace-frost { bottom: 0; background: var(--dsw-alias-bg-layer-1); backdrop-filter: none; -webkit-backdrop-filter: none; mask-image: none; } }',
   '.elr-card-font-menu > label { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; font-size: 12px; }',
   '.elr-card-font-menu output { color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }',
   '.elr-card-font-menu input { grid-column: 1 / -1; width: 100%; margin: 0; accent-color: var(--dsw-alias-brand-primary); }',
@@ -1890,6 +1892,10 @@ const CSS = [
   '.elr-analysis-card-inner { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }',
   '.elr-analysis-card-body { position: relative; display: flex; flex: 1 1 auto; min-height: 0; overflow: hidden; }',
   '.elr-analysis-card-body > .elr-col { flex: 1 1 auto; min-height: 0; overflow: hidden; }',
+  '.elr-summary-status { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 36px var(--elr-card-inset) 0 var(--elr-card-leading); padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; color: var(--dsw-alias-label-secondary); }',
+  '.elr-summary-output.elr-summary-output { min-height: 0; flex: 1 1 auto; overflow: auto; }',
+  '.elr-analysis-card-body:has(> .elr-analysis-actions) > .elr-col:has(> .elr-summary-status) > .elr-summary-output { padding-top: var(--elr-card-content-gap); }',
+  '.elr-summary-preview { white-space: pre-wrap; overflow-wrap: anywhere; }',
   '.elr-analysis-card-body > .elr-col > .elr-toolbar { border-bottom: 0; padding-block-start: 0; }',
   '.elr-analysis-card-body .elr-tabs { flex: 0 0 auto; }',
   '.elr-analysis-card-body .elr-out, .elr-analysis-card-body .elr-analysis-body, .elr-analysis-card-body .elr-figure-list { min-height: 0; overflow: auto; }',
@@ -2001,6 +2007,7 @@ const CSS = [
   '.elr-workspace-tab:hover { color: var(--dsw-alias-brand-primary); }',
   '@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) { .elr-workspace-tab { background: var(--dsw-alias-bg-layer-1); backdrop-filter: none; } }',
   '.elr-workspace-head .elr-card-control, .elr-popup-head .elr-inline-control { width: 28px; height: 28px; flex: 0 0 28px; display: grid; place-items: center; padding: 0; border: 1px solid color-mix(in srgb, var(--dsw-alias-border-l2) 70%, transparent); border-radius: 8px; color: var(--dsw-alias-label-primary); background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 70%, transparent); }',
+  '[data-elr-floating-card] .elr-card-toggle.elr-card-head-action:active { background-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent); transition: none; }',
   '.elr-popup-head .elr-popup-model-trigger { box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 5px; flex: 0 1 auto; width: auto; min-width: 32px; max-width: 132px; padding-inline: 6px; }',
   '.elr-workspace-head .elr-card-control:not(:disabled):hover, .elr-popup-head .elr-inline-control:not(:disabled):hover, .elr-workspace-head .elr-card-control.active { color: var(--dsw-alias-brand-primary); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, var(--dsw-alias-bg-layer-1)); }',
   ':is(.elr-popup-head .elr-popup-model-trigger, .elr-workspace-head .elr-card-control[aria-haspopup="dialog"]) { transition-property: background-color; }',
@@ -2029,7 +2036,7 @@ const CSS = [
   // merge at the rounded corners and follow the same light across every card.
   '.elr-sec[data-elr-docked-card]::after, .elr-sec[data-elr-floating-card]::after { content: ""; position: absolute; inset: 0; border-radius: calc(var(--elr-sec-radius) - 1px); pointer-events: none; z-index: 2; box-shadow: var(--elr-frosted-rim); }',
   '.elr-sec[data-elr-floating-card][data-elr-folding] { contain: layout; }',
-  '.elr-gesturing:not(.elr-card-dragging, .elr-column-motion) :is(.elr-card-menu, .elr-capsule-popover, .elr-reader-capsule, .elr-toolbar) { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }',
+  '.elr-gesturing:not(.elr-card-dragging) :is(.elr-card-menu, .elr-capsule-popover, .elr-reader-capsule, .elr-toolbar) { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }',
   '@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) { .elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card], .elr-drag-ghost { background: var(--dsw-alias-bg-layer-1); backdrop-filter: none; } }',
   '.elr-card-drop-placeholder { --elr-drop-accent: var(--dsw-alias-brand-primary, #2467ab); flex: 0 0 ' + CARD_HEADER_HEIGHT + 'px; min-height: ' + CARD_HEADER_HEIGHT + 'px; box-sizing: border-box; border: 2px solid var(--elr-drop-accent); border-radius: 15px; background: color-mix(in srgb, var(--elr-drop-accent) 24%, var(--dsw-alias-bg-layer-1)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--elr-drop-accent) 42%, transparent), 0 0 0 3px color-mix(in srgb, var(--elr-drop-accent) 24%, transparent), 0 5px 18px rgba(20,28,45,.16); }',
   '.elr-feature-column > .elr-sec.dragging { position: absolute; inset: 0 auto auto 0; visibility: hidden; pointer-events: none; }',
@@ -2102,6 +2109,7 @@ const readerIconPaths = {
   stowRight: 'M5 5l5 5-5 5m8-11v12',
   stowBottom: 'M5 5l5 5 5-5m-11 8h12',
   edit: 'M13.8 3.6a1.7 1.7 0 0 1 2.4 2.4l-8.6 8.6-3.3.8.8-3.3 8.7-8.5zM12.2 5.2l2.4 2.4',
+  underline: 'M5 3.5v6a5 5 0 0 0 10 0v-6M4.5 17h11',
   trash: 'M4.5 6h11M8 6V4.2a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1V6m2 0-.7 9.3a1.5 1.5 0 0 1-1.5 1.4H8.2a1.5 1.5 0 0 1-1.5-1.4L6 6m2.7 3v4.5m2.6-4.5v4.5',
 };
 
@@ -2341,6 +2349,13 @@ function fitPopupBox(box, viewport) {
   };
 }
 
+function floatingCapsuleBox(saved, expandedWidth, bounds) {
+  return fitPopupBox({
+    x: saved.x + (expandedWidth - CARD_CAPSULE_WIDTH) / 2,
+    y: saved.y, w: CARD_CAPSULE_WIDTH, h: CARD_CAPSULE_HEIGHT,
+  }, bounds);
+}
+
 function dragCapsuleBox(x, y, vertical, bounds) {
   const w = vertical ? CARD_CAPSULE_HEIGHT : CARD_CAPSULE_WIDTH;
   const h = vertical ? CARD_CAPSULE_WIDTH : CARD_CAPSULE_HEIGHT;
@@ -2428,38 +2443,37 @@ function translationPopupSize(original, result, font, horizontal, showOriginal =
   return { w, h };
 }
 
-function selectionToolLayout(rect, popupHeight = 0) {
-  const viewport = popupViewport();
+function selectionToolLayout(rect, viewport = popupViewport(), placeBelow) {
   const width = Math.min(SELECTION_TOOL_WIDTH, viewport.right - viewport.left);
   const below = rect.bottom + SELECTION_TOOL_GAP;
   const above = rect.top - SELECTION_TOOL_GAP;
-  const height = SELECTION_TOOL_HEIGHT + (popupHeight ? popupHeight + SELECTION_TOOL_GAP : 0);
   const roomBelow = viewport.bottom - below;
   const roomAbove = above - viewport.top;
-  const top = roomBelow >= height || roomBelow >= roomAbove ? below : above - height;
+  const onBottom = placeBelow ?? (roomBelow >= SELECTION_TOOL_HEIGHT || roomBelow >= roomAbove);
+  const top = onBottom ? below : above - SELECTION_TOOL_HEIGHT;
   return {
     x: clampPopup(rect.left, viewport.left, viewport.right - width),
-    y: clampPopup(top, viewport.top, viewport.bottom - height),
+    y: clampPopup(top, viewport.top, viewport.bottom - SELECTION_TOOL_HEIGHT),
     w: width,
   };
 }
 
-function popupBelowSelectionTools(box, position) {
-  return fitPopupBox({
-    ...box, x: position.x, y: position.y + SELECTION_TOOL_HEIGHT + SELECTION_TOOL_GAP,
-  }, popupViewport());
-}
-
 function selectionTranslationLayout(rect, box, minHeight) {
   const viewport = popupViewport();
-  const toolHeight = SELECTION_TOOL_HEIGHT + SELECTION_TOOL_GAP;
-  const available = viewport.bottom - viewport.top - toolHeight;
-  const besideSelection = Math.max(viewport.bottom - rect.bottom, rect.top - viewport.top) - toolHeight - SELECTION_TOOL_GAP;
-  const h = Math.max(1, Math.min(box.h, available, besideSelection >= minHeight ? besideSelection : available));
+  const below = viewport.bottom - rect.bottom - SELECTION_TOOL_GAP;
+  const above = rect.top - viewport.top - SELECTION_TOOL_GAP;
+  const toolSpace = SELECTION_TOOL_HEIGHT + SELECTION_TOOL_GAP;
+  const required = toolSpace + box.h;
+  const onBottom = below >= required || (above < required && below >= above);
+  const position = selectionToolLayout(rect, viewport, onBottom);
   const w = Math.min(box.w, viewport.right - viewport.left);
-  const position = selectionToolLayout(rect, h);
-  position.x = clampPopup(rect.left, viewport.left, viewport.right - Math.max(w, position.w));
-  return { position, box: popupBelowSelectionTools({ ...box, w, h }, position) };
+  const outerSpace = (onBottom ? below : above) - toolSpace;
+  const oppositeSpace = (onBottom ? above : below);
+  const opposite = outerSpace < Math.min(box.h, minHeight) && oppositeSpace > outerSpace;
+  const h = Math.max(1, Math.min(box.h, opposite ? oppositeSpace : outerSpace));
+  const y = opposite ? (onBottom ? rect.top - SELECTION_TOOL_GAP - h : rect.bottom + SELECTION_TOOL_GAP)
+    : (onBottom ? position.y + toolSpace : position.y - SELECTION_TOOL_GAP - h);
+  return { position, box: fitPopupBox({ ...box, x: rect.left, y, w, h }, viewport) };
 }
 
 function functionCardOrder(saved) {
@@ -2824,6 +2838,20 @@ function pdfGlyphAt(x, y) {
   return null;
 }
 
+const pdfWordSegmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
+
+function pdfWordRangeAt(x, y, container) {
+  const glyph = pdfGlyphAt(x, y);
+  if (!glyph || !container.contains(glyph.node)) return null;
+  const { node, first } = glyph;
+  const word = pdfWordSegmenter.segment(node.data).containing(first);
+  if (!word?.isWordLike) return null;
+  const range = document.createRange();
+  range.setStart(node, word.index);
+  range.setEnd(node, word.index + word.segment.length);
+  return range;
+}
+
 function snapNonSpaceOffset(textNode, offset) {
   const data = textNode?.data;
   if (!data || !data.trim()) return -1;
@@ -2855,7 +2883,7 @@ function nearestPdfCaret(x, y, container, options = null) {
     const offset = x <= (rect.left + rect.right) / 2 ? glyph.first : glyph.end;
     return { node: glyph.node, offset };
   }
-  const caret = document.caretPositionFromPoint?.(x, y);
+  const caret = options?.page ? null : document.caretPositionFromPoint?.(x, y);
   const caretNode = caret?.offsetNode;
   if (caretNode?.nodeType === Node.TEXT_NODE && caretNode.data.trim()) {
     const span = caretNode.parentElement?.closest('.textLayer span:not(.markedContent)');
@@ -2872,28 +2900,33 @@ function nearestPdfCaret(x, y, container, options = null) {
   }
   if (!container) return null;
   const pageCache = options?.pageCache;
-  const targetPage = document.elementsFromPoint(x, y)
+  const targetPage = options?.page || document.elementsFromPoint(x, y)
     .map((element) => element.closest('.page[data-page-number]'))
     .find((page) => page && container.contains(page));
   const spanEntries = cachePdfSelectionPage(targetPage, pageCache)?.spanEntries;
   if (!spanEntries?.length) return null;
+  const snap = options?.snap === true;
   let best = null;
   let bestDist = Infinity;
   for (let i = 0; i < spanEntries.length; i++) {
     const entry = spanEntries[i];
     const r = entry.rect;
-    if (y < r.top - 6 || y > r.bottom + 6) continue;
+    if (!snap && (y < r.top - 6 || y > r.bottom + 6)) continue;
     const dx = x < r.left ? r.left - x : x > r.right ? x - r.right : 0;
-    if (dx > 28) continue;
+    if (!snap && dx > 28) continue;
+    if (!entry.node.data.trim()) continue;
     const dy = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
-    const dist = dx + dy * 2;
+    const dist = snap ? Math.min(dx, 38) + dy * 8 : dx + dy * 2;
     if (dist < bestDist) {
       bestDist = dist;
       best = entry;
     }
   }
   if (!best) return null;
-  const { node: textNode, rect: bestRect } = best;
+  return caretInPdfRun(best, x);
+}
+
+function caretInPdfRun({ node: textNode, rect: bestRect }, x) {
   let rawOffset;
   if (x <= bestRect.left) rawOffset = 0;
   else if (x >= bestRect.right) rawOffset = textNode.length;
@@ -2913,6 +2946,25 @@ function nearestPdfCaret(x, y, container, options = null) {
   }
   const snapped = snapNonSpaceOffset(textNode, rawOffset);
   return snapped >= 0 ? { node: textNode, offset: snapped } : null;
+}
+
+function pdfRangesInBox(page, box, pageCache, fixedNode) {
+  const runs = (cachePdfSelectionPage(page, pageCache)?.spanEntries || [])
+    .filter((run) => /\S/u.test(run.node.data) && overlapsPdfRect(box, run.rect))
+    .sort((a, b) => Number(b.node === fixedNode) - Number(a.node === fixedNode)
+      || b.rect.width - a.rect.width || a.rect.left - b.rect.left);
+  const selected = [];
+  for (const run of runs) {
+    const left = Math.max(box.left, run.rect.left);
+    const right = Math.min(box.right, run.rect.right);
+    if (selected.some((row) => Math.min(row.right, right) - Math.max(row.left, left) > .5)) continue;
+    const start = caretInPdfRun(run, box.left);
+    const end = caretInPdfRun(run, box.right);
+    if (!start || !end || start.offset >= end.offset) continue;
+    const range = makeOrderedRange(start.node, start.offset, end.node, end.offset);
+    if (range) selected.push({ left, right, range });
+  }
+  return selected.sort((a, b) => a.left - b.left).map(({ range }) => range);
 }
 
 function fillRoundedRect(ctx, x, y, w, h, radius) {
@@ -4171,6 +4223,7 @@ function isPdf(file) {
 
 function Reader(props) {
   const t = props.t;
+  const summaryDesktop = window.reader;
   const selectionHintId = React.useId();
   const readerRef = React.useRef(null);
   const fullscreenPendingRef = React.useRef(false);
@@ -4398,6 +4451,7 @@ function Reader(props) {
   });
   const [recentOpen] = useShared('recentOpen');
   const [marksOpen] = useShared('marksOpen');
+  const [glassEnabled] = useShared('glassEnabled');
   const [notesOpen] = useShared('notesOpen');
   const [analysisOpen, setAnalysisOpen] = useShared('analysisOpen');
   // (v27) Whether the card manager popover is showing. Purely local: it is a
@@ -4410,11 +4464,9 @@ function Reader(props) {
   const cardContextRef = React.useRef(null);
   const [marks, setMarks] = React.useState([]);
   const terms = React.useSyncExternalStore(subscribeTerms, () => getPaperTerms(paperId));
-  // (v24 #2) Which records the list shows: 'all' | 'hl' | 'note'. Persisted so the
-  // choice survives a remount (the Reader is unmounted when the view is switched).
   const [markFilter, setMarkFilter] = React.useState(() => {
     const saved = readStore(MARK_FILTER_KEY, 'all');
-    return saved === 'hl' || saved === 'note' ? saved : 'all';
+    return MARK_FILTERS.includes(saved) ? saved : 'all';
   });
   const marksListRef = React.useRef(null);
   const [markDetailId, setMarkDetailId] = React.useState('');
@@ -4422,7 +4474,7 @@ function Reader(props) {
   const [inlineNoteDrafts, setInlineNoteDrafts] = React.useState(() => new Map());
   React.useEffect(() => setInlineNoteDrafts(new Map()), [paperId]);
   const changeMarkFilter = (next) => {
-    const value = next === 'hl' || next === 'note' ? next : 'all';
+    const value = MARK_FILTERS.includes(next) ? next : 'all';
     if (value === markFilter) return;
     marksListRef.current?.scrollTo(0, 0);
     setMarkFilter(value);
@@ -4433,6 +4485,8 @@ function Reader(props) {
   const [selectedTermId, setSelectedTermId] = React.useState('');
   const [summaryBusy, setSummaryBusy] = React.useState(false);
   const [summaryIssue, setSummaryIssue] = React.useState('');
+  const [summaryProgress, setSummaryProgress] = React.useState(null);
+  const [summaryCheckpoint, setSummaryCheckpoint] = React.useState(null);
   // (v21 #1) Reference lookup runs right after the analysis, so it gets its own
   // transient busy flag: the analysis text is already usable while the addresses
   // are still being resolved.
@@ -4500,9 +4554,12 @@ function Reader(props) {
   const summaryInfoId = React.useId();
   const [cardDrop, setCardDrop] = React.useState(null);
   const [dockDragOver, setDockDragOver] = React.useState(false);
-  const previewDualColumns = dualColumns || (dock !== 'bottom' && Boolean(cardDrop?.split));
+  const [sidePairPreview, setSidePairPreview] = React.useState(false);
+  const previewDualColumns = dualColumns || (dock !== 'bottom' && sidePairPreview);
   const [mergePreview, setMergePreview] = React.useState(null);
   const [ghost, setGhost] = React.useState(null);
+  const suspendedFloatingCard = React.useRef(null);
+  const [, refreshFloatingBody] = React.useReducer((version) => version + 1, 0);
   const [noteBodyDeferred, setNoteBodyDeferred] = React.useState(false);
   const noteBodyTimer = React.useRef(0);
   const deferNoteBody = () => {
@@ -4559,8 +4616,7 @@ function Reader(props) {
     if (Math.abs(delta) < 1) return;
     if (before) before.column = true;
     side.classList.add('is-column-transitioning');
-    document.body.classList.add('elr-column-motion');
-    gestureStart();
+    gestureStart(false);
     const motion = side.animate([{ transform: `translate3d(${delta}px,0,0)` }, { transform: 'translate3d(0,0,0)' }],
       { ...motionTiming('column', 'response'), fill: 'both' });
     motion.id = 'elr-column-shift';
@@ -4571,7 +4627,6 @@ function Reader(props) {
       motion.cancel();
       side.classList.remove('is-column-transitioning');
       dragGeometryVersion.current += 1;
-      document.body.classList.remove('elr-column-motion');
       gestureEnd();
     };
     stopColumnMotion.current = finish;
@@ -4588,6 +4643,7 @@ function Reader(props) {
   const cardsBeforeFold = React.useRef(null);
   const cardFoldAnimations = React.useRef(new Map());
   const cardFoldGestureActive = React.useRef(false);
+  const pressedFloatingFold = React.useRef(null);
 
   const cancelCardFolds = () => {
     for (const { finish } of cardFoldAnimations.current.values()) finish();
@@ -4597,8 +4653,22 @@ function Reader(props) {
     }
   };
 
-  const rememberCardFold = (keys) => {
-    const grid = !workspaceStowed ? sideTopElRef.current?.querySelector('.elr-feature-grid') : null;
+  const measureCardFold = (card) => {
+    const running = cardFoldAnimations.current.get(card);
+    const source = running?.shell ?? card;
+    const box = source.getBoundingClientRect();
+    const label = running?.label?.getBoundingClientRect();
+    const title = label ? { x: label.left + label.width / 2 - box.left, y: label.top + label.height / 2 - box.top,
+      text: running.label.textContent, hidden: getComputedStyle(running.label).opacity === '0' } : cardTitlePosition(card, box);
+    if (!title || !box.width || !box.height) return null;
+    const style = getComputedStyle(card);
+    return { box, title, radius: style.borderRadius, collapsed: card.classList.contains('is-collapsed'),
+      material: { ...cardPreviewMaterial(card, style),
+        '--elr-card-grip-accent': style.getPropertyValue('--dsw-alias-brand-primary').trim() } };
+  };
+
+  const rememberCardFold = (keys, floatingClose) => {
+    const grid = !floatingClose && !workspaceStowed ? sideTopElRef.current?.querySelector('.elr-feature-grid') : null;
     const scroll = grid && { top: grid.scrollTop, left: grid.scrollLeft };
     const cards = new Map();
     if (!reduceMotion()) {
@@ -4606,18 +4676,11 @@ function Reader(props) {
         const card = floatingHost.querySelector('[data-elr-floating-card="' + key + '"]')
           ?? (dock === 'bottom' ? null : grid?.querySelector('[data-elr-docked-card="' + key + '"]'));
         if (!card) continue;
-        const running = cardFoldAnimations.current.get(card);
-        const source = running?.shell ?? card;
-        const box = source.getBoundingClientRect();
-        const label = running?.label?.getBoundingClientRect();
-        const title = label ? { x: label.left + label.width / 2 - box.left, y: label.top + label.height / 2 - box.top,
-          text: running.label.textContent, hidden: getComputedStyle(running.label).opacity === '0' } : cardTitlePosition(card, box);
-        if (!title || !box.width || !box.height) continue;
-        const style = getComputedStyle(card);
-        cards.set(card, { box, title, collapsed: card.classList.contains('is-collapsed'),
-          material: { ...cardPreviewMaterial(card, style),
-            '--elr-card-grip-accent': style.getPropertyValue('--dsw-alias-brand-primary').trim() },
-        });
+        const from = floatingClose?.from ?? measureCardFold(card);
+        if (!from) continue;
+        const destination = floatingClose && !cardFoldAnimations.current.has(card)
+          ? floatingCapsuleBox(floatingClose.saved, from.box.width, floatingBounds) : null;
+        cards.set(card, { ...from, destination });
       }
     }
     cancelCardFolds();
@@ -4628,44 +4691,49 @@ function Reader(props) {
     const before = cardsBeforeFold.current;
     if (!before) return;
     cardsBeforeFold.current = null;
-    before.grid?.scrollTo({ ...before.scroll, behavior: 'instant' });
-    let started = false;
+    if (before.grid && (before.grid.scrollTop !== before.scroll.top || before.grid.scrollLeft !== before.scroll.left)) {
+      before.grid.scrollTo({ ...before.scroll, behavior: 'instant' });
+    }
     for (const [card, from] of before.cards) {
       if (!card.isConnected || from.collapsed === card.classList.contains('is-collapsed')) continue;
-      const to = card.getBoundingClientRect();
-      const title = cardTitlePosition(card, to, true);
+      const destination = from.destination;
+      const to = destination ? { left: destination.x, top: destination.y, width: destination.w, height: destination.h }
+        : card.getBoundingClientRect();
+      const title = destination ? { x: to.width / 2, y: to.height / 2 } : cardTitlePosition(card, to, true);
       if (!title || !to.height || !to.width) continue;
-      if (!started) {
-        started = true;
-        if (!cardFoldGestureActive.current) {
-          cardFoldGestureActive.current = true;
-          gestureStart(false);
-        }
-      }
-      const timing = { ...motionTiming('sm', 'response'), fill: 'both' };
-      const shell = createCardDragShell(floatingHost, to, getComputedStyle(card).borderRadius, from.material, from.title.text);
-      shell.classList.add('is-fold-preview');
-      const label = moveCardPreviewLabel(shell, from.material.color);
-      const titleMotion = label.animate([cardTitleFrame(from.box, from.title), cardTitleFrame(to, title)], timing);
-      const outline = shell.animate(cardOutlineFrames(from.box, to), timing);
-      card.setAttribute('data-elr-fold-preview', '');
-      const finish = () => {
-        if (cardFoldAnimations.current.get(card)?.shell !== shell) return;
-        cardFoldAnimations.current.delete(card);
-        card.removeAttribute('data-elr-fold-preview');
-        outline.cancel();
-        titleMotion.cancel();
-        shell.remove();
-        label.remove();
-        if (!cardFoldAnimations.current.size && cardFoldGestureActive.current) {
-          cardFoldGestureActive.current = false;
-          gestureEnd();
-        }
-      };
-      cardFoldAnimations.current.set(card, { shell, label, finish });
-      void outline.finished.then(finish, finish);
+      playCardFold(card, from, to, title, destination ? from.radius : getComputedStyle(card).borderRadius);
     }
   }, [selectionCardOpen, recentOpen, termsOpen, marksOpen, notesOpen, albumOpen, ambientOpen, clockOpen, analysisOpen, floatingHost]);
+
+  function playCardFold(card, from, to, title, radius) {
+    if (!cardFoldGestureActive.current) {
+      cardFoldGestureActive.current = true;
+      gestureStart(false);
+    }
+    const timing = { ...motionTiming('sm', 'response'), fill: 'both' };
+    const shell = createCardDragShell(floatingHost, to, radius, from.material, from.title.text);
+    shell.classList.add('is-fold-preview');
+    const label = moveCardPreviewLabel(shell, from.material.color);
+    const titleMotion = label.animate([cardTitleFrame(from.box, from.title), cardTitleFrame(to, title)], timing);
+    const outline = shell.animate(cardOutlineFrames(from.box, to), timing);
+    card.setAttribute('data-elr-fold-preview', '');
+    const finish = () => {
+      if (cardFoldAnimations.current.get(card)?.shell !== shell) return;
+      cardFoldAnimations.current.delete(card);
+      card.removeAttribute('data-elr-fold-preview');
+      outline.cancel();
+      titleMotion.cancel();
+      shell.remove();
+      label.remove();
+      if (!cardFoldAnimations.current.size && cardFoldGestureActive.current) {
+        cardFoldGestureActive.current = false;
+        gestureEnd();
+      }
+    };
+    cardFoldAnimations.current.set(card, { shell, label, finish });
+    void outline.finished.then(finish, finish);
+    return finish;
+  }
 
   React.useEffect(() => () => cancelCardFolds(), [dock, paperId]);
   React.useLayoutEffect(() => {
@@ -4775,7 +4843,7 @@ function Reader(props) {
       : before.column ? motionTiming('column', 'response')
       : before.settling
         ? motionTiming('sm', 'settle')
-        : motionTiming('sm', 'move');
+        : motionTiming('sm', 'response');
     if (reduced) return;
     for (const { card, x, y, sx, sy, scaled, anchoredFrames } of offsets) {
       const frames = anchoredFrames ?? (scaled ? [
@@ -4805,7 +4873,20 @@ function Reader(props) {
     };
   }, []);
 
-  // Animate a floating card expanding back from its dragged capsule into full window size.
+  function animateFloatingSettle(node, from, timing) {
+    if (!node || reduceMotion() || document.hidden) return;
+    floatingSettleAnimRef.current?.cancel();
+    const to = node.getBoundingClientRect();
+    if (!to.width || !to.height || !from?.w || !from?.h) return;
+    const source = dragShellBox(from, from.scale ?? 1);
+    const animation = node.animate(cardOutlineFrames(source, to), timing);
+    animation.id = 'elr-card-settle';
+    floatingSettleAnimRef.current = animation;
+    const clear = () => { if (floatingSettleAnimRef.current === animation) floatingSettleAnimRef.current = null; };
+    animation.onfinish = clear;
+    animation.oncancel = clear;
+  }
+
   React.useLayoutEffect(() => {
     const handoff = cardMaterialHandoff.current;
     if (handoff && !ghost) {
@@ -4817,34 +4898,14 @@ function Reader(props) {
     const pending = floatingSettleRef.current;
     if (!pending || ghost) return;
     floatingSettleRef.current = null;
-    if (reduceMotion()) return;
+    const shellRect = pending.shell?.getBoundingClientRect();
+    pending.animation?.cancel();
+    pending.shell?.remove();
     const node = floatingHost.querySelector('[data-elr-floating-card="' + pending.key + '"]');
-    if (!node) return;
-    const to = node.getBoundingClientRect();
-    const { from } = pending;
-    if (!to.width || !to.height || !from?.w || !from?.h) return;
-    floatingSettleAnimRef.current?.cancel();
-    const fromScale = from.scale ?? 0.92;
-    const fromX = from.x + (from.w * (1 - fromScale)) / 2;
-    const fromY = from.y + (from.h * (1 - fromScale)) / 2;
-    const dx = fromX - to.left;
-    const dy = fromY - to.top;
-    const sx = (from.w * fromScale) / Math.max(1, to.width);
-    const sy = (from.h * fromScale) / Math.max(1, to.height);
-    const animation = node.animate([
-      {
-        transformOrigin: 'top left',
-        transform: 'translate3d(' + dx + 'px,' + dy + 'px,0) scale(' + sx + ',' + sy + ')',
-      },
-      {
-        transformOrigin: 'top left',
-        transform: 'translate3d(0,0,0) scale(1, 1)',
-      },
-    ], { ...motionTiming('sm', 'settle') });
-    animation.id = 'elr-card-settle';
-    floatingSettleAnimRef.current = animation;
-    animation.onfinish = () => { if (floatingSettleAnimRef.current === animation) floatingSettleAnimRef.current = null; };
-    animation.oncancel = () => { if (floatingSettleAnimRef.current === animation) floatingSettleAnimRef.current = null; };
+    const from = shellRect ? { x: shellRect.left, y: shellRect.top, w: shellRect.width, h: shellRect.height, scale: 1 } : pending.from;
+    const timing = motionTiming('sm', pending.shell ? 'response' : 'settle');
+    if (pending.startedAt != null) timing.duration = Math.max(0, timing.duration - (performance.now() - pending.startedAt));
+    animateFloatingSettle(node, from, timing);
   }, [floatingCards, ghost, savedCardGroups]);
   // (v8 #3) Formula explanation card: { x, y, text, body, busy }.
   const [formulaCard, setFormulaCard] = React.useState(null);
@@ -4901,6 +4962,7 @@ function Reader(props) {
   const selectionSeq = React.useRef(0);
   const markLocateSeq = React.useRef(0);
   const lastFileRef = React.useRef(null);
+  const recoveryPending = React.useRef(Boolean(props.recovering));
   const viewerPromiseRef = React.useRef(null);
   const pdfStateRef = React.useRef(null);
   const pdfDocRef = React.useRef(null);
@@ -4928,12 +4990,27 @@ function Reader(props) {
   const figurePickingRef = React.useRef(false);
   const figureRunRef = React.useRef(null);
   const summaryRunRef = React.useRef(null);
+  React.useEffect(() => {
+    if (!paperId || !summaryDesktop?.summaryDraft) return;
+    let active = true;
+    summaryDesktop.summaryDraft(paperId).then((draft) => {
+      if (active && !summaryRunRef.current) setSummaryCheckpoint(draft ?? null);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [paperId, summaryDesktop]);
   const agentSession = React.useMemo(createAgentSession, [paperId]);
   React.useEffect(() => () => agentSession.close(), [agentSession]);
   const paperIdRef = React.useRef(paperId);
   paperIdRef.current = paperId;
   const marksRef = React.useRef(marks);
   marksRef.current = marks;
+  const savedMarkSelection = React.useRef([]);
+  const savedMarkOverlays = React.useRef(new Map());
+  const markHistory = React.useRef([]);
+  const undoMark = React.useRef(() => false);
+  const markAction = React.useRef(() => {});
+  const markDragCleanup = React.useRef(null);
+  const editingMark = React.useRef(null);
   const popupOnRef = React.useRef(popupOn);
   popupOnRef.current = popupOn;
   const spreadModeRef = React.useRef(spreadMode);
@@ -4944,7 +5021,11 @@ function Reader(props) {
   // span currently carries our `elr-hl-note` class / `elrMark` dataset, so the
   // document-wide cleanup is skipped whenever there is nothing to clean.
   const pageTextCache = React.useMemo(() => new WeakMap(), [paperId, dropSeq]);
-  const hlTagsRef = React.useRef(false);
+  const pageMarkCache = React.useMemo(() => new WeakMap(), [paperId, dropSeq]);
+  const markTagCache = React.useMemo(() => new WeakMap(), [paperId, dropSeq]);
+  const notedPdfPages = React.useMemo(() => new WeakSet(), [paperId, dropSeq]);
+  const indexedMarks = React.useRef(null);
+  const selectionPaintBounds = React.useRef(new WeakMap()).current;
   const customRanges = React.useRef([]);
   // (v13 #1) pdf.js fires `textlayerrendered` / `pagerendered` once PER PAGE.
   // The old handlers ran a full-document `applyHighlights()` (querying every
@@ -5137,6 +5218,8 @@ function Reader(props) {
   // Restore the records for the active paper.
   React.useEffect(() => {
     const id = paperId;
+    markHistory.current = [];
+    savedMarkSelection.current = [];
     revealFigureRef.current = null;
     setExpandedContent({});
     setContentCategory('visual');
@@ -5159,10 +5242,20 @@ function Reader(props) {
     try { if (globalThis.CSS && CSS.highlights) CSS.highlights.delete('elr-lit-note'); } catch (_) {}
   }, [paperId]);
 
+  React.useEffect(() => () => {
+    markDragCleanup.current?.();
+    for (const { root } of savedMarkOverlays.current.values()) root.remove();
+    savedMarkOverlays.current.clear();
+    savedMarkSelection.current = [];
+  }, [paperId, mode, dropSeq]);
+
   const setFigurePickMode = (on) => {
     figurePickingRef.current = on;
     setFigurePicking(on);
-    if (on) setSelectionTools(null);
+    if (on) {
+      setSelectionTools(null);
+      selectSavedMarks();
+    }
   };
   const cancelFigureWork = () => {
     const run = figureRunRef.current;
@@ -5191,6 +5284,8 @@ function Reader(props) {
   const resetAnalysisTasks = () => {
     cancelAnalysisTasks();
     setSummaryIssue('');
+    setSummaryProgress(null);
+    setSummaryCheckpoint(null);
     setFigurePickMode(false);
     setFigureActivity(null);
     setReferencesBusy(false);
@@ -5341,7 +5436,9 @@ function Reader(props) {
       popupDragCancelRef.current?.();
       setPopup(null);
     }
+    selectionToolsRef.current = null;
     setSelectionTools(null);
+    clearSelectionOverlays();
   };
 
   React.useLayoutEffect(() => {
@@ -5395,8 +5492,13 @@ function Reader(props) {
       const draft = next?.selectionEdit ?? state.selectionEdit;
       const result = next ? next.selectionResult : state.selectionResult;
       const position = !noteBubble && popupOnRef.current ? openSelectionTranslation(rect, draft, result) : selectionToolLayout(rect);
-      const handles = selectionHandlePositions(containerRef.current, anchors);
-      setSelectionTools({ text: value, rect, range: ranges?.[0]?.cloneRange(), position, anchor, anchors, handles });
+      const rectangular = (ranges?.length || 0) > 1;
+      const firstRange = ranges?.[0];
+      const lastRange = ranges?.at(-1);
+      const range = rectangular ? makeOrderedRange(firstRange.startContainer, firstRange.startOffset,
+        lastRange.endContainer, lastRange.endOffset) : firstRange?.cloneRange();
+      const handles = rectangular ? null : selectionHandlePositions(containerRef.current, anchors);
+      setSelectionTools({ text: value, rect, range, position, anchor, anchors, handles, rectangular });
     } else if (popupOnRef.current) {
       setPopup((previous) => !next && previous ? previous : placeTranslationPopup(readShared().selectionEdit, rect, previous));
     }
@@ -5825,50 +5927,19 @@ function Reader(props) {
   // translucent yellow rectangles on a dedicated overlay canvas that sits
   // BETWEEN the page canvas and the text layer, with `mix-blend-mode: multiply`:
   // white paper turns pale yellow while the black glyphs stay black.
-  // (v39 #1) A search hit is drawn on its OWN overlay canvas (class
-  // `elr-find-overlay`, orange) rather than through `paintPageHighlights`:
-  // the marks pass owns `cached.canvas` and calls `clearPageOverlay()` on
-  // every page it repaints, so a hit stored there would be wiped the next
-  // time a page was decorated. A separate class means both can coexist and
-  // `applyHighlights` cannot see it.
   const FIND_FILL = 'rgba(255, 168, 38, 0.8)';
   // Hard ceiling on collected hits: a two-letter query in a long paper can
   // match thousands of times, and every hit is held in React state.
   const MAX_FIND_HITS = 600;
   const normText = (value) => String(value == null ? '' : value).replace(/\s+/g, '');
-  const clearHlOverlays = () => {
-    const container = containerRef.current;
-    if (!container) return;
-    const nodes = container.querySelectorAll('.elr-hl-overlay');
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
-      if (n && n.parentNode) n.parentNode.removeChild(n);
-    }
-  };
-  // (v18 #2) Drop the overlay canvas of ONE page (used both when repainting it
-  // and when its marks disappeared), instead of clearing the whole document.
-  const clearPageOverlay = (pageEl) => {
-    if (!pageEl) return;
-    const nodes = pageEl.querySelectorAll('.elr-hl-overlay');
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
-      if (n && n.parentNode) n.parentNode.removeChild(n);
-    }
-  };
-  const paintPageHighlights = (pageEl, hitRects, noteRects) => {
-    if (!hitRects.length && !noteRects?.length) return null;
-    // Anchor to `.canvasWrapper`, the box the glyph canvas occupies, instead of
-    // `.page` — the latter has a 9px transparent border (`--page-border`), which
-    // both offsets absolutely positioned children and inflates the measured rect.
-    const wrapper = pageEl.querySelector('.canvasWrapper') || pageEl;
-    let rect = null;
-    try { rect = wrapper.getBoundingClientRect(); } catch (_) { return null; }
-    if (!rect || !rect.width || !rect.height) return null;
-    const canvas = document.createElement('canvas');
-    canvas.className = 'elr-hl-overlay';
+  const paintPageHighlights = (wrapper, rect, hitRects, noteRects, underlineRects, previous, className = 'elr-hl-overlay') => {
+    if (!hitRects.length && !noteRects.length && !underlineRects.length) { previous?.remove(); return null; }
+    const canvas = previous || document.createElement('canvas');
+    canvas.className = className;
     const dpr = sizePdfOverlay(canvas, rect);
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
     const sx = canvas.width / rect.width;
     const sy = canvas.height / rect.height;
     let drew = 0;
@@ -5886,26 +5957,23 @@ function Reader(props) {
     }
     // (#4) Annotated sentences also get a blue dotted underline, drawn here
     // because a border on a text-layer span would be composited at 25%.
-    const notes = noteRects || [];
-    if (notes.length) {
-      ctx.strokeStyle = '#2f7fd4';
-      ctx.lineWidth = Math.max(1, Math.round(1.5 * dpr));
-      ctx.setLineDash([Math.round(3 * dpr), Math.round(2.5 * dpr)]);
-      for (let i = 0; i < notes.length; i++) {
-        const r = notes[i];
+    const strokeLines = (rows, color, width, dash) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = Math.max(1, Math.round(width * dpr));
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      for (const r of rows) {
         if (!r || !r.width) continue;
         const y = Math.round(((r.bottom - rect.top) * sy) - ctx.lineWidth);
-        ctx.beginPath();
         ctx.moveTo((r.left - rect.left) * sx, y);
         ctx.lineTo((r.right - rect.left) * sx, y);
-        ctx.stroke();
       }
-      ctx.setLineDash([]);
-    }
-    // (v8 #2) The canvas is appended when there is ANY ink on it: an annotation
-    // without a highlight still needs its dotted underline.
-    if (!drew && !notes.length) return null;
-    wrapper.appendChild(canvas);
+      ctx.stroke();
+    };
+    if (noteRects.length) strokeLines(noteRects, '#2f7fd4', 1.5, [Math.round(3 * dpr), Math.round(2.5 * dpr)]);
+    if (underlineRects.length) strokeLines(underlineRects, UNDERLINE_COLOR, 2, []);
+    if (!drew && !noteRects.length && !underlineRects.length) { canvas.remove(); return null; }
+    if (canvas.parentNode !== wrapper) wrapper.appendChild(canvas);
     return canvas;
   };
 
@@ -5951,35 +6019,30 @@ function Reader(props) {
         canvas?.parentNode?.removeChild(canvas);
         continue;
       }
-      let dpr = Math.min(window.devicePixelRatio || 1, 2);
       if (!canvas) {
         canvas = document.createElement('canvas');
         canvas.className = 'elr-selection-overlay';
-        dpr = sizePdfOverlay(canvas, rect);
         wrapper.appendChild(canvas);
-      } else {
-        const expectedW = Math.max(1, Math.round(rect.width * dpr));
-        const expectedH = Math.max(1, Math.round(rect.height * dpr));
-        if (canvas.width !== expectedW || canvas.height !== expectedH) {
-          dpr = sizePdfOverlay(canvas, rect);
-        }
       }
+      const dpr = sizePdfOverlay(canvas, rect);
       const ctx = canvas.getContext('2d');
       if (!ctx) continue;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const previous = selectionPaintBounds.get(canvas);
+      if (previous) ctx.clearRect(previous.left, previous.top, previous.right - previous.left, previous.bottom - previous.top);
       ctx.fillStyle = fill;
       const cornerRadius = Math.round(2 * dpr);
+      const next = { left: canvas.width, top: canvas.height, right: 0, bottom: 0 };
       for (let j = 0; j < lines.length; j++) {
         const line = lines[j];
-        fillRoundedRect(
-          ctx,
-          line.x * canvas.width,
-          line.y * canvas.height,
-          line.w * canvas.width,
-          line.h * canvas.height,
-          cornerRadius,
-        );
+        const x = line.x * canvas.width, y = line.y * canvas.height;
+        const w = line.w * canvas.width, h = line.h * canvas.height;
+        fillRoundedRect(ctx, x, y, w, h, cornerRadius);
+        next.left = Math.min(next.left, Math.floor(x) - 1);
+        next.top = Math.min(next.top, Math.floor(y) - 1);
+        next.right = Math.max(next.right, Math.ceil(x + w) + 1);
+        next.bottom = Math.max(next.bottom, Math.ceil(y + h) + 1);
       }
+      selectionPaintBounds.set(canvas, next);
     }
   };
 
@@ -6021,42 +6084,9 @@ function Reader(props) {
     return (start || end) ? { start, end } : null;
   };
 
-  // (v39 #1) Search-hit overlay. Same geometry as `paintPageHighlights`
-  // (anchored to `.canvasWrapper`, DPR-scaled), but a distinct class so the
-  // marks pass can neither reuse nor clear it. `active` picks the darker
-  // orange for the hit the user is currently on.
   const clearFindOverlays = () => {
-    const container = containerRef.current;
-    if (!container) return;
-    const nodes = container.querySelectorAll('.elr-find-overlay');
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
-      if (n && n.parentNode) n.parentNode.removeChild(n);
-    }
-  };
-  const paintFindOverlay = (pageEl, rects, active) => {
-    if (!pageEl || !rects || !rects.length) return;
-    const wrapper = pageEl.querySelector('.canvasWrapper') || pageEl;
-    let box = null;
-    try { box = wrapper.getBoundingClientRect(); } catch (_) { return; }
-    if (!box || !box.width || !box.height) return;
-    const canvas = document.createElement('canvas');
-    canvas.className = 'elr-find-overlay' + (active ? ' is-active' : '');
-    sizePdfOverlay(canvas, box);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const sx = canvas.width / box.width;
-    const sy = canvas.height / box.height;
-    ctx.fillStyle = active ? 'rgba(255, 140, 0, 0.95)' : FIND_FILL;
-    let drew = 0;
-    for (let i = 0; i < rects.length; i++) {
-      const r = rects[i];
-      if (!r || !r.width || !r.height) continue;
-      ctx.fillRect((r.left - box.left) * sx, (r.top - box.top) * sy, r.width * sx, r.height * sy);
-      drew += 1;
-    }
-    if (!drew) return;
-    wrapper.appendChild(canvas);
+    for (const { canvas } of paintedFindPages.current.values()) canvas.remove();
+    paintedFindPages.current.clear();
   };
   // (v9 #3) Word-accurate rectangles for a character range inside one span.
   //
@@ -6096,8 +6126,9 @@ function Reader(props) {
   // can locate a mark on a page that has not been decorated yet (for example
   // when the user clicks an annotation before any highlight was painted).
   const pageIndexOf = (pageEl, spans) => {
-    let cached = pageTextCache.get(pageEl);
-    if (cached && cached.spanCount === spans.length) return cached;
+    const layer = spans[0]?.closest('.textLayer') || pageEl;
+    let cached = pageTextCache.get(layer);
+    if (cached && cached.spanCount === spans.length && cached.first === spans[0]) return cached;
     const texts = [];
     const starts = [];
     const maps = [];
@@ -6117,148 +6148,297 @@ function Reader(props) {
       maps.push(map);
       cursor += norm.length;
     }
-    cached = { spanCount: spans.length, texts, starts, maps, pageText: texts.join(''), sig: '', canvas: null };
-    pageTextCache.set(pageEl, cached);
+    cached = { spanCount: spans.length, first: spans[0], texts, starts, maps, pageText: texts.join('') };
+    pageTextCache.set(layer, cached);
     return cached;
   };
 
-  const applyHighlights = () => {
-    const container = containerRef.current;
-    if (!container) return;
-    const list = marksRef.current || [];
-    // (v18 #2) Scrolling a long paper used to stutter because this pass ran on
-    // EVERY `pagerendered` / `textlayerrendered` event and each time did three
-    // expensive things for the whole DOCUMENT: it cleared a class/dataset on
-    // every span, it rebuilt the concatenated page text of every page, and it
-    // re-created one overlay canvas per page.
-    //
-    // Now the pass is incremental:
-    //   * each page keeps its own text index in a WeakMap, reused as long as the
-    //     page's span count is unchanged (only a zoom / re-render invalidates it);
-    //   * a page whose marks signature and overlay canvas are unchanged is
-    //     skipped outright, so scrolling only pays for pages that really changed;
-    //   * tags and the overlay are dropped per PAGE, not document-wide.
-    if (!list.length) {
-      clearHlOverlays();
-      if (hlTagsRef.current) {
-        const allSpans = container.querySelectorAll('.textLayer span');
-        for (let i = 0; i < allSpans.length; i++) {
-          allSpans[i].classList.remove('elr-hl-note');
-          if (allSpans[i].dataset) delete allSpans[i].dataset.elrMark;
-        }
-        hlTagsRef.current = false;
+  const markPages = (list) => {
+    if (indexedMarks.current?.list === list) return indexedMarks.current;
+    const pages = new Map();
+    const legacy = [];
+    const seenInk = new Map();
+    for (const mark of list) {
+      const anchors = highlightAnchors(mark);
+      const kind = markKind(mark);
+      if (kind !== 'note') {
+        const key = kind + ':' + anchors.map(({ page }) => page).join(',');
+        const records = seenInk.get(key) || [];
+        if (records.some((other) => sameSavedInk(other, kind, anchors))) continue;
+        records.push(mark);
+        seenInk.set(key, records);
       }
+      const needle = kind === 'note' ? normText(mark.text) : '';
+      if (kind === 'note' && (!needle || !String(mark.note || '').trim())) continue;
+      if (!anchors.length && kind === 'note') legacy.push({ id: mark.id, needle });
+      for (const { page: number, rects, legacy: frame } of anchors) {
+        const page = Number(number);
+        if (!Number.isInteger(page) || page < 1) continue;
+        if (!pages.has(page)) pages.set(page, { highlights: [], notes: [], underlines: [] });
+        const record = { id: mark.id, boxes: mergeSelectionLineRects(rects), legacy: frame };
+        const item = pages.get(page);
+        if (kind === 'hl') item.highlights.push({ ...record, ink: HIGHLIGHT_COLORS[mark.color]?.ink || HIGHLIGHT_COLORS.yellow.ink });
+        else if (kind === 'note') item.notes.push({ ...record, needle });
+        else item.underlines.push(record);
+      }
+    }
+    for (const entry of pages.values()) {
+      entry.highlights.reverse();
+      entry.inkKey = JSON.stringify([entry.highlights, entry.notes.map(({ boxes, legacy: frame }) => [boxes, frame]), entry.underlines]);
+      entry.tagKey = JSON.stringify(entry.notes);
+    }
+    return indexedMarks.current = { list, pages, legacy, legacyKey: JSON.stringify(legacy) };
+  };
+
+  const matchMarkSpans = (cached, spans, note, anchoredRects, wrapperBox, tagged, legacyBoxes) => {
+    const { texts, starts, maps, pageText } = cached;
+    for (let at = pageText.indexOf(note.needle); at >= 0; at = pageText.indexOf(note.needle, at + note.needle.length)) {
+      const end = at + note.needle.length;
+      let low = 0, high = spans.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (starts[mid] + texts[mid].length <= at) low = mid + 1;
+        else high = mid;
+      }
+      for (let i = low; i < spans.length && starts[i] < end; i++) {
+        const map = maps[i];
+        if (!map.length) continue;
+        const start = Math.max(0, at - starts[i]);
+        const stop = Math.min(texts[i].length, end - starts[i]);
+        const rects = rectsForSpanRange(spans[i], map[start], map[stop - 1] + 1) || [spans[i].getBoundingClientRect()];
+        if (anchoredRects && !rects.some((glyph) => anchoredRects.some((rect) =>
+          glyph.left < rect.right && glyph.right > rect.left && glyph.top < rect.bottom && glyph.bottom > rect.top))) continue;
+        if (!anchoredRects) {
+          for (const rect of rects) {
+            const box = normalizedRect(rect, wrapperBox);
+            if (box) legacyBoxes.push(box);
+          }
+        }
+        if (!tagged.has(spans[i])) tagged.set(spans[i], new Set());
+        tagged.get(spans[i]).add(note.id);
+      }
+    }
+  };
+
+  const pageForMark = (page) => containerRef.current?.querySelector(`.page[data-page-number="${page}"]`);
+  const markBounds = (box, frame) => new DOMRect(
+    frame.left + box.x * frame.width, frame.top + box.y * frame.height,
+    box.w * frame.width, box.h * frame.height,
+  );
+  const syncSavedMarkPage = (page) => {
+    const previous = savedMarkOverlays.current.get(page);
+    const number = Number(page.dataset.pageNumber);
+    const selected = savedMarkSelection.current;
+    const parts = selected.flatMap((entry) => {
+      const group = entry.groups.find((part) => part.page === number);
+      return group ? [{ entry, group }] : [];
+    });
+    if (!parts.length) {
+      previous?.root.remove();
+      savedMarkOverlays.current.delete(page);
       return;
     }
-    // Position-less highlights stay in the list until the passage is selected again.
-    const highlightsByPage = new Map();
-    for (let idx = list.length - 1; idx >= 0; idx--) {
-      const mark = list[idx];
-      if (!mark.hl) continue;
-      const ink = HIGHLIGHT_COLORS[mark.color]?.ink || HIGHLIGHT_COLORS.yellow.ink;
-      for (const { page, rects, legacy } of highlightAnchors(mark)) {
-        if (!highlightsByPage.has(page)) highlightsByPage.set(page, []);
-        highlightsByPage.get(page).push({ id: mark.id, ink, rects, legacy });
-      }
-    }
-    const items = list.filter((mark) => !mark.hl && String(mark.note || '').trim()).map((m) => ({
-      needle: normText(m.text),
-      id: m.id,
-      anchors: highlightAnchors(m),
-    })).filter((item) => item.needle.length > 0);
-    const noteSig = items.map((item) => item.id).join('|');
-    const pages = container.querySelectorAll('.pdfViewer .page');
-    for (let p = 0; p < pages.length; p++) {
-      const pageEl = pages[p];
-      const spans = pageEl.querySelectorAll('.textLayer span');
-      if (!spans.length) continue;
-      // (v22) The per-page index is built by `pageIndexOf`, shared with the
-      // "jump to annotation" feature.
-      const cached = pageIndexOf(pageEl, spans);
-      const { texts, starts, maps, pageText } = cached;
-      if (!pageText) continue;
-      // (v18 #2) A zoom or a theme repaint replaces the page canvas; the marks
-      // signature alone would then look unchanged while the overlay is stale.
-      // Fold the rendered canvas size into the signature so such a page is
-      // repainted exactly once.
-      const glyph = pageEl.querySelector('.canvasWrapper canvas');
-      const dim = glyph ? [glyph.width, glyph.height, glyph.clientWidth, glyph.clientHeight].join('x') : '0';
-      const currentPage = Number(pageEl.dataset.pageNumber);
-      const highlights = highlightsByPage.get(currentPage) || [];
-      const pageSig = noteSig + '#' + JSON.stringify(highlights) + '#' + dim;
-      if (cached.sig === pageSig && (!cached.canvas || cached.canvas.isConnected)) continue;
-      // Repaint just this page: drop its old tags and its old overlay first.
-      for (let i = 0; i < spans.length; i++) {
-        spans[i].classList.remove('elr-hl-note');
-        if (spans[i].dataset) delete spans[i].dataset.elrMark;
-      }
-      clearPageOverlay(pageEl);
-      const hitRects = [];
-      const noteRects = [];
-      const bounds = pageEl.getBoundingClientRect();
-      const surface = highlightSurface(pageEl).getBoundingClientRect();
-      const clientRect = (box, base) => new DOMRect(base.left + box.x * base.width, base.top + box.y * base.height, box.w * base.width, box.h * base.height);
-      for (const { ink, rects, legacy } of highlights) {
-        for (const box of mergeSelectionLineRects(rects)) hitRects.push({ rect: clientRect(box, legacy ? bounds : surface), ink });
-      }
-      const touched = new Map();
-      for (const item of items) {
-        const part = item.anchors.find((anchor) => anchor.page === currentPage);
-        if (item.anchors.length && !part) continue;
-        const anchoredRects = part ? mergeSelectionLineRects(part.rects).map((box) => clientRect(box, part.legacy ? bounds : surface)) : undefined;
-        if (anchoredRects) noteRects.push(...anchoredRects);
-        const needle = item.needle;
-        let from = 0;
-        for (;;) {
-          const at = pageText.indexOf(needle, from);
-          if (at < 0) break;
-          const end = at + needle.length;
-          for (let i = 0; i < spans.length; i++) {
-            const s = starts[i];
-            const e = s + texts[i].length;
-            if (!texts[i].length || e <= at || s >= end) continue;
-            // Overlap translated back into the span's own character indices.
-            const normFrom = Math.max(at, s) - s;
-            const normTo = Math.min(end, e) - s;
-            const map = maps[i];
-            const rawFrom = map[Math.max(0, Math.min(normFrom, map.length - 1))];
-            const rawTo = map[Math.max(0, Math.min(normTo - 1, map.length - 1))] + 1;
-            const glyphs = rectsForSpanRange(spans[i], rawFrom, rawTo) || [spans[i].getBoundingClientRect()];
-            if (anchoredRects && !glyphs.some((glyph) => anchoredRects.some((rect) =>
-              glyph.left < rect.right && glyph.right > rect.left && glyph.top < rect.bottom && glyph.bottom > rect.top))) continue;
-            if (!anchoredRects) noteRects.push(...glyphs);
-            let ids = touched.get(spans[i]);
-            if (!ids) { ids = []; touched.set(spans[i], ids); }
-            spans[i].classList.add('elr-hl-note');
-            if (!ids.includes(item.id)) ids.push(item.id);
-          }
-          from = end;
-        }
-      }
-      // The dataset supports existing annotation interactions; highlights hit-test their rectangles.
-      if (touched.size) {
-        touched.forEach((ids, span) => {
-          if (span && span.dataset) span.dataset.elrMark = ids.join(' ');
+    const wrapper = highlightSurface(page);
+    if (previous?.selection === selected && previous.root.parentNode === page && previous.wrapper === wrapper) return;
+    const pageBox = page.getBoundingClientRect();
+    const root = previous?.root || document.createElement('div');
+    root.className = 'elr-saved-mark-layer';
+    root.replaceChildren();
+    const place = (node, { x, y, w, h }) => {
+      Object.assign(node.style, { left: x * 100 + '%', top: y * 100 + '%', width: w * 100 + '%', height: h * 100 + '%' });
+    };
+    for (const { entry, group } of parts) {
+      const { mark, groups } = entry;
+      const frame = document.createElement('div');
+      frame.className = 'elr-saved-mark-frame';
+      frame.dataset.markId = mark.id;
+      frame.dataset.markKind = markKind(mark);
+      const mapping = document.createElement('div');
+      mapping.className = 'elr-saved-mark-coordinates';
+      mapping.dataset.markId = mark.id;
+      if (page.clientWidth && page.clientHeight) {
+        const bounds = group.legacy || wrapper === page ? pageBox : wrapper.getBoundingClientRect();
+        Object.assign(mapping.style, {
+          top: (bounds.top - pageBox.top - page.clientTop) / page.clientHeight * 100 + '%',
+          left: (bounds.left - pageBox.left - page.clientLeft) / page.clientWidth * 100 + '%',
+          width: bounds.width / page.clientWidth * 100 + '%',
+          height: bounds.height / page.clientHeight * 100 + '%',
         });
       }
-      // (v18 #2) Remember what this page's canvas represents, so the next
-      // decoration pass — including the ones fired while scrolling — can skip
-      // it outright.
-      cached.sig = pageSig;
-      cached.canvas = hitRects.length || noteRects.length ? paintPageHighlights(pageEl, hitRects, noteRects) : null;
-      if (touched.size) hlTagsRef.current = true;
+      const box = markFrame(group.lines);
+      place(frame, box);
+      mapping.appendChild(frame);
+      for (const [edge, part] of [['start', groups[0]], ['end', groups.at(-1)]]) {
+        if (part !== group) continue;
+        const line = group[edge];
+        const knob = document.createElement('button');
+        knob.type = 'button';
+        knob.className = 'elr-selection-handle elr-saved-mark-handle is-' + edge;
+        knob.dataset.markId = mark.id;
+        knob.dataset.markEdge = edge;
+        knob.setAttribute('aria-label', t('mark.handle.' + edge));
+        knob.style.left = (line.x + (edge === 'end' ? line.w : 0)) * 100 + '%';
+        knob.style.top = line.y * 100 + '%';
+        knob.style.height = line.h * 100 + '%';
+        knob.addEventListener('pointerdown', (event) => startSavedMarkDrag(entry, edge, event));
+        knob.addEventListener('click', (event) => {
+          if (event.detail === 0) selectSavedMarks([mark.id]);
+        });
+        mapping.appendChild(knob);
+      }
+      if (selected.length === 1 && group === groups.at(-1)) {
+        const actions = document.createElement('div');
+        actions.className = 'elr-saved-mark-actions';
+        actions.setAttribute('role', 'toolbar');
+        actions.setAttribute('aria-label', t('mark.title'));
+        actions.style.left = Math.min(box.x, .52) * 100 + '%';
+        actions.style.top = (box.y + box.h) * 100 + '%';
+        const action = (id, label) => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = t(label);
+          button.addEventListener('click', () => markAction.current(id, mark.id));
+          actions.appendChild(button);
+        };
+        action('copy', 'selection.copy');
+        action('delete', 'mark.delete');
+        mapping.appendChild(actions);
+      }
+      root.appendChild(mapping);
+    }
+    if (root.parentNode !== page) page.appendChild(root);
+    savedMarkOverlays.current.set(page, { root, selection: selected, wrapper });
+  };
+  const syncSavedMarks = () => {
+    const pages = new Set(savedMarkOverlays.current.keys());
+    for (const { groups } of savedMarkSelection.current) {
+      for (const { page } of groups) {
+        const element = pageForMark(page);
+        if (element) pages.add(element);
+      }
+    }
+    for (const page of pages) {
+      if (page.isConnected) syncSavedMarkPage(page);
+      else savedMarkOverlays.current.delete(page);
+    }
+  };
+  const selectSavedMarks = (ids = []) => {
+    const current = savedMarkSelection.current;
+    const next = ids.map((id) => marksRef.current.find((mark) => mark.id === id))
+      .filter((mark) => mark && markKind(mark) !== 'note');
+    if (next.length === current.length && next.every((mark, i) => mark === current[i].mark)) return;
+    savedMarkSelection.current = next.map((mark) => ({ mark, groups: markAnchorGroups(mark) }));
+    syncSavedMarks();
+  };
+  const marksInPdfBox = (source, area, pageHint, includeNotes = true) => {
+    const pages = pageHint ? [pageHint] : source.querySelectorAll('.page[data-page-number]');
+    const { pages: indexed, legacy: indexedLegacy } = markPages(marksRef.current);
+    const ids = new Set();
+    for (const page of pages) {
+      const pageBounds = page.getBoundingClientRect();
+      if (!overlapsPdfRect(area, pageBounds)) continue;
+      const entry = indexed.get(Number(page.dataset.pageNumber));
+      const wrapper = highlightSurface(page).getBoundingClientRect();
+      for (const record of [...(entry?.highlights || []), ...(entry?.underlines || []), ...(includeNotes ? entry?.notes || [] : [])]) {
+        if (record.boxes.some((box) => overlapsPdfRect(area, markBounds(box, record.legacy ? pageBounds : wrapper)))) ids.add(record.id);
+      }
+      for (const span of includeNotes && indexedLegacy.length ? page.querySelectorAll('.elr-hl-note[data-elr-mark]') : []) {
+        if (overlapsPdfRect(area, span.getBoundingClientRect())) {
+          for (const id of span.dataset.elrMark.split(' ')) {
+            const mark = marksRef.current.find((item) => item.id === id);
+            if (mark && !highlightAnchors(mark).length) ids.add(id);
+          }
+        }
+      }
+    }
+    return marksRef.current.filter((mark) => ids.has(mark.id));
+  };
+
+  const applyHighlights = (renderedPage, coordinatesOnly = false) => {
+    const container = containerRef.current;
+    if (!container) return;
+    const { pages, legacy, legacyKey } = markPages(marksRef.current || []);
+    for (const pageEl of renderedPage ? [renderedPage] : container.querySelectorAll('.pdfViewer .page')) {
+      if (savedMarkSelection.current.length && !markDragCleanup.current) syncSavedMarkPage(pageEl);
+      const page = Number(pageEl.dataset.pageNumber);
+      const entry = pages.get(page);
+      const hiddenMark = editingMark.current?.pages.has(page) ? editingMark.current.id : null;
+      const wrapper = pageEl.querySelector('.canvasWrapper');
+      if (!wrapper) continue;
+      let state = pageMarkCache.get(wrapper);
+      const existingInk = state ? [] : [...wrapper.querySelectorAll(':scope > .elr-hl-overlay')];
+      const needsTags = Boolean(legacy.length || entry?.notes.length);
+      if (!entry && !needsTags && !state && !notedPdfPages.has(pageEl) && !existingInk.length) continue;
+      const box = wrapper.getBoundingClientRect();
+      if (!box.width || !box.height) continue;
+      const dimensions = pdfOverlaySize(box);
+      const geometryKey = [box.width, box.height, dimensions.width, dimensions.height].join(':');
+      if (!state) {
+        state = { canvas: existingInk.shift() || null };
+        for (const stale of existingInk) stale.remove();
+        pageMarkCache.set(wrapper, state);
+      }
+      const toClient = (rect, frame = box) => new DOMRect(
+        frame.left + rect.x * frame.width, frame.top + rect.y * frame.height,
+        rect.w * frame.width, rect.h * frame.height,
+      );
+      const project = (mark) => {
+        const frame = mark.legacy ? pageEl.getBoundingClientRect() : box;
+        return mark.boxes.map((rect) => toClient(rect, frame));
+      };
+      const noteKey = (entry?.tagKey || '') + '#' + legacyKey + '#' + geometryKey;
+      const layer = (needsTags || notedPdfPages.has(pageEl)) ? pageEl.querySelector('.textLayer') : null;
+      let tagState = layer && markTagCache.get(layer);
+      if (layer && !coordinatesOnly) {
+        const needsRefresh = tagState?.noteKey !== noteKey || tagState.index !== (pageTextCache.get(layer) ?? null);
+        if (needsRefresh) {
+          for (const span of tagState?.tags.keys() ?? []) {
+            span.classList.remove('elr-hl-note');
+            delete span.dataset.elrMark;
+          }
+          const spans = needsTags ? layer.querySelectorAll('span:not(.markedContent)') : [];
+          const index = spans.length ? pageIndexOf(pageEl, spans) : null;
+          const tags = new Map();
+          const legacyBoxes = [];
+          if (index) {
+            for (const note of legacy) matchMarkSpans(index, spans, note, null, box, tags, legacyBoxes);
+            for (const note of entry?.notes ?? []) {
+              matchMarkSpans(index, spans, note, project(note), box, tags, legacyBoxes);
+            }
+            for (const [span, ids] of tags) {
+              span.classList.add('elr-hl-note');
+              span.dataset.elrMark = [...ids].join(' ');
+            }
+          }
+          if (needsTags) {
+            tagState = { index, tags, legacyBoxes: legacyBoxes.length ? legacyBoxes : null, noteKey };
+            markTagCache.set(layer, tagState);
+            notedPdfPages.add(pageEl);
+          } else {
+            markTagCache.delete(layer);
+            notedPdfPages.delete(pageEl);
+            tagState = null;
+          }
+        }
+      }
+      const legacyBoxes = tagState?.noteKey === noteKey ? tagState.legacyBoxes : null;
+      const paintKey = (entry?.inkKey || '') + '#' + geometryKey;
+      if (state.paintKey === paintKey && state.paintedLegacy === legacyBoxes && state.hiddenMark === hiddenMark
+        && (!state.canvas || state.canvas.parentNode === wrapper)) continue;
+      const hitRects = (entry?.highlights ?? []).filter(({ id }) => id !== hiddenMark)
+        .flatMap((mark) => project(mark).map((rect) => ({ rect, ink: mark.ink })));
+      const noteRects = (entry?.notes ?? []).flatMap(project);
+      const underlineRects = (entry?.underlines ?? []).filter(({ id }) => id !== hiddenMark).flatMap(project);
+      if (legacyBoxes) noteRects.push(...legacyBoxes.map((rect) => toClient(rect)));
+      state.canvas = paintPageHighlights(wrapper, box, hitRects, noteRects, underlineRects, state.canvas);
+      state.paintKey = paintKey;
+      state.paintedLegacy = legacyBoxes;
+      state.hiddenMark = hiddenMark;
     }
   };
   applyHighlightsRef.current = applyHighlights;
 
 
-  // (v19 #4) `spreadMode` is now the number of EXTRA pages per row (0/1/2).
-  // pdf.js can only do one or two pages per row (`SpreadMode.NONE` / `ODD`), so:
-  //  - 0 → NONE
-  //  - 1 → ODD (pdf.js groups pages into `.spread` rows of two)
-  //  - 2 → NONE plus the `.elr-three` grid, which is a pure CSS overlay on the
-  //        normal single-page flow. Nothing is re-parented, so pdf.js cannot
-  //        undo it, and page canvases keep their own scale.
   const applySpread = (viewer, V) => {
     const count = Number(spreadModeRef.current) || 0;
     try {
@@ -6285,6 +6465,9 @@ function Reader(props) {
   // foreign worker and fail with a version mismatch. A private port cannot
   // be captured that way.
   const [positionReady, setPositionReady] = React.useState(null);
+  const nativeFontFallback = React.useRef(null);
+  const previousPdfRenderer = React.useRef(pdfRenderer);
+  const [pdfRendererReload, reloadPdfRenderer] = React.useReducer((revision) => revision + 1, 0);
   const disposeViewer = () => {
     cancelFigureWork();
     pdfTextJobRef.current = null;
@@ -6310,14 +6493,13 @@ function Reader(props) {
 
   React.useEffect(() => {
     const state = pdfStateRef.current;
-    if (!state?.nativeRaster) return;
-    state.nativeRaster.setEnabled(pdfRenderer === 'pdfium', true, pdfiumWorkerCount);
-  }, [pdfRenderer, pdfiumWorkerCount]);
+    if (state?.nativePaperId) state.nativeRaster?.setEnabled(true, true, pdfiumWorkerCount);
+  }, [pdfiumWorkerCount]);
   React.useEffect(() => {
     pdfStateRef.current?.nativeRaster?.setPrefetch(pdfiumPrefetch === true);
   }, [pdfiumPrefetch]);
 
-  function fitPdfPage(state) {
+  function fitPdfPage(state, preview = false) {
     const { viewer, container } = state;
     const number = viewer.currentPageNumber;
     const page = viewer.getPageView(number - 1)?.div;
@@ -6331,7 +6513,10 @@ function Reader(props) {
     state.fitPage = true;
     state.updatingFit = true;
     try {
-      if (Math.abs(viewer.currentScale - scale) > .001) viewer.currentScale = scale;
+      if (Math.abs(viewer.currentScale - scale) > .001) {
+        if (preview) applyPdfScale(state, scale);
+        else viewer.currentScale = scale;
+      }
       viewer.scrollPageIntoView({ pageNumber: number });
       const pageTop = page.getBoundingClientRect().top;
       const frameTop = container.getBoundingClientRect().top;
@@ -6339,6 +6524,47 @@ function Reader(props) {
     } finally {
       state.updatingFit = false;
     }
+  }
+
+  function applyPdfScale(state, scale, pointer) {
+    const { viewer } = state;
+    if (!viewer.pdfDocument) return;
+    const base = viewer.currentScale || 1;
+    const next = Math.round(Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, scale)) * 100) / 100;
+    if (Math.abs(base - next) < .001) return;
+    let origin;
+    if (pointer) {
+      const view = state.container.getBoundingClientRect();
+      const [top, left] = viewer.containerTopLeft;
+      origin = [left + pointer[0] - view.left, top + pointer[1] - view.top];
+    }
+    try {
+      state.textLayers.noteMotion();
+      pdfActivity.current = performance.now();
+      viewer.updateScale({ scaleFactor: next / base, drawingDelay: ZOOM_REDRAW_DELAY, origin });
+    } catch (error) {
+      console.error('CoReader PDF zoom failed:', error);
+      notify('PDF 缩放中断，请重试。', 'error');
+    }
+  }
+
+  function queuePdfScale(state, factor, pointer) {
+    if (!state?.viewer.pdfDocument) return;
+    const base = state.pendingScale?.scale ?? (state.viewer.currentScale || 1);
+    state.pendingScale = { scale: Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, base * factor)), pointer };
+    if (state.zoomFrame) return;
+    state.zoomFrame = requestAnimationFrame(() => {
+      state.zoomFrame = null;
+      const pending = state.pendingScale;
+      state.pendingScale = null;
+      if (pending && pdfStateRef.current === state) applyPdfScale(state, pending.scale, pending.pointer);
+    });
+  }
+
+  function cancelQueuedPdfScale(state) {
+    if (!state) return;
+    cancelAnimationFrame(state.zoomFrame);
+    state.zoomFrame = state.pendingScale = null;
   }
 
   function ensureViewer() {
@@ -6354,6 +6580,9 @@ function Reader(props) {
       const linkService = new V.PDFLinkService({ eventBus, externalLinkTarget: V.LinkTarget?.BLANK || 2 });
       const viewer = new V.PDFViewer({
         container, viewer: viewerEl, eventBus, linkService, textLayerMode: 1,
+        // CoReader paints its own drag selection. Native touch/keyboard selection
+        // can use ::selection without retaining PDF.js's SVG selection observer.
+        enableSelectionRendering: false,
         // Keep the backing bitmap well below Chromium's limits at high zoom.
         // PDF.js detail canvases use the viewport's full device pixel ratio.
         maxCanvasPixels: PDF_CANVAS_MAX_PIXELS, maxCanvasDim: PDF_CANVAS_MAX_EDGE,
@@ -6361,6 +6590,63 @@ function Reader(props) {
       });
       linkService.setViewer(viewer);
       const state = { eventBus, linkService, viewer, V, pdfjsLib, container, fitPage: false, updatingFit: false, pendingResize: false, pageOps: new WeakMap() };
+      const textLayers = createPdfTextLayerQueue({
+        viewer, AbortException: pdfjsLib.AbortException,
+        canDefer: () => Boolean(state.nativePaperId && pdfReadingRef.current.mode === 'pdf'),
+        shouldPrioritize: (page) => findScrollRef.current?.page === page,
+      });
+      state.textLayers = textLayers;
+      const readyTextLayers = new WeakSet();
+      const attemptedAlignment = new WeakSet();
+      let alignmentTimer;
+      let alignmentRunning = false;
+      const scheduleAlignment = () => {
+        if (alignmentTimer || alignmentRunning || !viewer.pdfDocument || container.hasAttribute('data-elr-pdf-selecting')) return;
+        const remaining = PDF_SCROLL_IDLE_MS - (performance.now() - pdfActivity.current);
+        alignmentTimer = setTimeout(alignNextPage, Math.max(24, remaining));
+      };
+      async function alignNextPage() {
+        alignmentTimer = undefined;
+        if (pdfStateRef.current !== state) return;
+        if (performance.now() - pdfActivity.current < PDF_SCROLL_IDLE_MS || container.hasAttribute('data-elr-pdf-selecting')) {
+          scheduleAlignment();
+          return;
+        }
+        let target;
+        for (const number of nearbyPdfPages(viewer)) {
+          const pageView = viewer.getPageView(number - 1);
+          const pageEl = pageView?.div;
+          const layer = pageEl?.querySelector('.textLayer');
+          if (pageView?.pdfPage && layer && readyTextLayers.has(layer) && !layer.dataset.elrWordAligned && !attemptedAlignment.has(layer)) {
+            target = { number, pdfPage: pageView.pdfPage, pageEl, layer };
+            break;
+          }
+        }
+        if (!target) return;
+        const { number, pdfPage, pageEl, layer } = target;
+        alignmentRunning = true;
+        try {
+          let operators = state.pageOps.get(pdfPage);
+          if (!operators) {
+            operators = pdfPage.getOperatorList().catch(() => null);
+            state.pageOps.set(pdfPage, operators);
+          }
+          const ops = await operators;
+          if (pdfStateRef.current !== state || !layer.isConnected || pageEl.querySelector('.textLayer') !== layer
+            || performance.now() - pdfActivity.current < PDF_SCROLL_IDLE_MS || container.hasAttribute('data-elr-pdf-selecting')
+            || !nearbyPdfPages(viewer).includes(number)) return;
+          attemptedAlignment.add(layer);
+          if (ops && alignPageTextLayer(pageEl, ops, pdfjsLib.OPS, pdfPage.getViewport({ scale: 1 }))) {
+            pageTextCache.delete(layer);
+            findGeometry.delete(layer);
+            scheduleDecorateRef.current();
+            if (selectionToolsRef.current?.anchors?.length) paintSelectionOverlays(selectionToolsRef.current.anchors);
+          }
+        } finally {
+          alignmentRunning = false;
+          if (pdfStateRef.current === state) scheduleAlignment();
+        }
+      }
       let resizeFrame = 0;
       let appliedWidth = 0;
       let appliedHeight = 0;
@@ -6390,6 +6676,7 @@ function Reader(props) {
       state.resize.observe(container);
       const onGestureEnd = () => {
         if (state.pendingResize) queueContainerResize();
+        scheduleAlignment();
       };
       document.addEventListener('reader-gesture-end', onGestureEnd);
       let compareSnapTimer = null;
@@ -6436,20 +6723,32 @@ function Reader(props) {
         }, 180);
       };
       const onCompareScroll = () => {
+        pdfActivity.current = performance.now();
+        textLayers.noteMotion();
         if (!comparePendingPage || pdfReadingRef.current.mode !== 'compare') return;
         if (performance.now() < compareAutoScrollingUntil) return;
         scheduleCompareSnap(comparePendingPage);
       };
+      const onTextLayerWheel = (event) => {
+        if (!event.ctrlKey && !event.metaKey && (event.deltaY || event.deltaX)) textLayers.noteMotion();
+      };
       container.addEventListener('scroll', onCompareScroll, { passive: true });
+      container.addEventListener('wheel', onTextLayerWheel, { passive: true });
       state.dispose = () => {
+        textLayers.dispose();
+        cancelQueuedPdfScale(state);
+        clearFindOverlays();
         clearCompareSnap();
+        clearTimeout(alignmentTimer);
         cancelAnimationFrame(resizeFrame);
         container.removeEventListener('scroll', onCompareScroll);
+        container.removeEventListener('wheel', onTextLayerWheel);
         document.removeEventListener('reader-gesture-end', onGestureEnd);
       };
       eventBus.on('pagechanging', (e) => {
         if (e?.pageNumber) {
           pdfReading.onOriginalPage(e.pageNumber);
+          if (findHitsRef.current.length) scheduleDecorateRef.current();
           if (pdfReadingRef.current.mode === 'compare' && e.previous && e.previous !== e.pageNumber) {
             scheduleCompareSnap(e.pageNumber);
           }
@@ -6466,22 +6765,13 @@ function Reader(props) {
       // (v13 #1) ONE coalesced decoration pass for a burst of per-page events,
       // instead of a full-document pass per page per event.
       eventBus.on('textlayerrendered', (event) => {
-        const pageView = event?.source;
-        const pageEl = pageView?.div;
-        const pdfPage = pageView?.pdfPage;
-        if (pageEl && pdfPage) {
-          let opsPromise = state.pageOps.get(pdfPage);
-          if (!opsPromise) {
-            opsPromise = pdfPage.getOperatorList().catch(() => null);
-            state.pageOps.set(pdfPage, opsPromise);
-          }
-          opsPromise.then((operators) => {
-            if (pdfStateRef.current !== state || !pageEl.isConnected || !operators) return;
-            if (alignPageTextLayer(pageEl, operators, pdfjsLib.OPS, pdfPage.getViewport({ scale: 1 }))) {
-              scheduleDecorateRef.current();
-            }
-          });
+        const layer = event?.source?.div.querySelector('.textLayer');
+        if (layer && !event.error) readyTextLayers.add(layer);
+        if (layer) {
+          pageTextCache.delete(layer);
+          findGeometry.delete(layer);
         }
+        scheduleAlignment();
         scheduleDecorateRef.current();
         if (selectionToolsRef.current?.anchors?.length) paintSelectionOverlays(selectionToolsRef.current.anchors);
         const pending = findScrollRef.current;
@@ -6496,16 +6786,27 @@ function Reader(props) {
           state.nativeRaster = createPdfiumRaster({
             api: desktop.readerDesktop.pdfium, viewer, paperId: state.nativePaperId,
             RenderingCancelledException: pdfjsLib.RenderingCancelledException,
-            onFailure: () => notify('PDFium 绘制中断，已切回 PDF.js。'),
+            onFailure: () => {
+              if (pdfStateRef.current !== state) return;
+              nativeFontFallback.current = { file: state.file, edition: state.edition };
+              reloadPdfRenderer();
+            },
           });
           const settings = readShared();
-          state.nativeRaster.setEnabled(settings.pdfRendererPreference === 'pdfium', false, settings.pdfiumWorkerCount);
+          state.nativeRaster.setEnabled(true, false, settings.pdfiumWorkerCount);
           state.nativeRaster.setPrefetch(settings.pdfiumPrefetch === true);
         }
-        applySpread(viewer, V);
         const file = lastFileRef.current;
-        if (file?.desktopPage && file.desktopPage <= viewer.pagesCount) viewer.currentPageNumber = file.desktopPage;
-        fitPdfPage(state);
+        const restore = state.restoreView;
+        const page = restore?.page ?? file?.desktopPage;
+        if (page && page <= viewer.pagesCount) viewer.currentPageNumber = page;
+        applySpread(viewer, V);
+        if (restore) {
+          viewer.currentScale = restore.scale;
+          viewer.currentPageNumber = restore.page;
+          container.scrollTo({ top: restore.top, left: restore.left, behavior: 'instant' });
+          viewer.update();
+        } else fitPdfPage(state);
         setZoomPct(Math.round(viewer.currentScale * 100));
         setPageNum(viewer.currentPageNumber);
         setPositionReady(file);
@@ -6513,9 +6814,18 @@ function Reader(props) {
       });
       eventBus.on('updateviewarea', () => {
         pdfActivity.current = performance.now();
+        if (state.file && viewer.pdfDocument) readerRecoveryPositions.set(state.file, {
+          page: viewer.currentPageNumber, scale: viewer.currentScale,
+          top: container.scrollTop, left: container.scrollLeft,
+        });
         state.nativeRaster?.updateViewport();
+        scheduleAlignment();
       });
       eventBus.on('pagerendered', (event) => {
+        if (state.nativePaperId && !event.error && !event.cssTransform && !event.isDetailView) textLayers.track(event.source);
+        if (event.source?.div && !event.error && !event.cssTransform && !event.isDetailView) {
+          applyHighlightsRef.current(event.source.div, true);
+        }
         scheduleDecorateRef.current();
         if (!event.error && !event.cssTransform) document.dispatchEvent(new CustomEvent('reader-glass-backdrop', { detail: event.source?.div }));
       });
@@ -6548,12 +6858,23 @@ function Reader(props) {
   }, [mode]);
 
   React.useEffect(() => {
+    if (previousPdfRenderer.current !== pdfRenderer) {
+      previousPdfRenderer.current = pdfRenderer;
+      nativeFontFallback.current = null;
+    }
     if (mode !== 'pdf' || dropSeq === 0) return;
     const file = lastFileRef.current;
     if (!file) return;
     const sourcePaper = readShared().paperId;
     const indexing = new AbortController();
     let cancelled = false;
+    const previous = pdfStateRef.current;
+    const recovering = recoveryPending.current;
+    recoveryPending.current = false;
+    const restoreView = previous?.file === file && previous.edition === dropSeq && previous.viewer.pdfDocument
+      ? { page: previous.viewer.currentPageNumber, scale: previous.viewer.currentScale,
+        top: previous.container.scrollTop, left: previous.container.scrollLeft }
+      : (recovering ? readerRecoveryPositions.get(file) : null);
     const alive = () => !cancelled && lastFileRef.current === file
       && readShared().paperId === sourcePaper && readShared().mode === 'pdf';
     (async () => {
@@ -6571,28 +6892,46 @@ function Reader(props) {
       disposeViewer();
       const state = await ensureViewer();
       if (!state || !alive()) return;
-      // (v51) Ask for our own worker explicitly. Without it pdf.js falls
-      // back to `GlobalWorkerOptions.workerSrc`, which a foreign `pdfjsLib`
-      // on the page may have rewritten to ITS worker.
-      const task = state.pdfjsLib.getDocument({ ...pdfInput, ...desktop.pdfOptions });
-      pdfLoadingTaskRef.current = task;
-      let passwordRequested = false;
-      task.onPassword = (update, reason) => {
-        passwordRequested = true;
-        if (!alive()) return;
-        props.onPdfPassword({
-          text: reason === state.pdfjsLib.PasswordResponses.INCORRECT_PASSWORD ? '密码有误，请重试。' : '此 PDF 受密码保护。',
-          submit: (password) => { if (alive()) update(password); },
-          cancel: () => { if (alive()) closePaper(); },
+      state.file = file;
+      state.edition = dropSeq;
+      state.restoreView = restoreView;
+      const fallback = nativeFontFallback.current?.file === file && nativeFontFallback.current.edition === dropSeq;
+      let passwordRequested = Boolean(restoreView && previous?.passwordRequested);
+      let password = restoreView ? previous?.password : undefined;
+      let usePdfium = Boolean(pdfRenderer === 'pdfium' && !fallback && !passwordRequested
+        && desktop.readerDesktop.pdfium && file.desktopId && file.desktopUrl);
+      const openDocument = (geometryOnly) => {
+        // The visible bitmap comes from PDFium. PDF.js still handles text and
+        // annotations, but need not add PDF fonts to the application's font set.
+        const task = state.pdfjsLib.getDocument({ ...pdfInput, ...desktop.pdfOptions, password,
+          ...(geometryOnly ? { disableFontFace: true } : {}),
         });
+        pdfLoadingTaskRef.current = task;
+        task.onPassword = (update, reason) => {
+          passwordRequested = true;
+          if (!alive()) return;
+          props.onPdfPassword({
+            text: reason === state.pdfjsLib.PasswordResponses.INCORRECT_PASSWORD ? '密码有误，请重试。' : '此 PDF 受密码保护。',
+            submit: (value) => { if (alive()) { password = value; update(value); } },
+            cancel: () => { if (alive()) closePaper(); },
+          });
+        };
+        return task.promise;
       };
-      const pdf = await task.promise;
+      let pdf = await openDocument(usePdfium);
       if (!alive()) return;
-      pdfDocRef.current = pdf;
-      if (desktop.readerDesktop.pdfium && file.desktopId && !passwordRequested && !pdf.isPureXfa) {
-        state.nativePaperId = file.desktopId;
+      if (usePdfium && (passwordRequested || pdf.isPureXfa)) {
+        usePdfium = false;
+        await pdfLoadingTaskRef.current.destroy().catch(() => {});
+        if (!alive()) return;
+        pdf = await openDocument(false);
       }
-      void desktop.indexOpenPaper(sourcePaper, pdf, indexing.signal).catch(() => {});
+      if (!alive()) return;
+      state.password = password;
+      state.passwordRequested = passwordRequested;
+      pdfDocRef.current = pdf;
+      if (usePdfium) state.nativePaperId = file.desktopId;
+      if (!restoreView) void desktop.indexOpenPaper(sourcePaper, pdf, indexing.signal).catch(() => {});
       state.linkService.setDocument(pdf, null);
       state.viewer.setDocument(pdf);
       pdfTextJobRef.current = { pdf, paper: sourcePaper, pending: null };
@@ -6600,11 +6939,12 @@ function Reader(props) {
       // No synchronous applySpread() here: `_pages` does not exist yet. The
       // `pagesinit` handler above applies the current spread mode instead.
       setPageCount(pdf.numPages || 0);
-      setPageNum(file.desktopPage || 1);
+      setPageNum(restoreView?.page ?? (file.desktopPage || 1));
       setPdfName(file.name || '');
       setHasPdf(true);
       setPdfError('');
-      setNotice((previous) => previous?.message === t('pdf.loading') ? null : previous);
+      if (fallback && pdfRenderer === 'pdfium') notify('PDFium 绘制中断，已切回 PDF.js。');
+      else setNotice((previous) => previous?.message === t('pdf.loading') ? null : previous);
     })().catch((error) => {
       if (!alive()) return;
       const reason = String(error && error.message ? error.message : error);
@@ -6613,7 +6953,7 @@ function Reader(props) {
       openNativePreview(file, reason);
     });
     return () => { cancelled = true; indexing.abort(); };
-  }, [mode, dropSeq]);
+  }, [mode, dropSeq, pdfRenderer, pdfRendererReload]);
 
   // (#4) Two-column browsing. Toggling re-wraps pages and creates the
   // horizontal scroll range that (#5) drag-to-pan then scrolls.
@@ -6627,23 +6967,22 @@ function Reader(props) {
     scheduleDecorateRef.current();
   }, [marks]);
 
-  // (#6) Ctrl + wheel zooms the PDF instead of scrolling the page.
+  // WebView2 disables host zoom, so Windows Tauri can handle modified wheel
+  // input without making the compositor wait for an ordinary wheel listener.
   React.useEffect(() => {
     if (mode !== 'pdf') return;
     const el = containerRef.current;
     if (!el) return;
+    const nativeHostZoomDisabled = window.reader?.platform === 'win32' && Boolean(window.__TAURI__);
     const onWheel = (e) => {
-      if (!e.ctrlKey && !e.metaKey) return;
+      if ((!e.ctrlKey && !e.metaKey) || !e.deltaY) return;
       const s = pdfStateRef.current;
       if (!s || !s.viewer) return;
-      e.preventDefault();
-      const v = s.viewer;
-      const base = v.currentScale || 1;
+      if (!nativeHostZoomDisabled) e.preventDefault();
       const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-      const next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, base * factor));
-      try { v.currentScale = next; } catch (_) {}
+      queuePdfScale(s, factor, [e.clientX, e.clientY]);
     };
-    el.addEventListener('wheel', onWheel, { passive: false });
+    el.addEventListener('wheel', onWheel, { passive: nativeHostZoomDisabled });
     return () => { el.removeEventListener('wheel', onWheel); };
   }, [mode, hasPdf]);
 
@@ -6715,8 +7054,10 @@ function Reader(props) {
       const clickEl = e.target && e.target.nodeType === 1 ? e.target : (e.target ? e.target.parentElement : null);
       const pageTarget = clickEl?.closest?.('.pdfViewer .page[data-page-number]');
       const textTarget = clickEl?.closest?.('.textLayer');
+      const hits = pageTarget ? marksInPdfBox(el, new DOMRect(e.clientX - 1, e.clientY - 1, 2, 2), pageTarget) : [];
+      const tools = selectionToolsRef.current;
       const request = ++menuRequest;
-      if (originalMediaEnabled && pageTarget && !e.ctrlKey && (window.getSelection()?.isCollapsed ?? true)) {
+      if (originalMediaEnabled && pageTarget && !hits.length && !tools && !e.ctrlKey && (window.getSelection()?.isCollapsed ?? true)) {
         e.preventDefault();
         e.stopPropagation();
         const hit = await originalMedia.find(e);
@@ -6726,7 +7067,7 @@ function Reader(props) {
           return;
         }
       }
-      if (pageTarget && !textTarget && pdfTextJobRef.current && !figureRunRef.current) {
+      if (pageTarget && !textTarget && !hits.length && !tools && pdfTextJobRef.current && !figureRunRef.current) {
         e.preventDefault();
         e.stopPropagation();
         setMenu({ x: e.clientX, y: e.clientY, rect: pageTarget.getBoundingClientRect(), figure: true, page: Number(pageTarget.dataset.pageNumber) || pageNum });
@@ -6738,27 +7079,29 @@ function Reader(props) {
         const ids = span?.dataset.elrMark?.split(' ') || [];
         return marks.find((mark) => mark.kind === 'note' && ids.includes(mark.id));
       };
-      const page = Number(pageTarget?.dataset.pageNumber);
-      const hitHighlight = pageTarget ? marks.find((mark) => mark.hl && highlightAnchors(mark).some((part) => {
-        if (part.page !== page) return false;
-        const bounds = highlightSurface(pageTarget, part.legacy).getBoundingClientRect();
-        const px = (e.clientX - bounds.left) / bounds.width;
-        const py = (e.clientY - bounds.top) / bounds.height;
-        return part.rects.some(({ x, y, w, h }) => px >= x && px <= x + w && py >= y && py <= y + h);
-      })) : null;
+      const hitHighlight = hits.find((mark) => markKind(mark) === 'hl');
+      const hitUnderline = hits.find((mark) => markKind(mark) === 'underline');
       const sel = window.getSelection();
       const raw = sel && el.contains(sel.anchorNode) && el.contains(sel.focusNode) ? selectionToText(sel) : '';
-      const clickedNote = noteOnSpan(clicked);
-      const target = hitHighlight || (!raw && clickedNote);
+      const clickedNote = hits.find((mark) => markKind(mark) === 'note') || noteOnSpan(clicked);
+      const target = hits.find((mark) => savedMarkSelection.current.some((entry) => entry.mark.id === mark.id))
+        || hitHighlight || hitUnderline || (!raw && clickedNote);
       if (target) {
         e.preventDefault();
         e.stopPropagation();
         setMenu({
           x: e.clientX, y: e.clientY, rect: clicked?.getBoundingClientRect(),
           text: cleanSelectionText(target.text).slice(0, MAX_SELECTION),
-          markId: hitHighlight?.id, noteId: clickedNote?.id,
+          markId: hitHighlight?.id, noteId: clickedNote?.id, underlineId: hitUnderline?.id,
           anchors: highlightAnchors(target),
         });
+        return;
+      }
+      if (tools && e.clientX >= tools.rect.left && e.clientX <= tools.rect.right
+        && e.clientY >= tools.rect.top && e.clientY <= tools.rect.bottom) {
+        e.preventDefault();
+        e.stopPropagation();
+        setMenu({ x: e.clientX, y: e.clientY, rect: tools.rect, text: tools.text, anchors: tools.anchors });
         return;
       }
       if (!raw) return;
@@ -6777,33 +7120,62 @@ function Reader(props) {
       });
       setMenu({ x: e.clientX, y: e.clientY, rect, text: clipped, markId, noteId: note?.id, anchors });
     };
-    const onDoubleClick = (e) => {
-      if (figurePickingRef.current) return;
+    let wordRequest = 0;
+    const cancelPendingWord = () => { wordRequest++; };
+    const onDoubleClick = async (e) => {
+      if (figurePickingRef.current || e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey) return;
       const target = e.target;
-      if (!target || !target.closest) return;
+      if (target?.closest?.('.annotationLayer a, button, input, textarea, select, [role="button"]')) return;
+      if (!target?.closest) return;
       const span = target.closest('.textLayer span.elr-hl-note');
-      if (!span) return;
       // (v23 #1) A double-click opens the ANNOTATION, so only note records are
       // considered — a plain highlight must not open the bubble.
-      const mark = findSpanNote(span) ||
+      const pageTarget = target.closest('.page[data-page-number]');
+      const anchoredNote = pageTarget && marksInPdfBox(el, new DOMRect(e.clientX - 1, e.clientY - 1, 2, 2), pageTarget)
+        .find((entry) => markKind(entry) === 'note');
+      const mark = anchoredNote || (span && (findSpanNote(span) ||
         (marksRef.current || []).find((m) => String(m.note || '').trim() && String(m.text || '').trim() &&
-          String(span.textContent || '').trim().indexOf(String(m.text || '').trim()) !== -1);
-      if (!mark) return;
+          String(span.textContent || '').trim().indexOf(String(m.text || '').trim()) !== -1)));
+      if (!mark) {
+        const { clientX, clientY } = e;
+        let range = pdfWordRangeAt(clientX, clientY, el);
+        if (!range) {
+          const page = Number(target.closest('.page')?.dataset.pageNumber);
+          const pending = page && pdfStateRef.current?.textLayers.prioritize(page);
+          if (!pending) return;
+          e.preventDefault();
+          const request = ++wordRequest;
+          const { scrollLeft, scrollTop } = el;
+          try { await pending; } catch (_) { return; }
+          if (request !== wordRequest || el.scrollLeft !== scrollLeft || el.scrollTop !== scrollTop) return;
+          range = pdfWordRangeAt(clientX, clientY, el);
+        }
+        if (!range) return;
+        e.preventDefault();
+        el.focus({ preventScroll: true });
+        window.getSelection()?.removeAllRanges();
+        stageRef.current(range.toString(), range.getBoundingClientRect(), 'replace', [range]);
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
-      const { top, bottom } = span.getBoundingClientRect();
-      setNoteBubble(placeNoteBubble(mark.id, mark.text, mark.note || '', { left: e.clientX, top, bottom }));
+      const { top, bottom } = span?.getBoundingClientRect() || { top: e.clientY, bottom: e.clientY };
+      selectSavedMarks([mark.id]);
+      setNoteBubble({ ...placeNoteBubble(mark.id, mark.text, mark.note || '', { left: e.clientX, top, bottom }), anchors: highlightAnchors(mark) });
     };
     const dismiss = () => { menuRequest++; setMenu(null); };
     el.addEventListener('contextmenu', onContextMenu);
     el.addEventListener('dblclick', onDoubleClick);
+    document.addEventListener('pointerdown', cancelPendingWord, true);
     document.addEventListener('click', dismiss);
     document.addEventListener('scroll', dismiss, true);
     return () => {
       menuRequest++;
+      cancelPendingWord();
       disposePreview();
       el.removeEventListener('contextmenu', onContextMenu);
       el.removeEventListener('dblclick', onDoubleClick);
+      document.removeEventListener('pointerdown', cancelPendingWord, true);
       document.removeEventListener('click', dismiss);
       document.removeEventListener('scroll', dismiss, true);
     };
@@ -6838,6 +7210,7 @@ function Reader(props) {
       clearTimeout(timer);
       cancelDragPaint();
       gesture?.endSelection?.();
+      gesture?.marquee?.remove();
       gesture = null;
     };
     const commit = () => {
@@ -6873,14 +7246,31 @@ function Reader(props) {
       }
       onChange();
     };
+    const beginPdfDrag = (drag, caret) => {
+      drag.anchor = drag.focus = caret;
+      drag.endSelection = startPdfSelectionGesture(source);
+      drag.pageCache = new Map();
+      cachePdfSelectionPage(caret.node.parentElement?.closest('.page[data-page-number]'), drag.pageCache);
+    };
+    const marqueeBounds = (drag, event) => {
+      const x = Math.max(drag.bounds.left, Math.min(drag.bounds.right, event.clientX));
+      const y = Math.max(drag.bounds.top, Math.min(drag.bounds.bottom, event.clientY));
+      return new DOMRect(Math.min(drag.start[0], x), Math.min(drag.start[1], y),
+        Math.abs(x - drag.start[0]), Math.abs(y - drag.start[1]));
+    };
+    const paintMarquee = frameWriter((box) => {
+      if (!gesture?.marquee) return;
+      Object.assign(gesture.marquee.style, { left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px' });
+    });
     const onDown = (event) => {
       if (event.isPrimary === false) return;
-      if (event.target?.closest?.('.elr-selection-tools, .elr-popup, .elr-note-bubble, .elr-selection-handle')) { cancel(); return; }
+      if (event.target?.closest?.('.elr-resizer, .elr-selection-tools, .elr-popup, .elr-note-bubble, .elr-selection-handle, .elr-saved-mark-actions, .elr-menu')) { cancel(); return; }
+      if (isPdf && event.button === 2 && inside(event.target)) { cancel(); return; }
       if (gesture && !gesture.drawing) commit();
       cancel();
       if (isPdf) dismissSelectionSurfaces();
       if (event.button !== 0 || !inside(event.target)
-        || (isPdf && (figurePickingRef.current || event.ctrlKey || event.metaKey))) return;
+        || (isPdf && (panMode || figurePickingRef.current || event.ctrlKey || event.metaKey))) return;
       const current = readShared();
       const append = event.shiftKey && current.selectionEdit.trim();
       let intent = append ? 'append' : 'replace';
@@ -6903,30 +7293,48 @@ function Reader(props) {
       if (isPdf && !touch && event.detail <= 1
         && !event.target?.closest?.('.annotationLayer a, button, input, textarea, select, [role="button"]')) {
         const startCaret = nearestPdfCaret(event.clientX, event.clientY, containerRef.current, { strict: true });
+        const pageTarget = event.target?.closest?.('.page[data-page-number]');
+        const pointer = new DOMRect(event.clientX - 1, event.clientY - 1, 2, 2);
         event.preventDefault();
-        const native = window.getSelection();
-        if (!startCaret) {
-          native?.removeAllRanges();
-          clearSelectionOverlays();
-          return;
-        }
-        native?.removeAllRanges();
+        window.getSelection()?.removeAllRanges();
         clearSelectionOverlays();
-        gesture = {
+        const drag = {
           pointer: event.pointerId,
           drawing: true,
           touch: false,
           intent,
           customDrag: true,
-          endSelection: startPdfSelectionGesture(source),
-          pageCache: new Map(),
-          anchor: startCaret,
-          focus: startCaret,
           range: null,
           start: [event.clientX, event.clientY],
           moved: false,
+          targets: pageTarget ? marksInPdfBox(source, pointer, pageTarget, false) : [],
         };
-        cachePdfSelectionPage(startCaret.node.parentElement?.closest('.page[data-page-number]'), gesture.pageCache);
+        if (startCaret) {
+          gesture = drag;
+          beginPdfDrag(drag, startCaret);
+          return;
+        }
+        if (!pageTarget && !event.target?.closest?.('.pdfViewer')) { selectSavedMarks(); return; }
+        const page = Number(pageTarget?.dataset.pageNumber);
+        const pending = page && pdfStateRef.current?.textLayers.prioritize(page);
+        gesture = drag;
+        const beginMarquee = () => {
+          drag.mode = 'marquee';
+          drag.bounds = source.getBoundingClientRect();
+          if (drag.lastMove) onMove(drag.lastMove);
+          if (drag.release) onUp(drag.release);
+        };
+        if (!pending) { beginMarquee(); return; }
+        const { scrollLeft, scrollTop } = source;
+        void pending.then(() => {
+          if (gesture !== drag) return;
+          const caret = source.scrollTop === scrollTop && source.scrollLeft === scrollLeft
+            ? nearestPdfCaret(...drag.start, source, { strict: true }) : null;
+          if (!caret) { beginMarquee(); return; }
+          beginPdfDrag(drag, caret);
+          if (drag.lastMove) onMove(drag.lastMove);
+          if (drag.release) onUp(drag.release);
+        }, () => { if (gesture === drag) beginMarquee(); });
         return;
       }
       gesture = { pointer: event.pointerId, drawing: true, touch, intent };
@@ -6938,6 +7346,20 @@ function Reader(props) {
     const onMove = (event) => {
       if (!gesture?.drawing || !gesture.customDrag || gesture.pointer !== event.pointerId) return;
       if (!gesture.moved && Math.hypot(event.clientX - gesture.start[0], event.clientY - gesture.start[1]) < 3) return;
+      if (gesture.mode === 'marquee') {
+        if (!gesture.marquee) {
+          selectSavedMarks();
+          gesture.marquee = document.createElement('div');
+          gesture.marquee.className = 'elr-pdf-marquee';
+          gesture.marquee.setAttribute('aria-hidden', 'true');
+          floatingHost.appendChild(gesture.marquee);
+        }
+        gesture.moved = true;
+        paintMarquee.push(marqueeBounds(gesture, event));
+        return;
+      }
+      if (!gesture.anchor) { gesture.lastMove = event; return; }
+      if (!gesture.moved) selectSavedMarks();
       gesture.moved = true;
       const hit = nearestPdfCaret(event.clientX, event.clientY, containerRef.current, { pageCache: gesture.pageCache });
       if (!hit || !hit.node?.isConnected || !gesture.anchor?.node?.isConnected) return;
@@ -6960,6 +7382,22 @@ function Reader(props) {
     const onUp = (event) => {
       if (gesture?.pointer !== event.pointerId) return;
       if (gesture.customDrag) {
+        if (gesture.mode === 'marquee' || (gesture.anchor && !gesture.moved)) {
+          const { moved, targets } = gesture;
+          const box = moved ? marqueeBounds(gesture, event) : null;
+          cancel();
+          if (box) {
+            const selected = marksInPdfBox(source, box, null, false);
+            selectSavedMarks(selected.map((mark) => mark.id));
+          } else if (targets.length) {
+            const activeId = savedMarkSelection.current.length === 1 ? savedMarkSelection.current[0].mark.id : '';
+            const current = targets.findIndex((mark) => mark.id === activeId);
+            selectSavedMarks([targets[(current + 1) % targets.length].id]);
+          } else selectSavedMarks();
+          source.focus({ preventScroll: true });
+          return;
+        }
+        if (!gesture.anchor) { gesture.release = event; return; }
         cancelDragPaint();
         const { moved, range, intent: dragIntent } = gesture;
         gesture.drawing = false;
@@ -6996,6 +7434,15 @@ function Reader(props) {
       schedule(SELECTION_DEBOUNCE_MS);
     };
     const onKey = (event) => {
+      if (isPdf && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && !event.isComposing
+        && !event.defaultPrevented && !markDragCleanup.current && event.key.toLowerCase() === 'z'
+        && !event.target?.closest?.('textarea, input, select, [contenteditable], [role="textbox"], dialog')
+        && (event.target === document.body || event.target?.closest?.('.elr-view, .elr-saved-mark-actions'))
+        && undoMark.current()) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       const extendsRange = event.shiftKey && /^(Arrow|Home|End|Page)/.test(event.key);
       const selectsAll = !isPdf && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a';
       if (!extendsRange && !selectsAll) return;
@@ -7025,13 +7472,37 @@ function Reader(props) {
       const annotation = noteBubbleRef.current;
       const followsNote = annotation?.anchorRange && annotation.anchorRange === tools.range;
       const layout = follows ? selectionTranslationLayout(rect, popup, popupMinimum.h) : null;
-      const position = layout?.position || selectionToolLayout(rect, followsNote ? annotation.h : 0);
-      setSelectionTools((current) => current?.range === tools.range ? { ...current, rect, position, handles: selectionHandlePositions(containerRef.current, current.anchors) } : current);
+      const noteLayout = followsNote ? selectionTranslationLayout(rect, annotation, NOTE_POPUP_MIN.h) : null;
+      const position = layout?.position || noteLayout?.position || selectionToolLayout(rect);
+      setSelectionTools((current) => current?.range === tools.range ? {
+        ...current, rect, position, handles: current.rectangular ? null : selectionHandlePositions(containerRef.current, current.anchors),
+      } : current);
       if (layout) setPopup((current) => current === popup ? { ...current, ...layout.box } : current);
-      if (followsNote) setNoteBubble((current) => current === annotation ? { ...current, ...popupBelowSelectionTools(current, position) } : current);
+      if (noteLayout) setNoteBubble((current) => current === annotation ? { ...current, ...noteLayout.box } : current);
     });
+    let blankSpan;
+    const showBlankCursor = (next) => {
+      if (next === blankSpan) return;
+      blankSpan?.classList.remove('elr-pdf-space-hover');
+      blankSpan = next;
+      blankSpan?.classList.add('elr-pdf-space-hover');
+    };
+    const checkBlankCursor = frameWriter(({ span, x, y }) => {
+      showBlankCursor(span.matches(':hover') && !pdfGlyphAt(x, y) ? span : undefined);
+    });
+    const onHover = (event) => {
+      if (event.buttons || panMode || figurePickingRef.current || source.hasAttribute('data-elr-pdf-selecting')) return;
+      const span = event.target?.closest?.('.textLayer span:not(.markedContent)');
+      if (span && /\s/u.test(span.textContent)) checkBlankCursor.push({ span, x: event.clientX, y: event.clientY });
+      else {
+        checkBlankCursor.cancel();
+        showBlankCursor();
+      }
+    };
     const onScroll = () => {
       gesture?.pageCache?.clear();
+      checkBlankCursor.cancel();
+      showBlankCursor();
       if (selectionToolsRef.current) trackSelection.push(true);
     };
     const dismissTranslation = (event) => {
@@ -7042,6 +7513,10 @@ function Reader(props) {
         closeNoteBubble();
         return;
       }
+      if (isPdf && savedMarkSelection.current.length) {
+        event.preventDefault();
+        selectSavedMarks();
+      }
       if (isPdf && (selectionToolsRef.current || inlinePopupRef.current?.followsSelection)) {
         event.preventDefault();
         dismissSelectionSurfaces();
@@ -7051,7 +7526,11 @@ function Reader(props) {
       }
     };
     document.addEventListener('selectionchange', onChange);
-    if (isPdf) source.addEventListener('scroll', onScroll, { passive: true });
+    if (isPdf) {
+      source.addEventListener('scroll', onScroll, { passive: true });
+      source.addEventListener('pointermove', onHover, { passive: true });
+      source.addEventListener('pointerleave', onScroll, { passive: true });
+    }
     if (!isPdf) source.addEventListener('select', onNativeTextSelect);
     document.addEventListener('pointerdown', onDown, true);
     document.addEventListener('pointermove', onMove, true);
@@ -7074,8 +7553,15 @@ function Reader(props) {
     window.addEventListener('blur', cancel);
     return () => {
       document.removeEventListener('copy', onCopy);
+      paintMarquee.cancel();
       document.removeEventListener('selectionchange', onChange);
-      if (isPdf) source.removeEventListener('scroll', onScroll);
+      if (isPdf) {
+        source.removeEventListener('scroll', onScroll);
+        source.removeEventListener('pointermove', onHover);
+        source.removeEventListener('pointerleave', onScroll);
+        checkBlankCursor.cancel();
+        showBlankCursor();
+      }
       trackSelection.cancel();
       cancel();
       if (!isPdf) source.removeEventListener('select', onNativeTextSelect);
@@ -7089,7 +7575,7 @@ function Reader(props) {
       window.removeEventListener('blur', cancel);
       cancel();
     };
-  }, [mode, paperId, previewMode, panMode, popupMinimum.h]);
+  }, [mode, paperId, previewMode, panMode, popupMinimum.h, floatingHost]);
 
   const referenceScanComplete = (scan) => {
     if (scan.next === null && !scan.failed.size) return true;
@@ -7280,7 +7766,9 @@ function Reader(props) {
     const { paperId: paper, text: source, summaryDetail: previous, summaryMeta: previousMeta } = readShared();
     if (!source.trim()) { notify(t('selection.empty'), 'error'); return; }
     if (summaryRunRef.current) return;
-    const summaryDraft = retry && previous?.format === 'detailed-markdown' ? previous.draft : undefined;
+    const summaryDraft = retry
+      ? (summaryDesktop?.summaryDraft ? (summaryCheckpoint ? true : undefined) : previous?.draft)
+      : undefined;
     if (retry && !summaryDraft) return;
     const request = bodyRef.current();
     const selection = describeModelSelection(request);
@@ -7292,6 +7780,7 @@ function Reader(props) {
       notify(message, 'error');
     };
     setSummaryIssue('');
+    setSummaryProgress(null);
     setSummaryBusy(true);
     notify(t(retry ? 'summary.synthesizing' : 'summary.running'));
     try {
@@ -7308,7 +7797,9 @@ function Reader(props) {
       }
       const data = await post('/summary', {
         ...request, text: source, pageTextLengths, summaryDraft,
-      }, 780000, controller.signal);
+      }, 780000, controller.signal, (progress) => {
+        if (alive()) setSummaryProgress(progress);
+      });
       if (!alive()) return;
       if (data && data.ok) {
         if (data.format !== 'detailed-markdown') {
@@ -7329,8 +7820,11 @@ function Reader(props) {
             error: typeof data.synthesisError === 'string' ? data.synthesisError.slice(0, 500) : '',
           },
         };
-        writeShared(result);
-        saveResult(paper, result);
+        if (!summaryDesktop?.summaryDraft || !data.failedChunks) {
+          writeShared(result);
+          saveResult(paper, result);
+        }
+        if (!data.failedChunks) setSummaryCheckpoint(null);
         let message = coverage?.notes ? t('summary.notesOnly') : t('ready');
         if (data.failedChunks) message += ' · ' + t('summary.coverageFailed', { count: data.failedChunks });
         notify(message, data.failedChunks ? 'error' : 'ok');
@@ -7338,12 +7832,20 @@ function Reader(props) {
     } catch (error) {
       if (alive()) {
         reportIssue(error?.status === 404 || error?.status === 405
-          ? t('summary.hostUnavailable') : String(error?.message || t('summary.failed')));
+          ? t('summary.hostUnavailable')
+          : error?.timeout ? t('summary.timedOut') : String(error?.message || t('summary.failed')));
       }
     } finally {
+      if (alive() && summaryDesktop?.summaryDraft) {
+        try {
+          const draft = await summaryDesktop.summaryDraft(paper);
+          if (alive()) setSummaryCheckpoint(draft);
+        } catch {}
+      }
       if (summaryRunRef.current === controller) {
         summaryRunRef.current = null;
         setSummaryBusy(false);
+        setSummaryProgress(null);
       }
     }
   };
@@ -7689,11 +8191,13 @@ function Reader(props) {
   const findScrollRef = React.useRef(null);
   const findMotionRef = React.useRef(null);
   const paintFindHitsRef = React.useRef(() => {});
+  const paintedFindPages = React.useRef(new Map());
+  const groupedFindHits = React.useRef(null);
+  const findGeometry = React.useMemo(() => new WeakMap(), [paperId, dropSeq]);
 
   // Rectangles of ONE hit inside ONE page, resolved through the cached
   // index (norm index -> raw index per span, exactly like the marks pass).
-  const findRectsForPage = (pageEl, hit) => {
-    const spans = pageEl.querySelectorAll('.textLayer span:not(.markedContent)');
+  const findRectsForPage = (pageEl, hit, spans = pageEl.querySelectorAll('.textLayer span:not(.markedContent)')) => {
     if (!spans.length) return null;
     const cached = pageIndexOf(pageEl, spans);
     const { texts, starts, maps, pageText } = cached;
@@ -7720,42 +8224,74 @@ function Reader(props) {
     return out.length ? out : null;
   };
 
-  // Repaint EVERY hit on every laid-out page, with the current one darker.
-  // Called after each decoration pass too (a zoom replaces the page canvas
-  // and would otherwise leave stale orange rectangles behind).
   const paintFindHits = () => {
-    const container = containerRef.current;
-    if (!container) return;
-    clearFindOverlays();
+    const viewer = pdfStateRef.current?.viewer;
     const hits = findHitsRef.current || [];
-    if (!hits.length) return;
-    const active = findAtRef.current;
-    const pages = container.querySelectorAll('.pdfViewer .page');
-    // Group by page so one page pays for one canvas, not one per hit.
-    const byPage = new Map();
-    for (let i = 0; i < hits.length; i++) {
-      const h = hits[i];
-      const list = byPage.get(h.page);
-      if (list) list.push({ hit: h, active: i === active });
-      else byPage.set(h.page, [{ hit: h, active: i === active }]);
+    if (!viewer || !hits.length) { clearFindOverlays(); return; }
+    if (groupedFindHits.current?.hits !== hits) {
+      const byPage = new Map();
+      hits.forEach((hit, index) => {
+        if (!byPage.has(hit.page)) byPage.set(hit.page, []);
+        byPage.get(hit.page).push({ hit, index });
+      });
+      groupedFindHits.current = { hits, byPage };
     }
-    byPage.forEach((entries, pageNo) => {
-      const pageEl = pages[pageNo - 1];
-      if (!pageEl) return;
-      // Two layers per page: the active hit gets the darker fill, every other
-      // hit the lighter one, so stepping through matches is always visible no
-      // matter how many of them share a page.
-      const idleRects = [];
-      const liveRects = [];
-      for (let i = 0; i < entries.length; i++) {
-        const r = findRectsForPage(pageEl, entries[i].hit);
-        if (!r) continue;
-        const bucket = entries[i].active ? liveRects : idleRects;
-        for (let k = 0; k < r.length; k++) bucket.push(r[k]);
+    const desired = new Set(nearbyPdfPages(viewer));
+    const layers = paintedFindPages.current;
+    for (const [page, { canvas }] of layers) {
+      if (!desired.has(page) || !groupedFindHits.current.byPage.has(page)) {
+        canvas.remove();
+        layers.delete(page);
       }
-      if (idleRects.length) paintFindOverlay(pageEl, idleRects, false);
-      if (liveRects.length) paintFindOverlay(pageEl, liveRects, true);
-    });
+    }
+    const active = findAtRef.current;
+    for (const page of desired) {
+      const entries = groupedFindHits.current.byPage.get(page);
+      if (!entries) continue;
+      const pageEl = viewer.getPageView(page - 1)?.div;
+      const wrapper = pageEl?.querySelector('.canvasWrapper');
+      const layer = pageEl?.querySelector('.textLayer');
+      const box = wrapper?.getBoundingClientRect();
+      if (!layer || !box?.width || !box.height) continue;
+      const dimensions = pdfOverlaySize(box);
+      let geometry = findGeometry.get(layer);
+      if (geometry?.entries !== entries || geometry.width !== box.width || geometry.height !== box.height) {
+        const spans = layer.querySelectorAll('span:not(.markedContent)');
+        if (!spans.length) continue;
+        const matches = entries.map(({ hit, index }) => ({
+          index, rects: (findRectsForPage(pageEl, hit, spans) || []).map((rect) => normalizedRect(rect, box)).filter(Boolean),
+        }));
+        geometry = { entries, width: box.width, height: box.height, matches };
+        findGeometry.set(layer, geometry);
+      }
+      let painted = layers.get(page);
+      const current = hits[active]?.page === page ? active : -1;
+      if (painted?.geometry === geometry && painted.active === current && painted.canvas.parentNode === wrapper
+        && painted.canvas.width === dimensions.width && painted.canvas.height === dimensions.height) continue;
+      if (!geometry.matches.some(({ rects }) => rects.length)) {
+        painted?.canvas.remove();
+        layers.delete(page);
+        continue;
+      }
+      const canvas = painted?.canvas || document.createElement('canvas');
+      canvas.className = 'elr-find-overlay' + (current >= 0 ? ' is-active' : '');
+      sizePdfOverlay(canvas, box);
+      const context = canvas.getContext('2d');
+      if (!context) continue;
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      const paint = ({ rects }) => rects.forEach(({ x, y, w, h }) => {
+        context.fillRect(x * canvas.width, y * canvas.height, w * canvas.width, h * canvas.height);
+      });
+      context.fillStyle = FIND_FILL;
+      geometry.matches.forEach((hit) => { if (hit.index !== current) paint(hit); });
+      const selected = geometry.matches.find(({ index }) => index === current);
+      if (selected) {
+        context.fillStyle = 'rgba(255, 140, 0, 0.95)';
+        paint(selected);
+      }
+      if (canvas.parentNode !== wrapper) wrapper.appendChild(canvas);
+      layers.set(page, { canvas, geometry, active: current });
+    }
   };
   paintFindHitsRef.current = paintFindHits;
 
@@ -7829,6 +8365,7 @@ function Reader(props) {
     };
     const pending = { page: hit.page, scroll };
     findScrollRef.current = pending;
+    s?.textLayers.prioritize(hit.page)?.catch(() => {});
     if (typeof window !== 'undefined' && window.requestAnimationFrame) {
       window.requestAnimationFrame(scroll);
     } else {
@@ -7915,7 +8452,7 @@ function Reader(props) {
     const renderingDrag = () => containerRef.current?.hasAttribute('data-elr-pdf-selecting');
     if (!renderingDrag()) paintSelectionOverlays(selectionTools?.anchors);
     return () => { if (!renderingDrag()) clearSelectionOverlays(); };
-  }, [mode, selectionTools?.anchors, zoomPct]);
+  }, [mode, selectionTools?.anchors]);
   const [zoomDraft, setZoomDraft] = React.useState(null);
   // (v28 #3, revised) The merged zoom control keeps its preset list open or closed.
   const [zoomMenuOpen, setZoomMenuOpen] = React.useState(false);
@@ -7944,9 +8481,9 @@ function Reader(props) {
     const numeric = Number(pct);
     if (!Number.isFinite(numeric)) return;
     const clamped = Math.max(ZOOM_MIN * 100, Math.min(ZOOM_MAX * 100, Math.round(numeric)));
-    setZoomPct(clamped);
-    if (!s || !s.viewer) return;
-    try { s.viewer.currentScale = clamped / 100; } catch (_) {}
+    if (!s) return;
+    cancelQueuedPdfScale(s);
+    applyPdfScale(s, clamped / 100);
   };
   const commitZoomDraft = () => {
     if (zoomDraft == null) return;
@@ -8058,12 +8595,7 @@ function Reader(props) {
   );
 
   const zoom = (dir) => {
-    const s = pdfStateRef.current;
-    if (!s || !s.viewer) return;
-    try {
-      const v = s.viewer;
-      v.currentScale = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, (v.currentScale || 1) * (dir > 0 ? 1.2 : 1 / 1.2)));
-    } catch (_) {}
+    queuePdfScale(pdfStateRef.current, dir > 0 ? 1.2 : 1 / 1.2);
   };
 
   // (v23 #1) Highlight and annotation are INDEPENDENT. Adding one never turns on
@@ -8073,7 +8605,6 @@ function Reader(props) {
   // `findMarkByText` therefore only matches a record of the requested kind, so
   // highlighting a sentence that is already annotated creates a second,
   // independent record instead of mutating the annotation.
-  const markKind = (m) => (m && (m.kind === 'note' || (m.note && m.note.trim())) ? 'note' : 'hl');
   const findMarkByText = (value, kind) => {
     const needle = normText(value);
     if (!needle) return null;
@@ -8083,11 +8614,29 @@ function Reader(props) {
     }
     return null;
   };
-  const writeMarks = (next) => {
+  const writeMarks = (next, remember = true) => {
+    const previous = marksRef.current;
+    if (next.length === previous.length && next.every((mark, index) => mark === previous[index])) return;
+    if (remember) {
+      markHistory.current.push({ marks: previous, selection: savedMarkSelection.current.map(({ mark }) => mark.id) });
+      if (markHistory.current.length > 50) markHistory.current.shift();
+    }
+    const selected = savedMarkSelection.current.map(({ mark }) => mark.id);
     marksRef.current = next;
     setMarks(next);
     saveMarks(paperIdRef.current, next);
+    selectSavedMarks(selected);
     applyHighlights();
+  };
+  undoMark.current = () => {
+    const previous = markHistory.current.pop();
+    if (!previous) return false;
+    dismissSelectionSurfaces();
+    closeNoteBubble();
+    clearSelectionOverlays();
+    writeMarks(previous.marks, false);
+    selectSavedMarks(previous.selection);
+    return true;
   };
   const newMarkId = () => String(Date.now()) + '-' + Math.random().toString(36).slice(2, 7);
   const addHighlight = (source = selection, color, anchors) => {
@@ -8100,7 +8649,7 @@ function Reader(props) {
     if (current.mode === 'pdf' && !location.length) { notify(t('mark.selectPdf'), 'warn'); return; }
     const list = marksRef.current || [];
     const needle = normText(value);
-    const existing = list.find((mark) => mark.hl && sameHighlightLocation(location, highlightAnchors(mark)))
+    const existing = list.find((mark) => sameSavedInk(mark, 'hl', location))
       || list.find((mark) => mark.hl && !highlightAnchors(mark).length && normText(mark.text) === needle);
     if (existing) {
       const needsLocation = location.length > 0 && !highlightAnchors(existing).length;
@@ -8109,13 +8658,30 @@ function Reader(props) {
         if (needsLocation) updated.anchors = location;
         writeMarks([updated, ...list.filter((mark) => mark.id !== existing.id)]);
       }
+      selectSavedMarks([existing.id]);
       notify(t('mark.saved'), 'ok');
       return;
     }
-    writeMarks([{ id: newMarkId(), text: value, kind: 'hl', note: '', hl: true, color: color || 'yellow', anchors: location }]
+    const id = newMarkId();
+    writeMarks([{ id, text: value, kind: 'hl', note: '', hl: true, color: color || 'yellow', anchors: location }]
       .concat(list).slice(0, 120));
+    selectSavedMarks([id]);
     recordReadPages([readShared().pageNum]);
     notify(t('mark.saved'), 'ok');
+  };
+  const addUnderline = (source, anchors) => {
+    const value = String(source || '').trim();
+    if (!value || !anchors?.length) return;
+    setMenu(null);
+    const list = marksRef.current;
+    const existing = list.find((mark) => sameSavedInk(mark, 'underline', anchors));
+    const id = existing?.id || newMarkId();
+    if (!existing) {
+      writeMarks([{ id, text: value, kind: 'underline', note: '', hl: false, anchors }, ...list].slice(0, 120));
+      recordReadPages([readShared().pageNum]);
+    }
+    selectSavedMarks([id]);
+    notify(t('mark.underlineSaved'), 'ok');
   };
   // Annotation only. It never adds a highlight.
   const addNote = (source = selection, rect = null, tools = null, explicitAnchors) => {
@@ -8152,6 +8718,8 @@ function Reader(props) {
     else writeMarks([{ id: draft.id, text: draft.text, kind: 'note', note: value, hl: false, anchors: draft.anchors }, ...list].slice(0, 120));
     recordReadPages([readShared().pageNum]);
     closeNoteBubble();
+    dismissSelectionSurfaces();
+    selectSavedMarks();
     notify(t('mark.noteSaved'), 'ok');
   };
   // Only ever touches annotation records.
@@ -8159,22 +8727,18 @@ function Reader(props) {
     const list = marksRef.current || [];
     const target = list.find((m) => m.id === id);
     if (!target || markKind(target) !== 'note') return;
-    const note = String(value == null ? '' : value);
+    const note = String(value == null ? '' : value).trim();
     // An annotation with an empty body is not an annotation: drop the record so
     // the list matches what is drawn (nothing).
     if (!note.trim()) {
       writeMarks(list.filter((m) => m.id !== id));
       return;
     }
-    writeMarks(list.map((m) => (m.id === id ? Object.assign({}, m, { note }) : m)));
+    if (note !== target.note) writeMarks(list.map((m) => (m.id === id ? { ...m, note } : m)));
   };
   // Removing the highlight band leaves the annotation record intact.
   const removeHighlight = (id) => {
-    const list = marksRef.current || [];
-    const target = list.find((m) => m.id === id);
-    if (!target) return;
-    if (markKind(target) !== 'hl') return;
-    writeMarks(list.filter((m) => m.id !== id));
+    if (marksRef.current.some((mark) => mark.id === id && markKind(mark) === 'hl')) removeMark(id);
   };
   // (v23 #1) Clearing an annotation deletes ONLY the annotation record.
   const clearNote = (id) => {
@@ -8185,7 +8749,20 @@ function Reader(props) {
     writeMarks(list.filter((m) => m.id !== id));
   };
   const removeMark = (id) => {
-    writeMarks((marksRef.current || []).filter((m) => m.id !== id));
+    const list = marksRef.current;
+    const target = list.find((entry) => entry.id === id);
+    if (!target) return;
+    const kind = markKind(target);
+    const anchors = highlightAnchors(target);
+    dismissSelectionSurfaces();
+    window.getSelection()?.removeAllRanges();
+    writeMarks(list.filter((entry) => entry.id !== id && (kind === 'note' || !sameSavedInk(entry, kind, anchors))));
+  };
+  markAction.current = (action, id) => {
+    const mark = marksRef.current.find((entry) => entry.id === id);
+    if (!mark) return;
+    if (action === 'copy') copyText(mark.text);
+    else if (action === 'delete') removeMark(id);
   };
 
   // (v22) Jump the reading view to an annotation.
@@ -8548,17 +9125,23 @@ function Reader(props) {
   }
   function measureDragGeometry(key) {
     const panel = workspaceStowed ? null : sideTopElRef.current;
-    const panelRect = panel?.getBoundingClientRect();
+    const visiblePanelRect = panel?.getBoundingClientRect();
     const grid = panel?.querySelector('.elr-feature-grid');
-    const gridRect = grid?.getBoundingClientRect();
+    const visibleGridRect = grid?.getBoundingClientRect();
     const mainWidth = readerRef.current?.clientWidth ?? innerWidth;
     const side = sideElRef.current;
     const sideWidth = side?.clientWidth ?? 0;
+    const columnTransition = side?.classList.contains('is-column-transitioning');
+    const transform = columnTransition && getComputedStyle(side).transform;
+    const offsetX = transform && transform !== 'none' ? new DOMMatrixReadOnly(transform).m41 : 0;
+    const layoutRect = (rect) => rect && offsetX ? new DOMRect(rect.x - offsetX, rect.y, rect.width, rect.height) : rect;
+    const panelRect = layoutRect(visiblePanelRect);
+    const gridRect = layoutRect(visibleGridRect);
     const rows = Array.from(grid?.querySelectorAll('.elr-dock-row') ?? [], (node) => ({
-      index: Number(node.dataset.row), splitLane: node.dataset.sideLane, rect: node.getBoundingClientRect(),
+      index: Number(node.dataset.row), splitLane: node.dataset.sideLane, rect: layoutRect(node.getBoundingClientRect()),
     })).sort((a, b) => a.rect.top - b.rect.top);
     const docked = Array.from(grid?.querySelectorAll('[data-elr-docked-card]:not(.dragging)') ?? [], (node) => ({
-      node, anchor: node.dataset.elrDockedCard, rect: node.getBoundingClientRect(), clip: gridRect,
+      node, anchor: node.dataset.elrDockedCard, rect: node.getBoundingClientRect(), clip: visibleGridRect,
     })).filter(({ anchor }) => anchor !== key);
     const floating = Array.from(floatingHost.querySelectorAll('[data-elr-floating-card]:not(.is-compare-hidden):not(.dragging)'), (node, index) => ({
       anchor: node.dataset.elrFloatingCard, rect: node.getBoundingClientRect(),
@@ -8575,9 +9158,17 @@ function Reader(props) {
         });
         return { column: Number(node.dataset.featureColumn), rect, candidates };
       }) : [];
-    return { panelRect, gridRect, mainWidth, sideWidth, rows, docked, columns,
-      columnTransition: side?.classList.contains('is-column-transitioning'),
+    return { panelRect, visiblePanelRect, gridRect, mainWidth, sideWidth, rows, docked, columns, columnTransition,
       mergeCards: floating.concat(docked) };
+  }
+
+  function pointerOverDock(layout, x, y) {
+    return inRect(layout?.panelRect, x, y) || inRect(layout?.visiblePanelRect, x, y);
+  }
+
+  function splitPreviewChanged(previous, next) {
+    return (previous?.split || next?.split) && (previous?.split !== next?.split || previous?.row !== next?.row
+      || previous?.slot !== next?.slot || previous?.anchor !== next?.anchor || previous?.swap !== next?.swap);
   }
 
   function trackDragGeometry(key) {
@@ -8607,8 +9198,8 @@ function Reader(props) {
 
   function sideWorkspaceDrop(x, y, key, previous, pairedSource, geometry) {
     const { gridRect: bounds, sideWidth, mainWidth, columnTransition } = geometry;
+    if (previous?.split && columnTransition && pointerOverDock(geometry, x, y)) return previous;
     if (!inRect(bounds, x, y)) return null;
-    if (previous?.split && columnTransition) return previous;
     const fraction = (x - bounds.left) / Math.max(1, bounds.width);
     const lane = fraction < .5 ? 'left' : 'right';
     const splitLanes = sideWidth >= SIDE_DUAL_MIN;
@@ -8625,7 +9216,7 @@ function Reader(props) {
       return keys.length ? [{ index, row, rect, anchor: keys[0], splitLane }] : [];
     });
     const hit = rows.find(({ rect }) => y <= rect.bottom + 5) ?? rows.at(-1);
-    const half = fraction < .32 ? 'left' : fraction > .68 ? 'right' : 'wide';
+    const half = fraction < .26 ? 'left' : fraction > .74 ? 'right' : 'wide';
     const canPair = sideDockCanPair(mainWidth, sideWidth);
     let slot = canPair ? half : 'wide';
     if (!hit) return { row: -1, slot: 'wide', after: true };
@@ -8727,15 +9318,18 @@ function Reader(props) {
     const card = handle.closest('.elr-sec');
     const capture = readerRef.current;
     if (!card || !capture) return;
-    document.body.setAttribute('data-elr-card-holding', '');
-    const releaseHolding = () => document.body.removeAttribute('data-elr-card-holding');
+    const isFloating = card.hasAttribute('data-elr-floating-card');
+    const floatingLift = isFloating && !detach;
+    const dockedLift = !isFloating && !detach;
+    const localLift = floatingLift || dockedLift;
+    if (!localLift) document.body.setAttribute('data-elr-card-holding', '');
+    const releaseHolding = () => { if (!localLift) document.body.removeAttribute('data-elr-card-holding'); };
     cancelCardFolds();
     stopCardSplit.current?.();
     const stackKey = card.dataset.elrFloatingCard ?? card.dataset.elrDockedCard;
     stackFlips.current.get(stackKey)?.animation?.cancel();
     cardHoldReturns.current.get(card)?.();
     const initial = (detach ? handle : card).getBoundingClientRect();
-    const isFloating = card.hasAttribute('data-elr-floating-card');
     const pointer = event.pointerId;
     const startX = event.clientX;
     const startY = event.clientY;
@@ -8752,16 +9346,33 @@ function Reader(props) {
 
     const merge = trackCardMerge();
     const geometry = trackDragGeometry(key);
+    const firstDockBounds = bottomDock && !workspaceStowed ? sideTopElRef.current?.getBoundingClientRect() : null;
+    const moveThreshold = event.pointerType === 'touch' ? 8 : 4;
     let pairedSource = null;
-    const dragLocation = (x, y) => {
-      const layout = geometry.read();
-      const { panelRect } = layout;
-      const inDock = inRect(panelRect, x, y);
+    const style = getComputedStyle(card);
+    const cardRadius = style.borderRadius || 'var(--radius-lg, 15px)';
+    const dragMaterial = { ...cardPreviewMaterial(card, style),
+      '--elr-card-grip-accent': style.getPropertyValue('--dsw-alias-brand-primary').trim() };
+    const sourceTitle = open && !detach ? cardTitlePosition(card, initial) : null;
+    const dragTitle = detach ? cardLabel(key) : (sourceTitle?.text || card.querySelector('.elr-card-capsule-title')?.textContent || cardLabel(key));
+    const liftTiming = reduceMotion() ? null : { ...motionTiming('sm', 'response'), fill: 'both' };
+    const grip = localLift ? handle.getBoundingClientRect() : null;
+    const floatingLiftFinished = () => !shrinkAnim || shrinkAnim.effect.getComputedTiming().progress === 1;
+    const capsuleAtPointer = (x, y, vertical = false) => {
+      const w = vertical ? CARD_CAPSULE_HEIGHT : CARD_CAPSULE_WIDTH;
+      const h = vertical ? CARD_CAPSULE_WIDTH : CARD_CAPSULE_HEIGHT;
+      return { x: x - w / 2, y: y - h / 2, w, h };
+    };
+    const dragLocation = (x, y, measureLayout = liftLayoutReady) => {
+      const layout = measureLayout ? geometry.read() : null;
+      const panelRect = layout ? layout.panelRect : firstDockBounds;
+      const inDock = layout ? pointerOverDock(layout, x, y) : inRect(panelRect, x, y);
       const atOrigin = !lifted;
       const vertical = bottomDock && (atOrigin ? Boolean(bottomOrigin) : isOverBottomDock(panelRect, x, y, previewVertical));
       const origin = bottomOrigin ?? initial;
       const originY = bottomOrigin ? origin.top + origin.height / 2 : origin.top + CARD_CAPSULE_HEIGHT / 2;
-      const box = dragCapsuleBox(atOrigin ? origin.left + origin.width / 2 : x, atOrigin ? originY : y, vertical, bounds);
+      const box = localLift ? capsuleAtPointer(x, y, vertical)
+        : dragCapsuleBox(atOrigin ? origin.left + origin.width / 2 : x, atOrigin ? originY : y, vertical, bounds);
       return { layout, inDock, vertical, scale: 1, box };
     };
     const dockAt = (x, y, { layout, inDock }) => {
@@ -8807,16 +9418,16 @@ function Reader(props) {
       };
     };
 
-    const LONG_PRESS_MS = CARD_HOLD_DELAY;
-    let dragArmed = false;
-    let holdCancelled = false;
     let lastPointerX = startX;
     let lastPointerY = startY;
+    const dockPair = bottomDock ? null : trackDockPair(() => painter.push({ x: lastPointerX, y: lastPointerY }));
     let holdTimer = 0;
     let started = false;
     let lifted = false;
+    let dockRepacked = false;
     let hover = null;
     let wasInDock = false;
+    let pairPreview = false;
     let previewVertical;
     let previewW;
     let previewH;
@@ -8825,16 +9436,20 @@ function Reader(props) {
     let lastScale = 1;
     let liftOrigin = null;
     let liftTarget = null;
+    let floatingLiftLayer = null;
+    let floatingLiftMotion;
+    let capsuleGlass;
+    const capsuleSurfaces = [];
+    let liftX;
+    let liftY;
     let shrinkShell = null;
     let shrinkAnim = null;
     let shrinkTitleMotion = null;
     let shrinkLabel = null;
-    let sourceTitle = null;
-    let dragTitle;
     let liftFrame = 0;
+    let setupFrame = 0;
+    let setupTimer = 0;
     let liftLayoutReady = false;
-    let dragMaterial;
-    let cardRadius;
     let handoffFrame = 0;
     let endCardGesture;
     const stopShrink = () => {
@@ -8848,6 +9463,11 @@ function Reader(props) {
       shrinkShell = null;
       shrinkLabel?.remove();
       shrinkLabel = null;
+      for (const { lens } of capsuleSurfaces) lens?.clear();
+      capsuleSurfaces.length = 0;
+      capsuleGlass = null;
+      floatingLiftLayer?.remove();
+      floatingLiftLayer = null;
     };
     const handoffPreview = () => {
       if (!shrinkShell) return;
@@ -8872,11 +9492,104 @@ function Reader(props) {
       shrinkLabel.classList.toggle('is-vertical', vertical);
       shrinkLabel.style.setProperty('--elr-drag-label-span', (Math.max(1, (vertical ? box.height : box.width) - 16)) + 'px');
     };
-    const startDrag = (x, y) => {
-      if (started) return;
-      started = true;
-      // A previous drop can still be settling while the next card is held.
-      liftOrigin = (detach ? handle : card).getBoundingClientRect();
+    const moveLocalLift = (x, y) => {
+      if (x === liftX && y === liftY) return;
+      liftX = x;
+      liftY = y;
+      floatingLiftMotion.style.translate = (x - startX) + 'px ' + (y - startY) + 'px';
+      positionCapsuleGlass();
+    };
+    const positionCapsuleGlass = () => {
+      if (!capsuleGlass) return;
+      const { x, y } = capsuleAtPointer(liftX ?? startX, liftY ?? startY, previewVertical);
+      capsuleGlass.style.left = x + 'px';
+      capsuleGlass.style.top = y + 'px';
+    };
+    const orientLocalLift = (vertical) => {
+      if (previewVertical === vertical) return;
+      previewVertical = vertical;
+      const target = dragShellBox(capsuleAtPointer(startX, startY, vertical), 1);
+      Object.assign(shrinkShell.style, {
+        left: target.left + 'px', top: target.top + 'px',
+        width: target.width + 'px', height: target.height + 'px',
+      });
+      orientLift(vertical, target);
+      if (capsuleGlass) {
+        capsuleGlass = capsuleSurfaces[Number(vertical)].shell;
+        positionCapsuleGlass();
+        floatingLiftLayer.toggleAttribute('data-capsule-vertical', vertical);
+      }
+      if (shrinkAnim) {
+        shrinkAnim.effect.setKeyframes(cardOutlineFrames(liftOrigin, target));
+        shrinkTitleMotion.effect.setKeyframes(liftTitleFrames(target));
+      }
+    };
+    const prepareLocalLift = () => {
+      previewVertical = Boolean(bottomOrigin);
+      const target = dragShellBox(capsuleAtPointer(startX, startY, previewVertical), 1);
+      liftOrigin = {
+        left: initial.left + startX - (grip.left + grip.width / 2),
+        top: initial.top + startY - (grip.top + grip.height / 2),
+        width: initial.width, height: initial.height,
+      };
+      floatingLiftLayer = document.createElement('div');
+      floatingLiftLayer.id = 'elr-floating-lift-layer';
+      floatingLiftLayer.className = 'elr-floating-lift-layer';
+      floatingLiftLayer.setAttribute('aria-hidden', 'true');
+      floatingLiftMotion = document.createElement('div');
+      floatingLiftMotion.className = 'elr-floating-lift-motion';
+      floatingLiftLayer.appendChild(floatingLiftMotion);
+      floatingHost.appendChild(floatingLiftLayer);
+      shrinkShell = createCardDragShell(floatingLiftMotion, target, cardRadius, dragMaterial, dragTitle);
+      shrinkShell.classList.add('is-floating-lift');
+      shrinkLabel = moveCardPreviewLabel(shrinkShell, dragMaterial.color);
+      orientLift(previewVertical, target);
+      if (glassEnabled !== false && !matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)').matches) {
+        // Keep the lens outside the transformed motion wrapper so Chromium can sample behind it.
+        const hasLens = supportsGlassLens();
+        for (const vertical of bottomDock ? [false, true] : [false]) {
+          const box = dragShellBox(capsuleAtPointer(startX, startY, vertical), 1);
+          const shell = createCardDragShell(floatingLiftLayer, box, cardRadius, dragMaterial, '');
+          shell.classList.add('elr-drag-capsule-glass');
+          shell.classList.toggle('is-vertical', vertical);
+          shell.firstElementChild.remove();
+          shell.style.removeProperty('-webkit-backdrop-filter');
+          shell.style.backdropFilter = 'blur(1.5px) saturate(1.4) var(--elr-liquid-lens, blur(0px))';
+          const lens = hasLens ? createGlassLens(shell, .12) : null;
+          capsuleSurfaces.push({ shell, lens });
+          void lens?.update(true);
+        }
+        capsuleGlass = capsuleSurfaces[Number(previewVertical)].shell;
+        floatingLiftLayer.toggleAttribute('data-capsule-vertical', previewVertical);
+      }
+      const labelEnd = cardTitleFrame(target, { x: target.width / 2, y: target.height / 2 });
+      const liftedFromHold = () => {
+        if (!shrinkShell) return;
+        shrinkLabel.style.transform = labelEnd.transform;
+        shrinkAnim?.cancel();
+        shrinkTitleMotion?.cancel();
+        shrinkAnim = null;
+        shrinkTitleMotion = null;
+        if (capsuleGlass) {
+          floatingLiftLayer.setAttribute('data-capsule-glass', '');
+          shrinkShell.style.visibility = 'hidden';
+        }
+        if (floatingLift) {
+          liftLayoutReady = true;
+          if (lifted) painter.push({ x: lastPointerX, y: lastPointerY });
+        }
+      };
+      if (liftTiming && open) {
+        shrinkAnim = shrinkShell.animate(cardOutlineFrames(liftOrigin, target), liftTiming);
+        shrinkTitleMotion = shrinkLabel.animate(liftTitleFrames(target), liftTiming);
+        for (const animation of [shrinkAnim, shrinkTitleMotion]) {
+          animation.pause();
+          animation.currentTime = 0;
+        }
+        shrinkAnim.onfinish = liftedFromHold;
+      } else liftedFromHold();
+    };
+    const readPairedSource = () => {
       const sourceRow = !bottomDock && !isFloating && !detach ? card.closest('.elr-dock-row.is-linked[data-side-lane]') : null;
       if (sourceRow && (sideElRef.current?.clientWidth ?? 0) >= SIDE_DUAL_MIN) {
         const row = Number(sourceRow.dataset.row);
@@ -8886,25 +9599,44 @@ function Reader(props) {
         const neighbor = peer && sideTopElRef.current?.querySelector('[data-elr-docked-card="' + peer + '"]:not(.is-collapsed)');
         if (neighbor) {
           const peerBox = neighbor.getBoundingClientRect();
-          const inset = clampPopup(liftOrigin.top - peerBox.top, 0, Math.max(0, peerBox.height - dockCardMinimum(peer)));
+          const inset = clampPopup(initial.top - peerBox.top, 0, Math.max(0, peerBox.height - dockCardMinimum(peer)));
           pairedSource = { row, slot, peerSlot, peer, height: peerBox.height, inset };
         }
       }
-      sourceTitle = open && !detach ? cardTitlePosition(card, liftOrigin) : null;
-      dragTitle = detach ? cardLabel(key) : (sourceTitle?.text || card.querySelector('.elr-card-capsule-title')?.textContent || cardLabel(key));
-      const cardStyle = getComputedStyle(card);
-      cardRadius = cardStyle.borderRadius || 'var(--radius-lg, 15px)';
+    };
+    const startDrag = (x, y) => {
+      if (started) return;
+      started = true;
+      if (localLift) {
+        if (floatingLift) {
+          const native = window.getSelection();
+          if (native?.rangeCount && !native.isCollapsed && containerRef.current?.contains(native.anchorNode)
+            && containerRef.current.contains(native.focusNode)) native.removeAllRanges();
+          suspendedFloatingCard.current = key;
+          card.setAttribute('data-elr-floating-lift', '');
+          if (floatingSettleAnimRef.current?.effect?.target === card) floatingSettleAnimRef.current.cancel();
+        }
+        card.setAttribute('data-elr-lift-source', '');
+        moveLocalLift(x, y);
+        if (bottomDock) orientLocalLift(isOverBottomDock(firstDockBounds, x, y, previewVertical));
+        floatingLiftLayer.setAttribute('data-active', '');
+        shrinkAnim?.play();
+        shrinkTitleMotion?.play();
+        const textLayers = pdfStateRef.current?.textLayers;
+        textLayers?.pause();
+        gestureStart(false);
+        endCardGesture = () => {
+          textLayers?.resume();
+          gestureEnd();
+        };
+        return;
+      }
+      liftOrigin = initial;
       const liquid = card.dataset.elrLiquid || '';
       const liquidInk = card.dataset.elrLiquidInk || '';
-      // Freeze the surface material across the lift and drag preview.
-      dragMaterial = { ...cardPreviewMaterial(card, cardStyle),
-        '--elr-card-grip-accent': cardStyle.getPropertyValue('--dsw-alias-brand-primary').trim(),
-      };
       const location = dragLocation(x, y);
-      const animateLift = open && !reduceMotion() &&
+      const animateLift = open && liftTiming &&
         (liftOrigin.height > CARD_HEADER_HEIGHT + 8 || liftOrigin.width > CARD_HEADER_HEIGHT + 8);
-      endCardGesture = startCardPointerGesture(floatingHost);
-      releaseHolding();
       lastBox = location.box;
       lastScale = location.scale;
       previewVertical = location.vertical;
@@ -8916,55 +9648,54 @@ function Reader(props) {
         shrinkShell = createCardDragShell(floatingHost, liftTarget, 'var(--radius-lg, 15px)', dragMaterial, dragTitle);
         shrinkLabel = moveCardPreviewLabel(shrinkShell, dragMaterial.color);
         orientLift(location.vertical, liftTarget);
-        const timing = { ...motionTiming('sm', 'response'), fill: 'both' };
-        shrinkAnim = shrinkShell.animate(cardOutlineFrames(liftOrigin, liftTarget), timing);
-        shrinkTitleMotion = shrinkLabel.animate(liftTitleFrames(liftTarget), timing);
+        shrinkAnim = shrinkShell.animate(cardOutlineFrames(liftOrigin, liftTarget), liftTiming);
+        shrinkTitleMotion = shrinkLabel.animate(liftTitleFrames(liftTarget), liftTiming);
         shrinkAnim.onfinish = handoffPreview;
       }
       hover = null;
-      setGhost({
-        key,
-        title: dragTitle,
-        detach,
-        pairedSource,
-        lifted: false,
-        lifting: Boolean(shrinkShell),
-        vertical: location.vertical,
-        scale: location.scale,
-        liquid,
-        liquidInk,
-        dragMaterial,
-        ...location.box,
-      });
+      const mountGhost = () => {
+        if (cardGestureCancelRef.current !== cleanup) return;
+        endCardGesture = startCardPointerGesture(floatingHost);
+        releaseHolding();
+        setGhost({
+          key, title: dragTitle, detach, pairedSource, lifted: liftLayoutReady,
+          lifting: Boolean(shrinkShell), vertical: previewVertical, scale: lastScale,
+          liquid, liquidInk, dragMaterial, ...lastBox,
+        });
+      };
+      // The expanded shell can paint before the workspace and its glass become
+      // involved. A capsule or reduced-motion drag goes straight to its ghost.
+      if (shrinkShell) {
+        setupFrame = requestAnimationFrame(() => {
+          setupTimer = setTimeout(mountGhost, 0);
+        });
+      } else mountGhost();
     };
     head.classList.add('is-card-grip-active');
     holdTimer = setTimeout(() => {
       holdTimer = 0;
-      if (holdCancelled) return;
-      dragArmed = true;
       startDrag(lastPointerX, lastPointerY);
-    }, LONG_PRESS_MS);
+    }, CARD_HOLD_DELAY);
     const painter = frameWriter(({ x, y }) => {
+      if (localLift) moveLocalLift(x, y);
       const location = dragLocation(x, y);
       const { vertical, scale, box } = location;
-      const next = liftLayoutReady ? dockAt(x, y, location) : null;
-      const mergeTarget = !liftLayoutReady || next && !bottomDock ? null : mergeTargetAt(x, y, key, detach, location.layout);
+      const candidate = liftLayoutReady ? dockAt(x, y, location) : null;
+      const next = dockPair ? dockPair.preview(candidate) : candidate;
+      const mergeTarget = !liftLayoutReady || candidate && !bottomDock ? null : mergeTargetAt(x, y, key, detach, location.layout);
       const preview = cardGhostRef.current;
-      if (!preview) return;
-      if (vertical !== previewVertical) {
-        previewVertical = vertical;
-        preview.classList.toggle('is-vertical', vertical);
-      }
-      if (box.w !== previewW || box.h !== previewH) {
+      if (localLift) orientLocalLift(vertical);
+      else previewVertical = vertical;
+      preview?.classList.toggle('is-vertical', vertical);
+      if (preview && (box.w !== previewW || box.h !== previewH)) {
         previewW = box.w;
         previewH = box.h;
         preview.style.width = box.w + 'px';
         preview.style.height = box.h + 'px';
         if (!shrinkShell) sizeTransitionUntil = performance.now() + 160;
       }
-      preview.style.translate = dragCapsuleTranslation(box);
-      preview.style.transform = 'translate(-50%, -50%) scale(' + scale + ')';
-      if (shrinkAnim) {
+      if (preview) preview.style.translate = dragCapsuleTranslation(box);
+      if (!localLift && shrinkAnim) {
         const target = dragShellBox(box, scale);
         if (target.width !== liftTarget.width || target.height !== liftTarget.height) {
           liftTarget = target;
@@ -8988,41 +9719,61 @@ function Reader(props) {
         wasInDock = location.inDock;
         setDockDragOver(wasInDock);
       }
+      const keepPairPreview = !bottomDock && !dualColumns && wasInDock && (pairPreview || Boolean(next?.split));
+      if ((keepPairPreview !== pairPreview || splitPreviewChanged(hover, next)) && !cardPositionsBeforeMove.current) {
+        rememberCardPositions(key, false, null, 1, pairedSource?.peer);
+      }
+      if (keepPairPreview !== pairPreview) {
+        pairPreview = keepPairPreview;
+        setSidePairPreview(pairPreview);
+      }
       merge.update(mergeTarget?.full ? null : mergeTarget?.anchor);
       if (next?.column !== hover?.column || next?.origin !== hover?.origin
         || next?.row !== hover?.row || next?.slot !== hover?.slot || next?.split !== hover?.split || next?.fillsSlot !== hover?.fillsSlot
         || next?.swap !== hover?.swap
         || next?.lineLane !== hover?.lineLane
-        || next?.gapIndex !== hover?.gapIndex || next?.target !== hover?.target || next?.after !== hover?.after) {
-        if (Boolean(next?.split) !== Boolean(hover?.split) && !cardPositionsBeforeMove.current) rememberCardPositions(key);
+        || next?.gapIndex !== hover?.gapIndex || next?.target !== hover?.target || next?.anchor !== hover?.anchor
+        || next?.after !== hover?.after) {
         hover = next;
         setCardDrop(next);
       }
     });
-    const cleanup = (destinationFloating = isFloating, placeCard) => {
+    const cleanup = (destinationFloating = isFloating, placeCard, expansion) => {
       if (cardGestureCancelRef.current !== cleanup) return;
       cardGestureCancelRef.current = null;
       clearTimeout(holdTimer);
       releaseHolding();
       geometry.dispose();
       merge.clear();
+      dockPair?.clear();
       liftedDockCard.current = null;
       holdTimer = 0;
       cancelAnimationFrame(liftFrame);
+      cancelAnimationFrame(setupFrame);
+      clearTimeout(setupTimer);
       painter.cancel();
+      let settleSource;
+      let settleScale = lastScale;
       if (started && !reduceMotion()) {
-        const preview = shrinkShell || ((!lifted || performance.now() < sizeTransitionUntil) ? cardGhostRef.current : null);
+        const preview = localLift ? (shrinkAnim ? shrinkShell : null)
+          : shrinkShell || ((!lifted || performance.now() < sizeTransitionUntil) ? cardGhostRef.current : null);
         const visibleBox = preview?.getBoundingClientRect();
-        const settleSource = visibleBox ? { x: visibleBox.left, y: visibleBox.top, w: visibleBox.width, h: visibleBox.height } : lastBox;
-        const settleScale = visibleBox ? 1 : lastScale;
+        settleSource = visibleBox ? { x: visibleBox.left, y: visibleBox.top, w: visibleBox.width, h: visibleBox.height }
+          : localLift ? capsuleAtPointer(liftX, liftY, previewVertical) : lastBox;
+        settleScale = visibleBox ? 1 : lastScale;
         const returnNeeded = settleSource && (open || Math.abs(initial.width - settleSource.w * settleScale) > 1
           || Math.abs(initial.height - settleSource.h * settleScale) > 1
           || Math.hypot(initial.left - settleSource.x, initial.top - settleSource.y) > 1);
-        if (!lifted && !detach && returnNeeded && card.isConnected) {
+        if (floatingLift) {
+          if (destinationFloating && placeCard && expansion && settleSource) {
+            floatingSettleRef.current = { key, from: { ...settleSource, scale: settleScale } };
+          }
+        } else if ((!lifted || dockedLift && !dockRepacked && !placeCard) && !detach && returnNeeded && card.isConnected) {
           const startBox = {
             left: settleSource.x, top: settleSource.y, width: settleSource.w * settleScale, height: settleSource.h * settleScale,
           };
-          const fromTitle = (preview && cardTitlePosition(preview, startBox, false, shrinkLabel)) ?? { x: startBox.width / 2, y: startBox.height / 2 };
+          const fromTitle = (shrinkLabel && cardTitlePosition(shrinkShell, startBox, false, shrinkLabel))
+            ?? (preview && cardTitlePosition(preview, startBox)) ?? { x: startBox.width / 2, y: startBox.height / 2 };
           const toTitle = cardTitlePosition(card, initial) ?? { x: initial.width / 2, y: CARD_CAPSULE_HEIGHT / 2 };
           const shell = createCardDragShell(floatingHost, initial, cardRadius, dragMaterial, dragTitle);
           shell.classList.add('is-hold-return');
@@ -9046,13 +9797,33 @@ function Reader(props) {
           cardHoldReturns.current.set(card, finishReturn);
           void animation.finished.then(finishReturn, finishReturn);
         } else if (lifted && destinationFloating && settleSource && (placeCard || !detach)) {
-          floatingSettleRef.current = { key, from: { ...settleSource, scale: settleScale } };
+          let shell;
+          let animation;
+          let startedAt;
+          if (expansion && !document.hidden) {
+            const from = dragShellBox(settleSource, settleScale);
+            const to = dragShellBox(expansion, 1);
+            shell = createCardDragShell(floatingHost, to, cardRadius, dragMaterial, dragTitle);
+            shell.classList.add('is-drop-expanding');
+            const timing = motionTiming('sm', 'response');
+            animation = shell.animate(cardOutlineFrames(from, to), { ...timing, fill: 'both' });
+            startedAt = performance.now();
+          }
+          floatingSettleRef.current = { key, from: { ...settleSource, scale: settleScale }, shell, animation, startedAt };
         }
-        if (lifted) rememberCardPositions(key, true, !detach || placeCard ? settleSource : null, settleScale, pairedSource?.peer);
       }
       head.classList.remove('is-card-grip-active');
       stopShrink();
       card.removeAttribute('data-elr-lift-source');
+      if (floatingLift && started) {
+        suspendedFloatingCard.current = null;
+        card.removeAttribute('data-elr-floating-lift');
+        if (!placeCard && card.isConnected) {
+          setFrontCard(key);
+          if (settleSource) animateFloatingSettle(card, { ...settleSource, scale: settleScale }, motionTiming('sm', 'response'));
+          refreshFloatingBody();
+        }
+      }
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', cancel);
@@ -9060,19 +9831,47 @@ function Reader(props) {
       window.removeEventListener('keydown', onKey, true);
       capture.removeEventListener('lostpointercapture', cancel);
       try { if (capture.hasPointerCapture?.(pointer)) capture.releasePointerCapture(pointer); } catch (_) {}
-      if (started) {
+      const commitDrop = () => {
+        if ((dockRepacked || lifted && (placeCard || !localLift)) && settleSource && (!isFloating || !destinationFloating)) {
+          rememberCardPositions(key, true, !detach || placeCard ? settleSource : null, settleScale, pairedSource?.peer);
+        }
         if (placeCard && destinationFloating !== isFloating) {
           cardMaterialHandoff.current = { key, source: card, floating: destinationFloating };
         }
         if (placeCard) {
           document.dispatchEvent(new Event('reader-card-drop'));
-          if (key === 'notes' && destinationFloating !== isFloating) deferNoteBody();
+          if (key === 'notes' && destinationFloating !== isFloating && !localLift) deferNoteBody();
           placeCard();
         }
         endCardGesture?.();
         setGhost(null);
         setCardDrop(null);
+        setSidePairPreview(false);
         setDockDragOver(false);
+      };
+      if (started) {
+        const pending = floatingSettleRef.current;
+        if (pending?.shell && expansion) {
+          const paper = readShared().paperId;
+          if (cardGhostRef.current) cardGhostRef.current.style.visibility = 'hidden';
+          const settleDrop = () => {
+            cancelAnimationFrame(frame);
+            if (readShared().paperId !== paper || !floatingHost.isConnected) {
+              if (floatingSettleRef.current === pending) floatingSettleRef.current = null;
+              pending.animation.cancel();
+              pending.shell.remove();
+              endCardGesture?.();
+              setGhost(null);
+              return;
+            }
+            commitDrop();
+          };
+          const fallback = setTimeout(settleDrop, 70);
+          const frame = requestAnimationFrame(() => {
+            clearTimeout(fallback);
+            setTimeout(settleDrop, 0);
+          });
+        } else commitDrop();
       }
     };
     const move = (e) => {
@@ -9080,29 +9879,26 @@ function Reader(props) {
       const { clientX: x, clientY: y } = e;
       lastPointerX = x;
       lastPointerY = y;
-      if (!dragArmed) {
-        if (Math.hypot(x - startX, y - startY) > 8) {
-          clearTimeout(holdTimer);
-          holdTimer = 0;
-          holdCancelled = true;
-          releaseHolding();
-          head.classList.remove('is-card-grip-active');
-        }
-        return;
-      }
-      if (!started) startDrag(x, y);
-      if (!lifted && Math.hypot(x - startX, y - startY) > 8) {
+      if (!lifted && Math.hypot(x - startX, y - startY) >= moveThreshold) {
+        clearTimeout(holdTimer);
+        holdTimer = 0;
         lifted = true;
+        if (!started) startDrag(x, y);
         // Paint the first pointer movement before measuring and repacking the dock.
-        liftFrame = requestAnimationFrame(() => {
+        if (!floatingLift) liftFrame = requestAnimationFrame(() => {
           liftFrame = requestAnimationFrame(() => {
-            if (!isFloating && !detach) {
+            if (dockedLift) {
+              readPairedSource();
               rememberCardPositions(key, false, null, 1, pairedSource?.peer);
+              dockRepacked = true;
               liftedDockCard.current = key;
+              // React only owns dock reflow. The drag layer keeps following the pointer.
+              setGhost({ key, pairedSource, lifted: true, layerOnly: true });
+            } else {
+              setGhost((current) => current?.key === key ? { ...current, lifted: true } : current);
             }
             geometry.invalidate();
             liftLayoutReady = true;
-            setGhost((current) => current?.key === key ? { ...current, lifted: true } : current);
             painter.push({ x: lastPointerX, y: lastPointerY });
           });
         });
@@ -9116,12 +9912,24 @@ function Reader(props) {
       const inside = x >= 0 && y >= 0 && x <= window.innerWidth && y <= window.innerHeight;
       let destinationFloating = isFloating;
       let placeCard;
-      if (started && lifted && inside && Math.hypot(x - startX, y - startY) > 8) {
-        if (!isFloating && !detach) liftedDockCard.current = key;
-        const location = dragLocation(x, y);
-        const { box } = location;
-        const target = dockAt(x, y, location);
-        const mergeTarget = target && !bottomDock ? null : mergeTargetAt(x, y, key, detach, location.layout);
+      let expansion;
+      if (localLift && started) {
+        moveLocalLift(x, y);
+        if (floatingLift && !floatingLiftFinished()) {
+          cleanup();
+          return;
+        }
+      }
+      if (started && lifted && inside && Math.hypot(x - startX, y - startY) >= moveThreshold) {
+        if (dockedLift && !dockRepacked) {
+          readPairedSource();
+          liftedDockCard.current = key;
+        }
+        const location = dragLocation(x, y, true);
+        if (localLift) orientLocalLift(location.vertical);
+        const candidate = dockAt(x, y, location);
+        const target = dockPair ? dockPair.drop(candidate) : candidate;
+        const mergeTarget = candidate && !bottomDock ? null : mergeTargetAt(x, y, key, detach, location.layout);
         const readingPane = readingSpaceRef.current ?? capture.querySelector('.elr-main');
         const dropInReader = !location.inDock && inRect(readingPane?.getBoundingClientRect(), x, y);
         const shouldExpand = !isFloating || detach;
@@ -9138,12 +9946,14 @@ function Reader(props) {
         } else if (dropInReader) {
           const placed = floatingCardDropBox(key, size, bounds, x, y, detach, !shouldExpand && !open);
           destinationFloating = true;
+          if (shouldExpand || open) expansion = placed;
           placeCard = () => floatFunctionCard(key, { ...size, x: placed.x, y: placed.y }, bounds, open, shouldExpand, detach);
         }
       }
-      const expandCapsule = !open && !started && !holdCancelled && Math.hypot(x - startX, y - startY) <= 8
+      const expandCapsule = !open && !started && Math.hypot(x - startX, y - startY) < moveThreshold
         && inRect(initial, x, y);
-      cleanup(destinationFloating, placeCard);
+      if (floatingLift && !started && inside) setFrontCard(key);
+      cleanup(destinationFloating, placeCard, expansion);
       if (expandCapsule) openCardCapsule(key);
     };
     const onBlur = () => cleanup();
@@ -9163,6 +9973,7 @@ function Reader(props) {
     // Capture on the stable reader because React may move the handle as cards reorder.
     capture.addEventListener('lostpointercapture', cancel);
     try { capture.setPointerCapture(pointer); } catch (_) {}
+    if (localLift) prepareLocalLift();
   };
 
   // (v32 #1, fixed in v32b #2) Per-card left/right edge drag.
@@ -9270,11 +10081,41 @@ function Reader(props) {
     const floating = state.floatingCards[key];
     const keys = dock === 'bottom' || floating ? [key] : linkedDockRowKeys(key);
     const patch = cardOpenPatch(state, keys, !currentlyOpen);
+    const prepared = pressedFloatingFold.current;
+    pressedFloatingFold.current = null;
+    let floatingClose;
     if (currentlyOpen && floating) {
       const card = floatingHost.querySelector('[data-elr-floating-card="' + key + '"]');
-      if (card) patch.floatingCards = { ...state.floatingCards, [key]: { ...floating, y: card.getBoundingClientRect().top } };
+      if (card) {
+        const running = cardFoldAnimations.current.has(card);
+        const from = !running && prepared?.card === card && prepared.saved === floating
+          && performance.now() - prepared.at < 650 ? prepared.from : reduceMotion() ? null : measureCardFold(card);
+        const y = from && !running ? from.box.top : card.getBoundingClientRect().top;
+        const saved = { ...floating, y };
+        if (from && !running && !document.hidden) {
+          const capsule = floatingCapsuleBox(saved, from.box.width, floatingBounds);
+          const target = { left: capsule.x, top: capsule.y, width: capsule.w, height: capsule.h };
+          const finish = playCardFold(card, from, target, { x: capsule.w / 2, y: capsule.h / 2 }, from.radius);
+          // Start the lightweight shell before committing the workspace update.
+          requestAnimationFrame(() => {
+            setTimeout(() => {
+              const latest = readShared();
+              if (!card.isConnected || latest.paperId !== state.paperId || latest.floatingCards[key] !== floating) {
+                finish();
+                return;
+              }
+              const change = cardOpenPatch(latest, [key], false);
+              if (y !== floating.y) change.floatingCards = { ...latest.floatingCards, [key]: saved };
+              writeShared(change);
+            }, 0);
+          });
+          return;
+        }
+        floatingClose = { from, saved };
+        if (y !== floating.y) patch.floatingCards = { ...state.floatingCards, [key]: saved };
+      }
     }
-    rememberCardFold(keys);
+    rememberCardFold(keys, floatingClose);
     writeShared(patch);
   };
 
@@ -9501,6 +10342,10 @@ function Reader(props) {
     let vertical = false;
     let previewTarget;
     let wasInDock = false;
+    let pairPreview = false;
+    const dockPair = dock === 'bottom' ? null : trackDockPair(() => {
+      if (!rafId) rafId = requestAnimationFrame(paintGhost);
+    });
 
     const isOutsideMenu = (clientX, clientY) => {
       if (!menuRect) return true;
@@ -9541,9 +10386,18 @@ function Reader(props) {
       ghostEl.style.width = box.w + 'px';
       ghostEl.style.height = box.h + 'px';
       ghostEl.style.translate = dragCapsuleTranslation(box);
-      const target = drawerDockTarget(latestX, latestY, key, previewTarget, layout);
-      if (Boolean(target?.split) !== Boolean(previewTarget?.split) && !cardPositionsBeforeMove.current) rememberCardPositions(key);
-      const inDock = isOutsideMenu(latestX, latestY) && inRect(layout.panelRect, latestX, latestY);
+      const outsideMenu = isOutsideMenu(latestX, latestY);
+      const candidate = outsideMenu ? drawerDockTarget(latestX, latestY, key, previewTarget, layout) : null;
+      const target = dockPair ? dockPair.preview(candidate) : candidate;
+      const inDock = outsideMenu && pointerOverDock(layout, latestX, latestY);
+      const keepPairPreview = dock !== 'bottom' && !dualColumns && inDock && (pairPreview || Boolean(target?.split));
+      if ((keepPairPreview !== pairPreview || splitPreviewChanged(previewTarget, target)) && !cardPositionsBeforeMove.current) {
+        rememberCardPositions(key);
+      }
+      if (keepPairPreview !== pairPreview) {
+        pairPreview = keepPairPreview;
+        setSidePairPreview(pairPreview);
+      }
       if (wasInDock !== inDock) {
         wasInDock = inDock;
         setDockDragOver(inDock);
@@ -9555,7 +10409,7 @@ function Reader(props) {
         previewTarget = target;
         setCardDrop(target);
       }
-      const merged = !isOutsideMenu(latestX, latestY) || target && dock !== 'bottom'
+      const merged = !outsideMenu || candidate && dock !== 'bottom'
         ? null : mergeTargetAt(latestX, latestY, key, detach, layout);
       merge.update(merged?.full ? null : merged?.anchor);
     };
@@ -9593,22 +10447,25 @@ function Reader(props) {
         rafId = 0;
       }
       geometry.dispose();
+      const dropX = ev?.clientX ?? latestX;
+      const dropY = ev?.clientY ?? latestY;
+      const layout = dragging && !cancelled && isOutsideMenu(dropX, dropY) ? geometry.read() : null;
+      const candidate = layout && drawerDockTarget(dropX, dropY, key, previewTarget, layout);
+      const target = dockPair ? dockPair.drop(candidate) : candidate;
+      dockPair?.clear();
       ghostEl?.remove();
       ghostEl = null;
       if (!dragging) return;
       const mergeReady = merge.ready;
       merge.clear();
       setCardDrop(null);
+      setSidePairPreview(false);
       setDockDragOver(false);
       endCardGesture?.();
       menuDragJustEndedRef.current = true;
       setTimeout(() => { menuDragJustEndedRef.current = false; }, 0);
-      const dropX = ev?.clientX ?? latestX;
-      const dropY = ev?.clientY ?? latestY;
-      if (cancelled || !isOutsideMenu(dropX, dropY)) return;
-      const layout = geometry.read();
-      const target = drawerDockTarget(dropX, dropY, key, previewTarget, layout);
-      const mergeTarget = target && dock !== 'bottom' ? null : mergeTargetAt(dropX, dropY, key, detach, layout);
+      if (!layout) return;
+      const mergeTarget = candidate && dock !== 'bottom' ? null : mergeTargetAt(dropX, dropY, key, detach, layout);
       if (mergeTarget?.full) return;
       const canMerge = mergeTarget && mergeReady === mergeTarget.anchor;
       if (!target && !canMerge && !inRect(readingSpaceRef.current?.getBoundingClientRect(), dropX, dropY)) return;
@@ -9913,12 +10770,14 @@ function Reader(props) {
   React.useEffect(() => {
     const handle = resizeRef.current;
     const side = sideElRef.current;
-    if (!handle || !side || !handle.parentElement) return;
+    if (!handle || !side || !handle.parentElement || !floatingHost) return;
     const bottom = dock === 'bottom';
     const dimension = bottom ? 'height' : 'width';
     const coordinate = (event) => bottom ? event.clientY : event.clientX;
     const body = handle.parentElement;
     let drag = null;
+    let preview = null;
+    let geometry = null;
     const readLimits = () => {
       const total = bottom ? body.clientHeight : body.clientWidth;
       const divider = bottom ? handle.offsetHeight : handle.offsetWidth;
@@ -9929,50 +10788,61 @@ function Reader(props) {
         : Math.min(dualColumns ? SIDE_DUAL_MIN : SIDE_MIN, Math.round(total - readerMinimum - divider));
       const layoutMax = bottom || dualColumns ? total : Math.floor(total * 0.7);
       const max = Math.max(start, min, Math.min(layoutMax, total - readerMinimum - divider));
-      return { start, min, max };
+      return { start, min, max, divider: divider || PANE_DIVIDER_SIZE };
     };
     const syncValue = (limits, value = limits.start) => {
       handle.setAttribute('aria-valuemin', String(limits.min));
       handle.setAttribute('aria-valuemax', String(limits.max));
       handle.setAttribute('aria-valuenow', String(value));
     };
-    const syncCurrent = () => {
-      const limits = drag?.limits ?? readLimits();
-      if (limits) syncValue(limits, drag?.size ?? limits.start);
+    const preparePreview = () => {
+      if (drag) return;
+      geometry = readLimits();
+      if (!geometry) return;
+      const rect = body.getBoundingClientRect();
+      if (preview) preview.place(rect, geometry.divider);
+      else preview = createResizePreview(floatingHost, rect, {
+        direction: bottom ? 'bottom' : (isLeftSide ? 'left' : 'right'),
+        tone: toneCls, divider: geometry.divider, readerTitle: '阅读区域', sideTitle: '功能栏',
+        readerLabel: '文献正文', sideLabel: '工具卡片', sideIcon: 'side', staged: true,
+      });
+      syncValue(geometry);
     };
     const sizeAt = (value, limits) => Math.round(Math.max(limits.min, Math.min(limits.max, value)));
     const commit = (size, limits) => {
       syncValue(limits, size);
       if (size === limits.start) return;
+      geometry = null;
       side.style[dimension] = size + 'px';
       if (bottom) setSideHeight(size);
       else if (dualColumns) setDualSideWidth(size);
       else setSideWidth(size);
     };
-    const painter = frameWriter((size) => {
+    const paint = (size) => {
       if (!drag || size === drag.size) return;
       drag.size = size;
-      drag.preview.update(size);
+      preview.update(size);
+      if (!drag.visible) {
+        drag.visible = true;
+        preview.show();
+      }
       handle.setAttribute('aria-valuenow', String(size));
-    });
+    };
+    const painter = frameWriter(paint);
+    const resetGrip = () => handle.removeAttribute('data-resize-released');
     const down = (event) => {
       if (event.button !== 0 || event.isPrimary === false || drag) return;
-      const limits = readLimits();
+      if (!geometry) preparePreview();
+      const limits = geometry;
       if (!limits) return;
-      const divider = (bottom ? handle.offsetHeight : handle.offsetWidth) || PANE_DIVIDER_SIZE;
-      const preview = createResizePreview(floatingHost, body.getBoundingClientRect(), {
-        direction: bottom ? 'bottom' : (isLeftSide ? 'left' : 'right'),
-        tone: toneCls, divider, readerTitle: '阅读区域', sideTitle: '功能栏', readerLabel: '文献正文', sideLabel: '工具卡片', sideIcon: 'side',
-      });
       drag = {
-        id: event.pointerId, origin: coordinate(event), limits, size: limits.start, initialStyle: side.style[dimension], preview,
+        id: event.pointerId, origin: coordinate(event), limits, size: limits.start, visible: false,
       };
-      preview.update(limits.start);
-      handle.focus({ preventScroll: true });
-      handle.classList.add('active');
-      body.classList.add('is-resizing-panes');
-      gestureStart();
       try { handle.setPointerCapture(event.pointerId); } catch (_) {}
+      resetGrip();
+      handle.classList.add('active');
+      document.body.setAttribute('data-elr-pane-resizing', '');
+      gestureStart(false);
       event.preventDefault();
     };
     const pointerSize = (event) => sizeAt(
@@ -9980,23 +10850,23 @@ function Reader(props) {
       drag.limits,
     );
     const move = (event) => {
-      if (drag && event.pointerId === drag.id) painter.push(pointerSize(event));
+      if (!drag || event.pointerId !== drag.id) return;
+      const size = pointerSize(event);
+      if (drag.visible) painter.push(size);
+      else paint(size);
     };
     const finish = (size) => {
       if (!drag) return;
-      const { id, limits, initialStyle, preview } = drag;
+      const { id, limits } = drag;
       drag = null;
       painter.cancel();
-      preview.remove();
-      if (size === undefined || size === limits.start) {
-        side.style[dimension] = initialStyle;
-        syncCurrent();
-      } else {
-        commit(size, limits);
-      }
-      gestureEnd();
-      body.classList.remove('is-resizing-panes');
+      preview.hide();
+      if (size === undefined) syncValue(limits);
+      else commit(size, limits);
+      handle.setAttribute('data-resize-released', '');
       handle.classList.remove('active');
+      document.body.removeAttribute('data-elr-pane-resizing');
+      gestureEnd();
       if (handle.hasPointerCapture?.(id)) handle.releasePointerCapture(id);
     };
     const up = (event) => {
@@ -10007,7 +10877,7 @@ function Reader(props) {
     };
     const onViewportResize = (event) => {
       cancel(event);
-      syncCurrent();
+      preparePreview();
     };
     const onKey = (event) => {
       if (event.key === 'Escape' && drag) {
@@ -10020,16 +10890,21 @@ function Reader(props) {
       if (drag || ![towardReader, awayFromReader, 'Home', 'End'].includes(event.key)) return;
       const limits = readLimits();
       if (!limits) return;
+      resetGrip();
       const step = event.shiftKey ? 48 : 16;
       const size = event.key === 'Home' ? limits.min : event.key === 'End' ? limits.max
         : sizeAt(limits.start + (event.key === towardReader ? step : -step), limits);
       commit(size, limits);
       event.preventDefault();
     };
-    syncCurrent();
+    preparePreview();
+    const observer = new ResizeObserver(preparePreview);
+    observer.observe(body);
+    observer.observe(side);
+    observer.observe(handle);
     handle.addEventListener('pointerdown', down);
+    handle.addEventListener('pointerleave', resetGrip);
     handle.addEventListener('lostpointercapture', cancel);
-    handle.addEventListener('focus', syncCurrent);
     handle.addEventListener('keydown', onKey);
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
@@ -10038,9 +10913,11 @@ function Reader(props) {
     window.addEventListener('resize', onViewportResize);
     return () => {
       finish();
+      observer.disconnect();
+      preview?.remove();
       handle.removeEventListener('pointerdown', down);
+      handle.removeEventListener('pointerleave', resetGrip);
       handle.removeEventListener('lostpointercapture', cancel);
-      handle.removeEventListener('focus', syncCurrent);
       handle.removeEventListener('keydown', onKey);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
@@ -10048,7 +10925,7 @@ function Reader(props) {
       window.removeEventListener('blur', cancel);
       window.removeEventListener('resize', onViewportResize);
     };
-  }, [dock, sideDock, dualColumns, hasPaper, workspaceStowed, toneCls]);
+  }, [dock, sideDock, dualColumns, hasPaper, workspaceStowed, toneCls, floatingHost]);
 
   // (v8 #6) Splitter between the upper side block (selection card + movable
   // sections) and the translation/analysis area. Without it the two halves
@@ -10245,13 +11122,31 @@ function Reader(props) {
     markPagesRead(id, fresh);
   };
 
+  const pendingPdfPosition = React.useRef(null);
+  const positionTimer = React.useRef(null);
+  const flushPdfPosition = React.useCallback(() => {
+    clearTimeout(positionTimer.current);
+    positionTimer.current = null;
+    const pending = pendingPdfPosition.current;
+    pendingPdfPosition.current = null;
+    if (pending) savePosition(...pending);
+  }, []);
+  React.useEffect(() => {
+    window.addEventListener('pagehide', flushPdfPosition);
+    return () => {
+      window.removeEventListener('pagehide', flushPdfPosition);
+      flushPdfPosition();
+    };
+  }, [paperId, flushPdfPosition]);
   React.useEffect(() => {
     const file = lastFileRef.current;
     if (!pdfAnalysisReady || positionReady !== file || !file || file.desktopId !== paperId || !pageNum || !zoomPct) return;
     file.desktopPage = pageNum;
     file.desktopZoom = pdfReading.originalScale || zoomPct / 100;
-    savePosition(paperId, file.desktopPage, file.desktopZoom, pageCount);
-  }, [paperId, pageNum, pageCount, zoomPct, pdfAnalysisReady, positionReady, pdfReading.mode]);
+    pendingPdfPosition.current = [paperId, file.desktopPage, file.desktopZoom, pageCount];
+    clearTimeout(positionTimer.current);
+    positionTimer.current = setTimeout(flushPdfPosition, PDF_SCROLL_IDLE_MS);
+  }, [paperId, pageNum, pageCount, zoomPct, pdfAnalysisReady, positionReady, pdfReading.mode, flushPdfPosition]);
 
   React.useEffect(() => {
     const file = lastFileRef.current;
@@ -10263,7 +11158,6 @@ function Reader(props) {
     const total = pageCount || Infinity;
     const visiblePages = [pageNum];
     if (spread >= 1 && pageNum + 1 <= total) visiblePages.push(pageNum + 1);
-    if (spread >= 2 && pageNum + 2 <= total) visiblePages.push(pageNum + 2);
     if (visiblePages.every((p) => readPagesRef.current.pages.has(p))) return;
 
     let elapsed = 0;
@@ -10455,7 +11349,10 @@ function Reader(props) {
             } },
                 h('button', { type: 'button', className: 'elr-zoom-item', onClick: () => {
                   const state = pdfStateRef.current;
-                  if (state?.viewer.pdfDocument) fitPdfPage(state);
+                  if (state?.viewer.pdfDocument) {
+                    cancelQueuedPdfScale(state);
+                    fitPdfPage(state, true);
+                  }
                   setZoomDraft(null);
                   setZoomMenuOpen(false);
                 } }, '适合整页'),
@@ -10487,8 +11384,8 @@ function Reader(props) {
           onToggle: (e) => setCapsuleMenuOrigin(e, pdfOptionsButton.current) },
           h('button', { type: 'button', className: 'elr-btn', disabled: !showOriginalPdf || comparison,
             title: comparison ? '对照翻译模式下保持单栏显示' : t('spread.label'),
-            onClick: () => choosePdfOption(() => setSpreadMode((value) => (Number(value) + 1) % 3)),
-          }, t('spread.label') + ' · ' + t(['spread.one', 'spread.two', 'spread.three'][effectiveSpreadMode])),
+            onClick: () => choosePdfOption(() => setSpreadMode((value) => value ? 0 : 1)),
+          }, t('spread.label') + ' · ' + t(effectiveSpreadMode ? 'spread.two' : 'spread.one')),
           showOriginalPdf ? (() => {
             const offsetVal = pdfOffsetX || 0;
             const offsetPct = (offsetVal + 100) / 2;
@@ -10581,8 +11478,8 @@ function Reader(props) {
     const pdfjsLayer = h('div', {
       ref: containerRef,
       className: 'elr-pdf-container'
-        + (effectiveSpreadMode === 2 ? ' elr-three' : '')
         + (figurePicking ? ' elr-picking-figure' : ''),
+      tabIndex: -1,
       'data-elr-page-theme': theme === 'default' ? undefined : theme,
       'data-elr-page-dark': DARK_PAGE_THEMES.includes(theme) ? 'true' : undefined,
       style: { display: previewMode === 'native' ? 'none' : '', '--elr-pdf-offset-x': String(pdfOffsetX || 0) },
@@ -10756,6 +11653,12 @@ function Reader(props) {
   const startHeaderDrag = useCardEvent((key, open, event) => beginCardDrag(key, open)(event));
   const openHeaderCapsule = useCardEvent(openCardCapsule);
   const toggleHeaderFold = useCardEvent(toggleCardWindowOpen);
+  const prepareHeaderFold = useCardEvent((key, event) => {
+    const card = event.currentTarget.closest('[data-elr-floating-card]');
+    if (event.button !== 0 || !card || reduceMotion() || cardFoldAnimations.current.has(card)) return;
+    const saved = readShared().floatingCards[key];
+    if (saved) pressedFloatingFold.current = { card, saved, at: performance.now(), from: measureCardFold(card) };
+  });
   const cardContextHandlers = (key, open) => ({
     onContextMenu: (event) => openCardContext(key, open, event),
     onKeyDown: (event) => {
@@ -10776,7 +11679,10 @@ function Reader(props) {
   const cardFoldControl = (key, label, open) => h('button', {
     type: 'button', className: 'elr-card-toggle elr-card-head-action', 'aria-expanded': open,
     'aria-label': (open ? '收起' : '展开') + label,
-    title: (open ? '收起' : '展开') + label, onClick: () => toggleHeaderFold(key),
+    title: (open ? '收起' : '展开') + label,
+    onPointerDown: (event) => prepareHeaderFold(key, event),
+    onPointerCancel: () => { pressedFloatingFold.current = null; },
+    onClick: () => toggleHeaderFold(key),
   }, h('span', { 'aria-hidden': true }, open ? '−' : '+'));
   const onHeaderKeyDown = useCardEvent((key, open, event) => {
     const reorderByKeyboard = (delta, columnShift = 0) => {
@@ -10985,12 +11891,14 @@ function Reader(props) {
     }, summary ? renderGenerationMetadata(summaryMeta, modelSelection, t) : null,
     summaryCoverageText ? h('p', { className: 'elr-analysis-info-coverage' }, summaryCoverageText) : null)
   );
-  const summaryBusyText = (pdfTextBusy || summaryBusy) ? t(pdfTextBusy ? 'pdf.extracting' : 'summary.running') : '';
+  const summaryBusyText = pdfTextBusy ? t('pdf.extracting') : summaryBusy ? summaryProgress?.text || t('summary.running') : '';
   const summaryErrorText = summaryIssue || (summaryDetail?.error ? t('summary.synthesisError', { error: summaryDetail.error }) : '');
-  const hasSummaryCenter = Boolean(summaryBusyText || summaryErrorText || summaryDetail?.draft);
+  const canRetrySummary = Boolean(summaryCheckpoint?.notes?.some(Boolean) || summaryDetail?.draft);
+  const hasSummaryStatus = Boolean(summaryBusyText || summaryErrorText || canRetrySummary);
   const cardBodyVisible = (key, open) => {
     if (!hasPaper || !enabledCards.includes(key)) return false;
     const anchor = Object.keys(cardGroups).find((id) => cardGroups[id].members.includes(key)) ?? key;
+    if (suspendedFloatingCard.current === anchor) return false;
     const group = cardGroups[anchor];
     if (floatingCards[anchor]) {
       if (!ownsCardWindows || (comparison && !(compareContentPaper === paperId && (anchor === 'figure' || group?.members.includes('figure'))))) return false;
@@ -10999,29 +11907,40 @@ function Reader(props) {
   };
   const summaryText = cardBodyVisible('summary', analysisOpen.summary) ? summary : '';
   const summaryContent = React.useMemo(() => summaryText ? renderMarkdown(summaryText) : null, [summaryText]);
+  const partialSummary = summaryCheckpoint?.partial_report;
+  const partialText = cardBodyVisible('summary', analysisOpen.summary) && partialSummary?.text;
+  const partialContent = React.useMemo(() => partialText ? renderMarkdown(partialText) : null, [partialText]);
+  const summaryPreview = summaryBusy ? summaryProgress?.preview : '';
   const summaryPanel = h('div', { className: 'elr-col' },
-    hasSummaryCenter && h('div', { className: 'elr-card-center-status' },
-      h('div', {
-        className: 'elr-card-center-box' + (summaryErrorText && !summaryBusyText ? ' is-error' : ''),
+    hasSummaryStatus && h('div', { className: 'elr-summary-status' },
+      h('span', {
+        className: 'elr-card-center-msg',
         role: summaryErrorText && !summaryBusyText ? 'alert' : 'status',
-      },
-        summaryBusyText ? h('span', { className: 'elr-card-center-msg' }, summaryBusyText) : null,
-        summaryErrorText ? h('span', { className: 'elr-card-center-msg' }, summaryErrorText) : null,
-        summaryDetail?.draft && !summaryBusyText ? h('div', { className: 'elr-card-center-actions' },
-          h('button', {
-            className: 'elr-btn primary', type: 'button', disabled: summaryBusy || pdfTextBusy || !canAnalyze,
-            onClick: () => runWithAnalysisText(() => doSummary(true)),
-          }, t('summary.retrySynthesis'))
-        ) : null
-      )
+      }, summaryBusyText || summaryErrorText || t('summary.savedDraft')),
+      canRetrySummary && !summaryBusyText ? h('button', {
+        className: 'elr-btn primary', type: 'button', disabled: !canAnalyze,
+        onClick: () => runWithAnalysisText(() => doSummary(true)),
+      }, t('summary.retrySynthesis')) : null
     ),
-    h('div', { className: 'elr-out elr-analysis-output' + (summary ? ' elr-markdown' : ' elr-out-empty') },
-      summary ? summaryContent : (!hasSummaryCenter ? (analysisUnavailable || h(EmptyState, {
+    h('div', { className: 'elr-out elr-analysis-output elr-summary-output' + (summary || canRetrySummary ? ' elr-markdown' : ' elr-out-empty') },
+      summaryPreview ? h('div', { className: 'elr-summary-preview' }, summaryPreview) : summaryContent,
+      !summaryBusyText && partialContent ? h('details', { open: !summary },
+        h('summary', null, t('summary.partialDraft', { count: partialSummary.failedChunks })),
+        partialContent
+      ) : null,
+      !summaryBusyText && summaryCheckpoint?.notes?.some(Boolean) ? h('details', null,
+        h('summary', null, t('summary.savedDraft')),
+        ...summaryCheckpoint.notes.map((note, index) => note ? h('section', { key: index },
+          h('h4', null, t('summary.draftSection', { part: index + 1 })),
+          h('div', { className: 'elr-summary-preview' }, note)
+        ) : null)
+      ) : null,
+      !summary && !hasSummaryStatus ? (analysisUnavailable || h(EmptyState, {
         size: 'card',
         icon: 'document',
         title: '还没有论文总结',
         primaryAction: { label: '开始分析', disabled: summaryBusy || pdfTextBusy || !canAnalyze, onClick: () => runWithAnalysisText(doSummary) },
-      })) : null)
+      })) : null
     )
   );
 
@@ -11242,12 +12161,14 @@ function Reader(props) {
   const splitMarks = dock === 'bottom' && !floatingCards.marks;
   const markDetail = splitMarks ? listMarks.find((mark) => mark.id === markDetailId) || listMarks[0] : null;
   const markBadge = (mark) => {
-    const isNote = markKind(mark) === 'note';
+    const kind = markKind(mark);
     return h('span', {
       className: 'elr-mark-badge',
-      title: !isNote && mode === 'pdf' && !highlightAnchors(mark).length ? t('mark.reselect') : undefined,
-      style: isNote ? undefined : { '--elr-mark-swatch': HIGHLIGHT_COLORS[mark.color]?.dot || HIGHLIGHT_COLORS.yellow.dot },
-    }, t(isNote ? 'mark.badgeNote' : 'mark.badgeHl'));
+      title: kind === 'hl' && mode === 'pdf' && !highlightAnchors(mark).length ? t('mark.reselect') : undefined,
+      style: kind === 'note' ? undefined : {
+        '--elr-mark-swatch': kind === 'underline' ? UNDERLINE_COLOR : HIGHLIGHT_COLORS[mark.color]?.dot || HIGHLIGHT_COLORS.yellow.dot,
+      },
+    }, t({ note: 'mark.badgeNote', hl: 'mark.badgeHl', underline: 'mark.badgeUnderline' }[kind]));
   };
   const setNoteDraft = (id, text) => setInlineNoteDrafts((previous) => {
     const next = new Map(previous);
@@ -11293,14 +12214,14 @@ function Reader(props) {
     ));
   };
   const markControls = (mark) => {
-    const isNote = markKind(mark) === 'note';
+    const kind = markKind(mark);
     const action = (label, icon, onClick, extraClass = '') => h('button', {
       type: 'button', className: 'elr-card-control' + extraClass, title: t(label), 'aria-label': t(label), onClick,
     }, h('span', { className: icon, 'aria-hidden': true }));
     return [
       action('mark.locate', 'elr-mark-locate-icon', () => jumpToMark(mark)),
-      isNote && !inlineNoteDrafts.has(mark.id) ? action('mark.editNote', 'elr-mark-edit-icon', () => editMarkNote(mark)) : null,
-      action(isNote ? 'mark.removeNote' : 'mark.removeHl2', 'elr-trash-icon', () => {
+      kind === 'note' && !inlineNoteDrafts.has(mark.id) ? action('mark.editNote', 'elr-mark-edit-icon', () => editMarkNote(mark)) : null,
+      action({ note: 'mark.removeNote', hl: 'mark.removeHl2', underline: 'mark.removeUnderline' }[kind], 'elr-trash-icon', () => {
         if (inlineNoteDrafts.has(mark.id)) setNoteDraft(mark.id, undefined);
         removeMark(mark.id);
       }, ' elr-remove-control'),
@@ -11319,12 +12240,12 @@ function Reader(props) {
       h('blockquote', { className: 'elr-note-detail-source' }, markDetail.text)
     )
   ) : null;
-  const marksSection = h('div', { className: 'elr-marks' },
+  const marksSection = h('div', { className: 'elr-marks', 'data-marks-glass': glassEnabled !== false ? '' : undefined },
     cardHeader('marks', marksOpen),
     h('div', { className: 'elr-card-content elr-card-fold-content', inert: !marksOpen },
-      h('div', { className: 'elr-marks-filter', role: 'group', 'aria-label': t('mark.title') },
-        ['all', 'hl', 'note'].map((filter) => h('button', {
-          key: filter, type: 'button', className: 'elr-seg' + (markFilter === filter ? ' active' : ''),
+      h('div', { className: 'elr-marks-filter', 'data-active-tab': markFilter, role: 'group', 'aria-label': t('mark.title') },
+        MARK_FILTERS.map((filter) => h('button', {
+          key: filter, type: 'button', className: 'elr-seg',
           'aria-pressed': markFilter === filter, title: t('mark.filter.' + filter), onClick: () => changeMarkFilter(filter),
         }, t('mark.filter.' + filter)))
       ),
@@ -11651,8 +12572,7 @@ function Reader(props) {
     const savedBox = floatingCards[key];
     const { w: minWidth, h: minHeight } = floatingCardMinimum(key);
     const expandedBox = placeFunctionCard({ ...savedBox, w: Math.max(minWidth, savedBox.w), h: Math.max(minHeight, savedBox.h) }, true, floatingBounds, minHeight);
-    const box = open ? expandedBox : fitPopupBox({ ...savedBox, x: savedBox.x + (expandedBox.w - CARD_CAPSULE_WIDTH) / 2,
-      w: CARD_CAPSULE_WIDTH, h: CARD_CAPSULE_HEIGHT }, floatingBounds);
+    const box = open ? expandedBox : floatingCapsuleBox(savedBox, expandedBox.w, floatingBounds);
     const saveSize = (patch, edge) => setFloatingCards((previous) => {
       const saved = previous[key];
       if (!saved) return previous;
@@ -11671,8 +12591,12 @@ function Reader(props) {
       'aria-hidden': hiddenInCompare || undefined,
       inert: hiddenInCompare,
       style: { left: box.x, top: box.y, width: box.w, height: box.h, '--elr-card-font-adjust': cardFontAdjust },
-      onPointerDownCapture: () => setFrontCard(key),
-      onFocus: () => setFrontCard(key),
+      onPointerDownCapture: (event) => {
+        if (!open || event.altKey || !event.target.closest?.('.elr-card-drag-grip')) setFrontCard(key);
+      },
+      onFocus: (event) => {
+        if (!event.target.matches?.('.elr-card-drag-grip:not(:focus-visible)')) setFrontCard(key);
+      },
     }, renderCardContent(key), cardBeam(key), cardMergePrompt(key),
     open ? resizeHandles(saveSize, minWidth, minHeight, popupViewport, {
       edges: RESIZE_EDGES, cancelRef: cardGestureCancelRef, title: t('card.floatResize'),
@@ -11700,8 +12624,7 @@ function Reader(props) {
           }
         }
         const rippleStyle = ripple ? {
-          '--elr-ripple-x': (dock === 'bottom' ? ripple.shift : 0) + 'px',
-          '--elr-ripple-y': (dock === 'bottom' ? 0 : ripple.shift) + 'px',
+          '--elr-dock-ripple': dock === 'bottom' ? `${ripple.shift}px 0px` : `0px ${ripple.shift}px`,
           '--elr-ripple-delay': ripple.delay + 'ms',
         } : null;
         const combinedStyle = rippleStyle ? { ...baseStyle, ...rippleStyle } : (Object.keys(baseStyle).length ? baseStyle : undefined);
@@ -11766,7 +12689,7 @@ function Reader(props) {
       const direction = index < edge ? -1 : 1;
       const distance = index < edge ? edge - index - 1 : index - edge;
       const ripple = cardDrop?.lineLane !== undefined && cardDrop.row >= 0
-        ? { shift: direction * 8 * Math.pow(.7, distance), delay: 24 * distance } : null;
+        ? { shift: direction * 8 * Math.pow(.7, distance), delay: Math.min(64, 16 * distance) } : null;
       return h('div', { className: 'elr-dock-row' + (linked ? ' is-linked' : ''), key: display.wide ?? display[lane || 'left'] ?? display.right,
         'data-row': index, 'data-side-lane': lane,
         'data-drop-slot': isSideInsert ? cardDrop.slot : undefined,
@@ -11829,7 +12752,7 @@ function Reader(props) {
         const beforeLine = idx < cardDrop.gapIndex;
         const n = beforeLine ? (cardDrop.gapIndex - 1 - idx) : (idx - cardDrop.gapIndex);
         const dir = beforeLine ? -1 : 1;
-        ripple = { shift: Number((dir * 8 * Math.pow(0.7, n)).toFixed(2)), delay: 24 * n };
+        ripple = { shift: Number((dir * 8 * Math.pow(0.7, n)).toFixed(2)), delay: Math.min(64, 16 * n) };
       }
     }
     list.push(renderDockCard(key, column, ripple));
@@ -11840,6 +12763,7 @@ function Reader(props) {
       + (dockDragOver || cardDrop ? ' elr-card-dock-target' : ''),
   },
     h('div', { className: 'elr-col-head elr-card-head elr-workspace-head' },
+      h('div', { className: 'elr-workspace-frost', 'aria-hidden': true }),
       h('span', null, t('cards.title')),
       h('button', { type: 'button', className: 'elr-card-control', 'data-tour': 'dock', title: switchDockLabel, 'aria-label': switchDockLabel, onClick: () => setDock(otherDock) }, readerIcon(otherDock === 'right' ? 'dockRight' : 'dockBottom', 20, sideDock === 'left')),
       h('button', { type: 'button', className: 'elr-card-control', 'data-tour': 'font', title: '卡片字号', 'aria-label': '卡片字号',
@@ -12099,6 +13023,281 @@ function Reader(props) {
     event.stopPropagation();
   };
 
+  const startSavedMarkDrag = ({ mark, groups }, edge, event) => {
+    const source = containerRef.current;
+    const state = pdfStateRef.current;
+    if (!source || !state?.viewer.pdfDocument || event.button !== 0 || event.isPrimary === false || markDragCleanup.current) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const knob = event.currentTarget;
+    const mapping = knob.parentElement;
+    const pointer = event.pointerId;
+    const origin = { x: event.clientX, y: event.clientY };
+    try { knob.setPointerCapture(pointer); } catch (_) {}
+    dismissSelectionSurfaces();
+    window.getSelection()?.removeAllRanges();
+    const pageCache = new Map();
+    const layerRequests = new Map();
+    const temporaryLayers = new Map();
+    const originalPages = new Set(groups.map(({ page }) => page));
+    const kind = markKind(mark);
+    let latestPoint;
+    let ended = false;
+    const textReady = (page) => Boolean(page?.querySelector('.textLayer span:not(.markedContent)'));
+    const readyPage = (number) => {
+      const page = pageForMark(number);
+      if (textReady(page)) return page;
+      if (!page || layerRequests.has(number) || ended) return null;
+      const request = (async () => {
+        await state.textLayers.prioritize(number)?.catch(() => {});
+        if (ended || !page.isConnected || textReady(page)) return;
+        const document = state.viewer.pdfDocument;
+        const pageView = state.viewer.getPageView(number - 1);
+        if (!document || !pageView) return;
+        const pdfPage = pageView.pdfPage || await document.getPage(number);
+        if (ended || !page.isConnected || textReady(page)) return;
+        const node = page.ownerDocument.createElement('div');
+        node.className = 'textLayer elr-mark-geometry-layer';
+        node.setAttribute('aria-hidden', 'true');
+        const layer = new state.pdfjsLib.TextLayer({
+          container: node, viewport: pageView.viewport,
+          textContentSource: pdfPage.streamTextContent({ includeMarkedContent: true, disableNormalization: true }),
+        });
+        temporaryLayers.set(number, { layer, node });
+        await layer.render();
+        if (!ended && page.isConnected && !textReady(page)) page.appendChild(node);
+      })();
+      layerRequests.set(number, request);
+      void request.catch(() => {}).then(() => {
+        pageCache.delete(page);
+        if (!ended && latestPoint && textReady(page)) preview.push(latestPoint);
+      });
+      return null;
+    };
+    const endpointBox = (which) => {
+      const end = which === 'end';
+      const group = end ? groups.at(-1) : groups[0];
+      const page = pageForMark(group.page);
+      return page ? markBounds(group[which], highlightSurface(page, group.legacy).getBoundingClientRect()) : null;
+    };
+    const fixedEdge = edge === 'start' ? 'end' : 'start';
+    const fixedNumber = (fixedEdge === 'end' ? groups.at(-1) : groups[0]).page;
+    const getFixed = () => {
+      const end = fixedEdge === 'end';
+      const page = readyPage(fixedNumber);
+      const box = endpointBox(fixedEdge);
+      if (!page || !box) return null;
+      const x = end ? box.right : box.left;
+      const y = box.top + box.height / 2;
+      const inside = Math.min(3, box.width / 2);
+      const visible = pdfWordRangeAt(x + (end ? -inside : inside), y, source);
+      const word = visible?.toString().normalize('NFKC');
+      const quote = mark.text.normalize('NFKC').trim();
+      if (word && (end ? quote.endsWith(word) : quote.startsWith(word))) {
+        return { node: visible.startContainer, offset: end ? visible.endOffset : visible.startOffset, x, y };
+      }
+      const hit = nearestPdfCaret(x + (end ? -.5 : .5), y, source, { page, pageCache, snap: true });
+      return hit ? { ...hit, x, y } : null;
+    };
+    const moving = endpointBox(edge);
+    const dx = moving ? (edge === 'end' ? moving.right : moving.left) - origin.x : 0;
+    const dy = moving ? moving.top + moving.height / 2 - origin.y : 0;
+    const endSelection = startPdfSelectionGesture(source);
+    let fixed;
+    const invalidate = () => { pageCache.clear(); fixed = null; };
+    source.addEventListener('scroll', invalidate, { passive: true });
+    source.focus({ preventScroll: true });
+    const previews = new Map();
+    const inkPreviews = new Map();
+    const ink = HIGHLIGHT_COLORS[mark.color]?.ink || HIGHLIGHT_COLORS.yellow.ink;
+    const paintOriginalPages = () => {
+      for (const number of originalPages) {
+        const node = pageForMark(number);
+        if (node) applyHighlightsRef.current(node, true);
+      }
+    };
+    const repaintInk = (previewGroups) => {
+      if (!editingMark.current) {
+        editingMark.current = { id: mark.id, pages: originalPages };
+        paintOriginalPages();
+      }
+      const retained = new Set();
+      for (const { page, lines } of previewGroups) {
+        const pageNode = pageForMark(page);
+        const wrapper = pageNode && highlightSurface(pageNode);
+        if (!wrapper) continue;
+        const box = wrapper.getBoundingClientRect();
+        if (!box.width || !box.height) continue;
+        retained.add(page);
+        const previous = inkPreviews.get(page);
+        if (previous?.canvas.parentNode === wrapper && previous.width === box.width && previous.height === box.height
+          && previous.lines.length === lines.length && lines.every(({ x, y, w, h }, index) => {
+            const last = previous.lines[index];
+            return x === last.x && y === last.y && w === last.w && h === last.h;
+          })) continue;
+        const rects = lines.map((line) => markBounds(line, box));
+        const hits = kind === 'hl' ? rects.map((rect) => ({ rect, ink })) : [];
+        const canvas = paintPageHighlights(wrapper, box, hits, [], kind === 'underline' ? rects : [],
+          previous?.canvas, 'elr-live-mark-ink');
+        if (canvas) inkPreviews.set(page, { canvas, lines, width: box.width, height: box.height });
+      }
+      for (const [page, { canvas }] of inkPreviews) {
+        if (!retained.has(page)) {
+          canvas.remove();
+          inkPreviews.delete(page);
+        }
+      }
+    };
+    const updatePreview = (groups) => {
+      const active = new Set();
+      for (const { page, lines } of groups) {
+        const pageNode = pageForMark(page);
+        const wrapper = pageNode && highlightSurface(pageNode);
+        if (!wrapper) continue;
+        active.add(page);
+        const node = previews.get(page) || document.createElement('div');
+        const box = markFrame(lines);
+        node.className = 'elr-saved-mark-preview';
+        Object.assign(node.style, {
+          left: box.x * 100 + '%', top: box.y * 100 + '%', width: box.w * 100 + '%', height: box.h * 100 + '%',
+        });
+        if (node.parentNode !== wrapper) wrapper.appendChild(node);
+        previews.set(page, node);
+      }
+      for (const [page, node] of previews) {
+        if (active.has(page)) continue;
+        node.remove();
+        previews.delete(page);
+      }
+      mapping.classList.toggle('is-adjusting-mark', active.size > 0);
+    };
+    let draft;
+    const rangeAt = (point) => {
+      if (!fixed?.node.isConnected) fixed = getFixed();
+      if (!fixed) return [];
+      const x = point.clientX + dx;
+      const y = point.clientY + dy;
+      const exact = document.elementsFromPoint(x, y).map((element) => element.closest('.page[data-page-number]'))
+        .find((page) => page && source.contains(page));
+      const page = exact || nearbyPdfPages(state.viewer).map(pageForMark).filter(Boolean)
+        .map((node) => {
+          const bounds = node.getBoundingClientRect();
+          const dx = Math.max(bounds.left - x, x - bounds.right, 0);
+          const dy = Math.max(bounds.top - y, y - bounds.bottom, 0);
+          return { node, delta: dx + dy * 2 };
+        }).sort((a, b) => a.delta - b.delta)[0]?.node;
+      if (!page || !readyPage(Number(page.dataset.pageNumber))) return [];
+      const caret = nearestPdfCaret(x, y, source, { page, pageCache, snap: true });
+      if (!caret) return [];
+      if (caret.node === fixed.node) {
+        const range = makeOrderedRange(fixed.node, fixed.offset, caret.node, caret.offset);
+        return range && !range.collapsed ? [range] : [];
+      }
+      const fixedPage = fixed.node.parentElement?.closest('.page[data-page-number]');
+      const movingPage = caret.node.parentElement?.closest('.page[data-page-number]');
+      if (fixedPage && fixedPage === movingPage && Math.abs(y - fixed.y) < 4 && Math.abs(x - fixed.x) >= 1) {
+        return pdfRangesInBox(fixedPage, new DOMRect(Math.min(fixed.x, x), fixed.y - 1, Math.abs(x - fixed.x), 2), pageCache, fixed.node);
+      }
+      const range = makeOrderedRange(fixed.node, fixed.offset, caret.node, caret.offset);
+      return range && !range.collapsed ? [range] : [];
+    };
+    const preview = frameWriter((point) => {
+      const ranges = rangeAt(point);
+      if (!ranges.length) return;
+      const byPage = new Map();
+      for (const range of ranges) {
+        for (const { page, rects } of captureCachedSelectionAnchors(range, pageCache, source)) {
+          if (!byPage.has(page)) byPage.set(page, []);
+          byPage.get(page).push(...rects);
+        }
+      }
+      const anchors = Array.from(byPage, ([page, rects]) => ({ page, rects }));
+      if (!anchors.length) return;
+      const first = Number(ranges[0].startContainer.parentElement?.closest('.page')?.dataset.pageNumber);
+      const last = Number(ranges.at(-1).endContainer.parentElement?.closest('.page')?.dataset.pageNumber);
+      if (anchors.length !== last - first + 1) {
+        for (let page = first; page <= last; page++) readyPage(page);
+        return;
+      }
+      draft = ranges;
+      const next = markAnchorGroups({ anchors });
+      updatePreview(next);
+      repaintInk(next);
+    });
+    const onMove = (point) => {
+      if (point.pointerId !== pointer || Math.hypot(point.clientX - origin.x, point.clientY - origin.y) < 2) return;
+      latestPoint = point;
+      knob.style.translate = `${point.clientX - origin.x}px ${point.clientY - origin.y}px`;
+      preview.push(point);
+    };
+    const finish = (point, commit = false) => {
+      if (ended || (point?.pointerId != null && point.pointerId !== pointer)) return;
+      const moved = commit && Math.hypot(point.clientX - origin.x, point.clientY - origin.y) >= 2;
+      if (moved) {
+        preview.push(point);
+        preview.flush();
+      }
+      ended = true;
+      preview.cancel();
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', finish, true);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', finish);
+      knob.removeEventListener('lostpointercapture', finish);
+      if (knob.hasPointerCapture?.(pointer)) knob.releasePointerCapture(pointer);
+      source.removeEventListener('scroll', invalidate);
+      markDragCleanup.current = null;
+      updatePreview([]);
+      knob.style.removeProperty('translate');
+      try {
+        if (!commit || !marksRef.current.includes(mark)) return;
+        if (!moved) { selectSavedMarks([mark.id]); return; }
+        if (!draft) {
+          if (!fixed) notify(t('mark.adjustUnavailable'), 'warn');
+          return;
+        }
+        const anchors = captureHighlightAnchors(source, draft);
+        const previous = highlightAnchors(mark);
+        if (!anchors.length || sameSavedInk(mark, kind, anchors)) return;
+        const value = draft.length === 1 ? rangeToPdfText(draft[0])
+          : cleanSelectionText(draft.map((range) => range.toString()).join(' '));
+        if (!value.trim() || value.length > MAX_SELECTION) return;
+        editingMark.current = null;
+        writeMarks(marksRef.current.flatMap((entry) => {
+          if (entry === mark) return [{ ...mark, text: value, anchors, rects: undefined, page: undefined }];
+          return sameSavedInk(entry, kind, previous) || sameSavedInk(entry, kind, anchors) ? [] : [entry];
+        }));
+      } finally {
+        if (editingMark.current) {
+          editingMark.current = null;
+          paintOriginalPages();
+        }
+        for (const { canvas } of inkPreviews.values()) canvas.remove();
+        for (const { layer, node } of temporaryLayers.values()) {
+          if (!node.isConnected) layer.cancel();
+          else node.remove();
+        }
+        endSelection();
+      }
+    };
+    const onUp = (point) => finish(point, true);
+    const onKey = (key) => {
+      if (key.key !== 'Escape') return;
+      key.preventDefault();
+      key.stopPropagation();
+      finish();
+    };
+    markDragCleanup.current = () => finish();
+    knob.addEventListener('lostpointercapture', finish);
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', finish, true);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', finish);
+    readyPage(fixedNumber);
+  };
+
   const startSelectionHandleDrag = (which, event) => {
     const tools = selectionToolsRef.current;
     const baseRange = tools?.range;
@@ -12215,6 +13414,9 @@ function Reader(props) {
         onClick: () => finishMark(() => addHighlight(text, color, anchors)),
       }, h('span', { 'aria-hidden': true }))),
       h('span', { className: 'elr-selection-divider', 'aria-hidden': true }),
+      actionButton('underline', t('mark.badgeUnderline'), () => finishMark(() => addUnderline(text, anchors)), {
+        className: 'elr-selection-underline', disabled: !anchors?.length,
+      }),
       actionButton('note', t('mark.badgeNote'), (event) => {
         const trigger = { rect: event.currentTarget.getBoundingClientRect(), keyboard: !event.detail };
         if (noteBubbleRef.current && (noteBubbleRef.current.sourceRange === selectionTools.range || noteBubbleRef.current.anchorRange === selectionTools.range)) {
@@ -12470,6 +13672,7 @@ function Reader(props) {
   // the other, and the same sentence may legitimately show both groups.
   const menuHasHl = Boolean(menu && menu.markId);
   const menuHasNote = Boolean(menu && menu.noteId);
+  const menuHasUnderline = Boolean(menu && menu.underlineId);
   const noteTarget = menuHasNote
     ? ((marksRef.current || []).find((m) => m.id === menu.noteId) || null)
     : null;
@@ -12505,6 +13708,12 @@ function Reader(props) {
             onClick: () => { removeHighlight(menu.markId); setMenu(null); },
           }, t('mark.removeHl'))
         : null,
+      !menu.figure && menuHasUnderline
+        ? h('button', {
+            className: 'elr-menu-item',
+            onClick: () => { removeMark(menu.underlineId); setMenu(null); },
+          }, t('mark.removeUnderline'))
+        : null,
       !menu.figure && menuHasNote
         ? h('button', {
             className: 'elr-menu-item',
@@ -12526,11 +13735,14 @@ function Reader(props) {
             },
           }, t('mark.clearNote'))
         : null,
-      !menu.figure && (menuHasHl || menuHasNote) ? h('div', { className: 'elr-menu-sep' }) : null,
+      !menu.figure && (menuHasHl || menuHasNote || menuHasUnderline) ? h('div', { className: 'elr-menu-sep' }) : null,
       // The two add actions are always offered; each one creates or re-opens
       // its OWN record kind and never touches the other.
       !menu.figure && !menuHasHl && menu.anchors?.length
         ? h('button', { className: 'elr-menu-item', onClick: () => addHighlight(menu.text, undefined, menu.anchors) }, t('mark.add'))
+        : null,
+      !menu.figure && !menuHasUnderline && menu.anchors?.length
+        ? h('button', { className: 'elr-menu-item', onClick: () => addUnderline(menu.text, menu.anchors) }, t('mark.badgeUnderline'))
         : null,
       !menu.figure && menuHasNote
         ? null
@@ -12651,7 +13863,7 @@ function Reader(props) {
     floatingHost
   ) : null;
 
-  const ghostNode = ghost ? createPortal(
+  const ghostNode = ghost && !ghost.layerOnly ? createPortal(
     h('div', {
       ref: cardGhostRef,
       className: 'elr-drag-ghost' + (ghost.vertical ? ' is-vertical' : '') + toneCls,
@@ -12820,6 +14032,9 @@ const dictionaries = {
     'summary.notesOnly': 'Showing available notes because synthesis failed',
     'summary.fullPass': 'Full text in one call', 'summary.sectionPass': 'Analyzed in sections',
     'summary.retrySynthesis': 'Retry synthesis', 'summary.synthesizing': 'Synthesizing saved notes…',
+    'summary.savedDraft': 'Saved section notes', 'summary.draftSection': 'Section {part}',
+    'summary.partialDraft': 'Partial report · {count} sections missing',
+    'summary.timedOut': 'Analysis timed out. You can retry from the saved section notes when available.',
     'summary.synthesisError': 'Synthesis error: {error}',
     'summary.run': 'Analyze paper', 'summary.running': 'Analyzing innovations and technical approach…',
     'summary.rerun': 'Re-analyze',
@@ -12838,7 +14053,7 @@ const dictionaries = {
     'recent.remove': 'Remove', 'recent.opened': 'Opened from recent list.',
     'recent.loading': 'Opening the saved PDF…',
     'spread.on': 'Two pages', 'spread.off': 'One page',
-    'spread.one': '1 page', 'spread.two': '2 pages', 'spread.three': '3 pages',
+    'spread.one': '1 page', 'spread.two': '2 pages',
     'spread.label': 'Pages per row',
     // (v20 #3) Zoom percentage control.
     'zoom.label': 'Zoom', 'zoom.input': 'Zoom percentage (25–600) — pick a preset or type any value',
@@ -12858,10 +14073,14 @@ const dictionaries = {
     minimize: 'Minimize', expand: 'Expand', reanalyze: 'Re-analyze',
     'mark.add': 'Highlight', 'mark.note': 'Add note', 'mark.title': 'Highlights & notes',
     'mark.empty': 'Select text to add a highlight or note.',
-    'mark.filter.all': 'All', 'mark.filter.hl': 'Highlights', 'mark.filter.note': 'Notes',
+    'mark.filter.all': 'All', 'mark.filter.hl': 'Highlights', 'mark.filter.note': 'Notes', 'mark.filter.underline': 'Underlines',
     'mark.filterEmpty': 'Nothing in this filter yet.',
     'mark.notePlaceholder': 'Write a note…', 'mark.remove': 'Remove',
     'mark.badgeHl': 'Highlight', 'mark.badgeNote': 'Note',
+    'mark.badgeUnderline': 'Red underline', 'mark.removeUnderline': 'Remove underline', 'mark.delete': 'Delete',
+    'mark.underlineSaved': 'Underline saved.',
+    'mark.handle.start': 'Adjust mark start', 'mark.handle.end': 'Adjust mark end',
+    'mark.adjustUnavailable': 'The marked text is still loading. Open its pages and try again.',
     'mark.removeHl2': 'Remove highlight', 'mark.removeNote': 'Delete note',
     'mark.locate': 'Jump to this passage', 'mark.locateFailed': 'This passage is not on the current pages — open the PDF first, then try again.',
     'mark.saved': 'Highlight saved.',
@@ -13003,6 +14222,9 @@ const dictionaries = {
     'summary.notesOnly': '综合分析失败，已保留成功的分段笔记',
     'summary.fullPass': '一次全文分析', 'summary.sectionPass': '按章节分段分析',
     'summary.retrySynthesis': '仅重试汇总', 'summary.synthesizing': '正在汇总已保存的笔记…',
+    'summary.savedDraft': '已保存的分段笔记', 'summary.draftSection': '第 {part} 段',
+    'summary.partialDraft': '部分分析报告 · 缺少 {count} 段',
+    'summary.timedOut': '论文分析超时。有已保存的分段笔记时，可直接重试汇总。',
     'summary.synthesisError': '汇总失败原因：{error}',
     'summary.run': '分析论文', 'summary.running': '正在总结创新点与技术方案…',
     'summary.rerun': '重新分析',
@@ -13021,7 +14243,7 @@ const dictionaries = {
     'recent.remove': '移除', 'recent.opened': '已从近期阅读打开。',
     'recent.loading': '正在打开已保存的 PDF…',
     'spread.on': '双栏', 'spread.off': '单栏',
-    'spread.one': '单页', 'spread.two': '双页', 'spread.three': '三页',
+    'spread.one': '单页', 'spread.two': '双页',
     'spread.label': '每行页数',
     'zoom.label': '缩放比例', 'zoom.input': '缩放百分比（25–600）——可选常用值或直接输入',
     'popup.on': '内联翻译：开', 'popup.off': '内联翻译：关',
@@ -13040,10 +14262,14 @@ const dictionaries = {
     minimize: '最小化', expand: '展开', reanalyze: '重新分析',
     'mark.add': '高亮', 'mark.note': '批注', 'mark.title': '高亮与批注',
     'mark.empty': '选中文本后可添加高亮或批注。',
-    'mark.filter.all': '全部', 'mark.filter.hl': '高亮', 'mark.filter.note': '批注',
+    'mark.filter.all': '全部', 'mark.filter.hl': '高亮', 'mark.filter.note': '批注', 'mark.filter.underline': '下划线',
     'mark.filterEmpty': '当前筛选下没有记录。',
     'mark.notePlaceholder': '写批注…', 'mark.remove': '移除',
     'mark.badgeHl': '高亮', 'mark.badgeNote': '批注',
+    'mark.badgeUnderline': '红色下划线', 'mark.removeUnderline': '移除下划线', 'mark.delete': '删除',
+    'mark.underlineSaved': '已保存下划线。',
+    'mark.handle.start': '调整标记起点', 'mark.handle.end': '调整标记终点',
+    'mark.adjustUnavailable': '标记所在页的文字层尚未就绪，请打开对应页面后再试。',
     'mark.removeHl2': '移除高亮', 'mark.removeNote': '删除批注',
     'mark.locate': '跳转到该段落', 'mark.locateFailed': '在当前页面中找不到该段落——请先打开 PDF 再试。',
     'mark.saved': '已保存高亮。',

@@ -1014,6 +1014,29 @@ impl Library {
         Ok(())
     }
 
+    pub fn summary_draft(&self, paper: &str) -> Result<Value, String> {
+        let payload: Option<String> = self.connection()?.query_row(
+            "SELECT payload FROM research WHERE paper = ?1 AND kind = 'summary-draft' AND id = ''",
+            [paper],
+            |row| row.get(0),
+        ).optional().map_err(|_| "无法读取论文分析草稿。")?;
+        Ok(payload.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null))
+    }
+
+    pub fn finish_summary(&self, paper: &str, value: &Value) -> Result<(), String> {
+        let payload = serde_json::to_string(value).map_err(|_| "无法编码论文分析。")?;
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(|_| "无法保存论文分析。")?;
+        tx.execute(
+            "INSERT INTO research VALUES (?1, 'summary', '', ?2, ?3)
+             ON CONFLICT(paper,kind,id) DO UPDATE SET payload=excluded.payload, touched=excluded.touched",
+            params![paper, payload, now_ms()],
+        ).map_err(|_| "无法保存论文分析。")?;
+        tx.execute("DELETE FROM research WHERE paper = ?1 AND kind = 'summary-draft'", [paper])
+            .map_err(|_| "无法清理论文分析草稿。")?;
+        tx.commit().map_err(|_| "无法保存论文分析。".into())
+    }
+
     pub fn remove_figure(&self, paper: &str, figure_id: &str) -> Result<Value, String> {
         self.paper(paper)?;
         self.connection()?

@@ -89,7 +89,7 @@ function ChatGPTDetails({ account, pending, problem, onLogin, onCancel, onSelect
         : account?.connected ? <>
           <button className="primary" type="button" disabled={Boolean(pending)} onClick={onRefresh}>刷新模型</button>
           <button type="button" disabled={Boolean(pending)} onClick={() => onLogin(account.active)}>重新授权</button>
-          <button type="button" disabled={Boolean(pending)} onClick={onSignOut}>断开连接</button>
+          <button type="button" className="is-destructive" disabled={Boolean(pending)} onClick={onSignOut}>断开连接</button>
         </> : <button className="primary" type="button" disabled={!account || Boolean(pending)} onClick={() => onLogin(account.active || undefined)}>
           {current ? '允许使用订阅' : '连接 ChatGPT'}
         </button>}
@@ -202,7 +202,7 @@ function KimiCodeDetails({ connection, onUpdate, onRefresh, api = window.reader 
             </button>
             : <button className="primary" type="button" disabled={Boolean(pending)}
               onClick={() => changeConnection(() => onRefresh('kimi-code'))}>刷新模型</button>}
-          {connection?.connected && <button type="button" disabled={Boolean(pending)}
+          {connection?.connected && <button type="button" className="is-destructive" disabled={Boolean(pending)}
             onClick={() => changeConnection(() => onUpdate('kimi-code', { disconnect: true }))}>断开连接</button>}
         </>}
       <a href="https://www.kimi.com/code/docs/kimi-code-cli/guides/getting-started.html">Kimi Code CLI 安装指南 ↗</a>
@@ -255,7 +255,7 @@ function ProviderDetails({ provider, connection, onUpdate, onRefresh }) {
       <button className="primary" type="button" disabled={pending || !connection}
         onClick={() => run(() => connected ? onRefresh(provider) : onUpdate(provider, {}))}>{connected ? '刷新模型' : '检测 CodeBuddy CLI 账号'}</button>
       <a href="https://www.codebuddy.cn/docs/cli/quickstart">CodeBuddy CLI 登录指南 ↗</a>
-      {connected && <button type="button" disabled={pending} onClick={() => run(() => onUpdate(provider, { disconnect: true }))}>断开连接</button>}
+      {connected && <button type="button" className="is-destructive" disabled={pending} onClick={() => run(() => onUpdate(provider, { disconnect: true }))}>断开连接</button>}
     </div> : editingKey ? <>
       {provider === 'claude' && <p className="connection-detail-intro">
         <a href={claudeKeysUrl}>在 Claude Console 创建 API Key ↗</a>
@@ -301,7 +301,7 @@ function ProviderDetails({ provider, connection, onUpdate, onRefresh }) {
         setProblem('');
         setEditing(true);
       }}>{modelField || custom ? '修改 API 配置' : '更换密钥'}</button>
-      <button type="button" disabled={pending} onClick={() => run(() => onUpdate(provider, { disconnect: true }), true)}>断开连接</button>
+      <button type="button" className="is-destructive" disabled={pending} onClick={() => run(() => onUpdate(provider, { disconnect: true }), true)}>断开连接</button>
       {provider === 'claude' && <a href="https://platform.claude.com/usage">查看控制台用量 ↗</a>}
       {modelField && <a href={doubao ? arkKeysUrl : glmKeysUrl}>{doubao ? '火山方舟' : '智谱开放平台'} ↗</a>}
       </div>

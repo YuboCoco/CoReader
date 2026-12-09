@@ -1,0 +1,129 @@
+name: Verify CoReader Rust 0.2.8
+
+on:
+  push:
+    branches: [codex/verify-v0.2.8]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+  ONNXRUNTIME_NODE_INSTALL: skip
+  COREADER_APP_VERSION: '0.2.8'
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: rustup default 1.94.1
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always --no-audit --no-fund
+      - run: npm run build
+      - run: node --test --test-concurrency=1
+      - run: npm run build:tauri-preview
+      - run: npm run prepare:pdfium
+      - run: npm run prepare:layout:win
+      - run: ./scripts/prepare-haidass-win.ps1 -RuntimeOnly
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo build --release --locked --manifest-path crates/coreader-pdf/Cargo.toml
+      - name: Build and run isolated Windows package acceptance
+        shell: pwsh
+        run: |
+          rustc --edition=2021 --test scripts/rust-installer-stub/main.rs -o src-tauri/target/sfx-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./src-tauri/target/sfx-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --edition=2021 -C opt-level=3 scripts/rust-installer-stub/main.rs -o src-tauri/target/sfx-stub.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:COREADER_RUST_APP_EXE_A = Join-Path $PWD 'src-tauri/target/release/coreader-tauri-preview.exe'
+          $env:COREADER_PDFIUM_WORKER_EXE = Join-Path $PWD 'crates/coreader-pdf/target/release/coreader-pdf-worker.exe'
+          $env:COREADER_RUST_OUT = Join-Path $PWD 'release/verified'
+          $env:COREADER_RUST_TRANSITION_VERSION = $env:COREADER_APP_VERSION
+          $env:COREADER_RUST_PORTABLE = '1'
+          node scripts/package-rust-test-win.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:COREADER_RUST_PREVIOUS_SETUP = Join-Path $env:RUNNER_TEMP 'CoReader-0.2.7-Setup-win-x64.exe'
+          curl.exe --fail --location --retry 3 --output $env:COREADER_RUST_PREVIOUS_SETUP https://github.com/YuboCoco/CoReader/releases/download/v0.2.7/CoReader-0.2.7-Setup-win-x64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -Algorithm SHA256 $env:COREADER_RUST_PREVIOUS_SETUP).Hash -ne 'c998c59a947e9b4c90a21ce9cea510a8ae55bfd85415690356d427b20a4c13de') { throw 'Unexpected v0.2.7 installer SHA-256' }
+          $env:COREADER_RUST_PREVIOUS_VERSION = '0.2.7'
+          node scripts/verify-rust-packages.mjs
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-windows-x64
+          path: |
+            release/verified/CoReader-0.2.8-Setup-win-x64.exe
+            release/verified/CoReader-0.2.8-win-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: rustup default 1.94.1
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always --no-audit --no-fund
+      - run: npm run build:tauri-preview
+      - run: node scripts/prepare-translation-mac.mjs ${{ matrix.arch }} --runtime-only
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.3'
+      - run: node scripts/package-rust-mac.mjs
+      - run: node scripts/verify-rust-packages.mjs
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-macos-${{ matrix.arch }}
+          path: release/CoReader-0.2.8-mac-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          compression-level: 0
+  checksums:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rust-*
+          path: packages
+          merge-multiple: true
+      - name: Compute SHA-256 after all package checks pass
+        shell: bash
+        working-directory: packages
+        run: |
+          set -euo pipefail
+          files=(
+            CoReader-0.2.8-Setup-win-x64.exe
+            CoReader-0.2.8-win-x64.zip
+            CoReader-0.2.8-mac-arm64.zip
+            CoReader-0.2.8-mac-x64.zip
+          )
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-v0.2.8-checksums
+          path: packages/SHA256SUMS.txt
+          if-no-files-found: error

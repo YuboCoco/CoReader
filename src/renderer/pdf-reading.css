@@ -80,6 +80,7 @@ html:root .elr-reader-cluster .elr-reader-control {
 }
 html:root .elr-reader-cluster .elr-reader-control:where(:enabled):hover {
   background: var(--elr-capsule-hover); box-shadow: var(--elr-capsule-rim);
+  transition-duration: 0s;
 }
 html:root .elr-reader-cluster .elr-reader-control:enabled:active,
 html:root .elr-reader-cluster > .elr-btn[aria-pressed="true"],
@@ -264,6 +265,17 @@ html:root .elr-reader-cluster .elr-zoom-caret { padding-inline: 5px; border-radi
 .elr-reading-tools :is(.elr-reading-round, .elr-find-toggle) {
   transition: scale var(--duration-feedback) var(--ease-out), color var(--duration-feedback) var(--ease-out),
     box-shadow var(--duration-feedback) var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .elr-reading-tools :is(.elr-reading-round, .elr-find-toggle):hover:not(:active, [aria-expanded="true"]) {
+    color: var(--dsw-alias-brand-primary);
+    box-shadow: var(--elr-frosted-rim), inset 0 0 0 28px color-mix(in srgb, currentColor 10%, transparent);
+    transition-duration: 0s;
+  }
+  html:root .elr-reading-tools .elr-reading-round[data-elr-liquid]:hover:not(:active, [aria-expanded="true"]) {
+    color: var(--dsw-alias-brand-primary);
+    box-shadow: var(--elr-liquid-shadow), inset 0 0 0 28px color-mix(in srgb, currentColor 10%, transparent);
+  }
 }
 .elr-reading-tools :is(.elr-reading-round, .elr-find-toggle) svg {
   display: block; width: 21px; height: 21px; pointer-events: none;
@@ -626,6 +638,7 @@ html:root .elr-reader-cluster .elr-zoom-caret { padding-inline: 5px; border-radi
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent);
   animation: elr-reading-mark-in var(--duration-reduced) var(--ease-out);
 }
+.elr-pdf-media-layer { inset: auto; overflow: clip; }
 .elr-pdf-media-layer > span {
   background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent);
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--dsw-alias-brand-primary) 80%, transparent);
@@ -725,10 +738,20 @@ html:root .elr-reader-cluster .elr-zoom-caret { padding-inline: 5px; border-radi
   user-select: text;
   -webkit-user-select: text;
 }
-.elr-pdf-container .textLayer ::selection,
+.elr-view:not(.elr-pan-on) .elr-pdf-container:not(.elr-picking-figure),
+.elr-view:not(.elr-pan-on) .elr-pdf-container:not(.elr-picking-figure) .textLayer,
+.elr-view:not(.elr-pan-on) .elr-pdf-container:not(.elr-picking-figure) .elr-pdf-space-hover {
+  cursor: var(--elr-cur-default, default);
+}
+.elr-view:not(.elr-pan-on) .elr-pdf-container:not(.elr-picking-figure) .textLayer span:not(.markedContent, .elr-pdf-space-hover) {
+  cursor: var(--elr-cur-text, text);
+}
 .elr-pdf-container .textLayer span::selection {
+  background-color: color-mix(in srgb, AccentColor 42%, transparent);
+  color: transparent;
+}
+.elr-pdf-container.has-selection-overlay .textLayer span::selection {
   background-color: transparent !important;
-  color: transparent !important;
 }
 .elr-selection-overlay {
   position: absolute;
@@ -773,6 +796,73 @@ html:root .elr-reader-cluster .elr-zoom-caret { padding-inline: 5px; border-radi
 }
 .elr-selection-handle.is-start::after { top: -8px; }
 .elr-selection-handle.is-end::after { bottom: -8px; }
+.elr-saved-mark-layer, .elr-saved-mark-coordinates {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.elr-saved-mark-layer {
+  z-index: 6;
+  --elr-mark-outline: light-dark(#327db6, #76bfff);
+}
+.elr-saved-mark-frame {
+  position: absolute;
+  outline: 1px solid var(--elr-mark-outline);
+  outline-offset: 2px;
+}
+.elr-saved-mark-preview {
+  position: absolute;
+  z-index: 5;
+  outline: 1px solid light-dark(#327db6, #76bfff);
+  outline-offset: 2px;
+  pointer-events: none;
+}
+.elr-saved-mark-coordinates.is-adjusting-mark .elr-saved-mark-frame,
+.elr-saved-mark-coordinates.is-adjusting-mark .elr-saved-mark-actions { visibility: hidden; }
+.elr-saved-mark-handle {
+  position: absolute;
+  z-index: 3;
+  min-height: 10px;
+  color: var(--elr-mark-outline);
+  background: currentColor;
+}
+.elr-saved-mark-handle::before { inset-inline: -11px; }
+.elr-saved-mark-handle.is-start::before { inset-block-start: -13px; }
+.elr-saved-mark-handle.is-end::before { inset-block-end: -13px; }
+.elr-mark-geometry-layer { pointer-events: none; visibility: hidden; }
+.elr-saved-mark-actions {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  gap: 4px;
+  margin-top: 10px;
+  padding: 3px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 9px;
+  background: var(--dsw-alias-bg-overlay);
+  box-shadow: 0 4px 12px rgb(0 0 0 / .16);
+  pointer-events: auto;
+}
+.elr-saved-mark-actions button {
+  padding: 4px 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: 600 12px/1.25 var(--dsw-font-body, system-ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.elr-saved-mark-actions button:hover { background: var(--dsw-alias-bg-layer-2); }
+.elr-pdf-marquee {
+  position: fixed;
+  z-index: 122;
+  box-sizing: border-box;
+  border: 1px solid #4e9ad5;
+  background: rgb(78 154 213 / .13);
+  pointer-events: none;
+}
+.elr-selection-tools button.elr-selection-underline { color: light-dark(#ae2626, #ff8b86); }
 .elr-paragraph { position: relative; }
 .elr-paragraph-error-slot:empty { display: none; }
 .elr-paragraph-error-slot { position: absolute; inset-inline-end: 6px; inset-block-start: 100%; z-index: 2; max-inline-size: min(32em, 95%); max-block-size: 3em; overflow: auto; padding: 3px 5px; border-radius: 5px; background: var(--dsw-alias-bg-overlay); }

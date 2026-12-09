@@ -5,6 +5,13 @@ export const HIGHLIGHT_COLORS = {
   red: { dot: '#e57670', ink: 'rgba(255, 141, 139, .76)' },
 };
 
+export const UNDERLINE_COLOR = '#dc3838';
+
+export function pdfMarkKind(mark) {
+  if (mark?.kind === 'underline' || mark?.kind === 'hl' || mark?.kind === 'note') return mark.kind;
+  return String(mark?.note || '').trim() ? 'note' : 'hl';
+}
+
 export function highlightAnchors(mark) {
   if (mark.anchors?.length) return mark.anchors;
   return mark.page && mark.rects?.length ? [{ page: mark.page, rects: mark.rects, legacy: true }] : [];
@@ -22,6 +29,27 @@ export function normalizedRect(rect, bounds) {
   if (right <= left || bottom <= top) return null;
   return { x: (left - bounds.left) / bounds.width, y: (top - bounds.top) / bounds.height,
     w: (right - left) / bounds.width, h: (bottom - top) / bounds.height };
+}
+
+export function markAnchorGroups(mark) {
+  return highlightAnchors(mark).flatMap(({ page, legacy, rects }) => {
+    const lines = mergeSelectionLineRects(rects);
+    if (!lines.length) return [];
+    const ordered = rects.filter((rect) => rect && Number.isFinite(rect.x) && Number.isFinite(rect.y) && rect.w > 0 && rect.h > 0);
+    return [{ page, legacy, lines, start: ordered[0], end: ordered.at(-1) }];
+  }).sort((a, b) => a.page - b.page);
+}
+
+export function markFrame(lines) {
+  const x = Math.min(...lines.map((line) => line.x));
+  const y = Math.min(...lines.map((line) => line.y));
+  const right = Math.max(...lines.map((line) => line.x + line.w));
+  const bottom = Math.max(...lines.map((line) => line.y + line.h));
+  return { x, y, w: right - x, h: bottom - y };
+}
+
+export function overlapsPdfRect(a, b) {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
 
 export function mergeSelectionLineRects(rects) {

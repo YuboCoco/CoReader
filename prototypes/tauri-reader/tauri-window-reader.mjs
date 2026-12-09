@@ -133,6 +133,8 @@ export async function installTauriReader() {
     readerData: (id) => api.cardCall('reader-data-get', { id }),
     saveReaderData: (id, kind, data) => api.cardCall('reader-data-save', { id, kind, data }),
     readerRequest: (path, body) => services.request(path.replace(/^\//, ''), body),
+    readerRequestWithProgress: (path, body, signal, progress) =>
+      services.request(path.replace(/^\//, ''), body, signal, progress),
     parallelLayout: (pixels) => services.parallel.layout(pixels),
     parallelPage: (paper, page) => api.parallel.page(paper, page),
     saveParallelBlock: (paper, page, entry) => services.parallel.save(paper, page, entry),
@@ -178,7 +180,13 @@ export async function installTauriReader() {
     appVersion: async () => info.version || '0.2.4',
     softwareRendering: async () => false,
     onSoftwareRendering: noopSubscribe,
-    checkForUpdate: (force = false) => api.checkForUpdate(Boolean(force)),
+    async checkForUpdate(force = false) {
+      const result = await api.checkForUpdate(Boolean(force));
+      if (result?.reason === 'no-compatible-verified-asset') {
+        throw new Error(`发现新版 v${result.latest}，但未找到可验证的 Windows x64 安装包。`);
+      }
+      return result?.available ? result : null;
+    },
     installUpdate: async (update) => {
       if (info.platform === 'win32' && update?.downloadUrl) {
         return invoke('reader_install_update', { input: update });
@@ -227,6 +235,7 @@ export async function installTauriReader() {
     chatgptCancel: () => api.chatgptCancel(),
     chatgptLogout: () => api.chatgptLogout(),
     research: (id) => api.cardCall('research-get', { id }),
+    summaryDraft: (id) => api.cardCall('research-summary-draft', { id }),
     runResearch: async (input) => {
       const route = input.operation;
       const result = await services.request(route, input, undefined, (progress) => {

@@ -1,6 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { watchFloatingSurface } from './floating-surface.js';
-import { createPortal } from 'react-dom';
 import { postReader, readStore, writeStore } from './desktop-runtime.js';
 import { blockForAnchor, chapterRange, embeddedOutline, flattenOutline, outlineAt, outlineFromHeadings, paragraphBlocks,
   sourceScrollOffset } from './pdf-reading.mjs';
@@ -749,8 +748,9 @@ export function useOriginalPdfMedia({ enabled, paper, edition, container, pdfSta
     const location = enabled && pageAt(event.target);
     if (!location) return null;
     const { clientX, clientY } = event;
+    const { viewport } = location.view;
     const assets = await loadMedia(location.page).catch(() => []);
-    if (!location.view.div.isConnected) return null;
+    if (!container.current?.contains(location.view.div) || location.view.viewport !== viewport) return null;
     return mediaHit(location.page, location.view, assets, clientX, clientY);
   };
 
@@ -773,7 +773,8 @@ export function useOriginalPdfMedia({ enabled, paper, edition, container, pdfSta
     const paint = () => {
       pending = 0;
       if (!latest) return;
-      const { page, view, x, y } = latest;
+      const { page, view, viewport, x, y } = latest;
+      if (view.viewport !== viewport || !frame.contains(view.div)) { clear(); return; }
       if (request?.page !== page) {
         const task = { page, assets: null };
         request = task;
@@ -793,7 +794,7 @@ export function useOriginalPdfMedia({ enabled, paper, edition, container, pdfSta
       if (event.buttons !== 0 || overAction(event)) return;
       const location = !event.ctrlKey && event.pointerType !== 'touch' && pageAt(event.target);
       if (!location) { clear(); return; }
-      latest = { ...location, x: event.clientX, y: event.clientY };
+      latest = { ...location, viewport: location.view.viewport, x: event.clientX, y: event.clientY };
       if (!pending) pending = requestAnimationFrame(paint);
     };
     const down = (event) => { if (!overAction(event)) clear(); };
@@ -819,27 +820,33 @@ export function useOriginalPdfMedia({ enabled, paper, edition, container, pdfSta
 }
 
 export function OriginalPdfMediaAction({ hit, container, label, onExplain }) {
-  if (!hit || !container || !hit.node.isConnected) return null;
+  if (!hit || !container?.contains(hit.node)) return null;
   const bounds = container.getBoundingClientRect();
   const page = hit.node.getBoundingClientRect();
+  const clientX = bounds.left + container.clientLeft;
+  const clientY = bounds.top + container.clientTop;
   const size = 26;
-  const top = Math.max(bounds.top + 2, page.top + hit.node.clientTop);
-  const bottom = Math.min(bounds.top + container.clientHeight - 2, page.bottom);
-  const left = Math.max(bounds.left + 2, page.left + hit.node.clientLeft);
-  const right = Math.min(bounds.left + container.clientWidth - 2, page.right);
+  const top = Math.max(clientY, page.top + hit.node.clientTop);
+  const bottom = Math.min(clientY + container.clientHeight, page.bottom);
+  const left = Math.max(clientX, page.left + hit.node.clientLeft);
+  const right = Math.min(clientX + container.clientWidth, page.right);
   if (right - left < size || bottom - top < size) return null;
   const anchorY = hit.rect.top - size + 5 >= top ? hit.rect.top - size + 5 : hit.rect.bottom - 5;
   const x = Math.max(left, Math.min(right - size, hit.rect.right - size));
   const y = Math.max(top, Math.min(bottom - size, anchorY));
-  const originX = page.left + hit.node.clientLeft;
-  const originY = page.top + hit.node.clientTop;
-  return createPortal(<div className="elr-pdf-hover-layer elr-pdf-media-layer" data-kind={hit.block.kind}>
+  // This layer is a sibling of .pdfViewer. PDF.js can clear the contents
+  // of a page without removing any React-owned nodes.
+  return <div className="elr-pdf-hover-layer elr-pdf-media-layer" data-kind={hit.block.kind}
+    style={{
+      left: container.scrollLeft + left - clientX, top: container.scrollTop + top - clientY,
+      width: right - left, height: bottom - top,
+    }}>
     <span aria-hidden="true" style={{
-      left: hit.rect.left - originX, top: hit.rect.top - originY,
+      left: hit.rect.left - left, top: hit.rect.top - top,
       width: hit.rect.right - hit.rect.left, height: hit.rect.bottom - hit.rect.top,
     }} />
     <button type="button" className="elr-pdf-media-action" title={label} aria-label={label}
-      style={{ left: x - originX, top: y - originY }}
+      style={{ left: x - left, top: y - top }}
       onPointerDown={(event) => event.preventDefault()}
       onClick={() => onExplain(hit)}>
       {hit.block.kind === 'formula' ? <i aria-hidden="true">ƒ</i> : (
@@ -849,7 +856,7 @@ export function OriginalPdfMediaAction({ hit, container, label, onExplain }) {
         </svg>
       )}
     </button>
-  </div>, hit.node);
+  </div>;
 }
 
 export function PdfSplitHandle({ stage, ratio, onChange, onInteraction, previewHost, tone, onResizeStart, onResizeEnd }) {

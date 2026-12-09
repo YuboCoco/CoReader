@@ -1071,6 +1071,9 @@ impl ModelCenter {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| format!("模型接口返回 HTTP {}。", resp.status));
+            if matches!(resp.status, 408 | 429 | 504) && !msg.contains(&resp.status.to_string()) {
+                return Err(format!("HTTP {} · {msg}", resp.status));
+            }
             return Err(msg);
         }
 

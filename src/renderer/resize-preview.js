@@ -34,15 +34,19 @@ function buildResizeBadge(kind, titleText) {
 }
 
 export function createResizePreview(host, rect, {
-  direction, tone, divider, readerTitle, sideTitle, readerLabel, sideLabel, sideIcon = 'reader',
+  direction, tone, divider, readerTitle, sideTitle, readerLabel, sideLabel, sideIcon = 'reader', staged = false,
 }) {
   const vertical = direction === 'bottom';
   const dimension = vertical ? 'height' : 'width';
-  const span = Math.max(1, rect[dimension] - divider);
+  let span;
+  let previousPercent;
   const clip = document.createElement('div');
   clip.className = 'elr-resize-curtain-clip is-' + direction + tone;
   clip.setAttribute('aria-hidden', 'true');
-  Object.assign(clip.style, { left: rect.left + 'px', top: rect.top + 'px', width: rect.width + 'px', height: rect.height + 'px' });
+  if (staged) {
+    clip.classList.add('is-workspace-preview');
+    clip.hidden = true;
+  }
 
   const reader = document.createElement('div');
   reader.className = 'elr-resize-pane is-reader';
@@ -50,18 +54,28 @@ export function createResizePreview(host, rect, {
   reader.appendChild(readerBadge.badge);
   const edge = document.createElement('div');
   edge.className = 'elr-resize-curtain-edge';
-  edge.style[dimension] = divider + 'px';
   const side = document.createElement('div');
   side.className = 'elr-resize-pane is-side';
   const sideBadge = buildResizeBadge(sideIcon, sideTitle);
   side.appendChild(sideBadge.badge);
   clip.append(reader, edge, side);
+  const place = (box, dividerSize) => {
+    span = Math.max(1, box[dimension] - dividerSize);
+    Object.assign(clip.style, { left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px' });
+    edge.style[dimension] = dividerSize + 'px';
+  };
+  place(rect, divider);
   host.appendChild(clip);
 
   return {
+    place,
+    show() { clip.hidden = false; },
+    hide() { clip.hidden = true; },
     update(size) {
       side.style[dimension] = Math.max(24, size - 8) + 'px';
       const sidePercent = Math.round(size / span * 100);
+      if (sidePercent === previousPercent) return;
+      previousPercent = sidePercent;
       const readerPercent = Math.max(0, 100 - sidePercent);
       readerBadge.sub.textContent = (readerLabel ? readerLabel + ' · ' : '') + readerPercent + '%';
       sideBadge.sub.textContent = (sideLabel ? sideLabel + ' · ' : '') + sidePercent + '%';
