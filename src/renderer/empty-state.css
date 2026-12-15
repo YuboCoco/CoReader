@@ -317,3 +317,18 @@
 @media (prefers-reduced-motion: reduce) {
   .elr-sk-thumb, .elr-sk-line { animation: none; opacity: .7; }
 }
+
+/* Center the icon and label as a group within a card's available content. */
+:is(.elr-terms-empty, .elr-recent-empty, .elr-marks-empty, .elr-album-empty, .elr-out-empty) > .elr-empty-card {
+  width: fit-content;
+  max-width: 100%;
+  justify-content: center;
+  text-align: center;
+}
+:is(.elr-terms-empty, .elr-recent-empty, .elr-marks-empty, .elr-album-empty, .elr-out-empty) > .elr-empty-card .elr-empty-title {
+  flex: 0 1 auto;
+}
+.elr-terms-empty > .elr-empty-card {
+  flex-direction: column;
+  flex-wrap: nowrap;
+}

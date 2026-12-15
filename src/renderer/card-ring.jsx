@@ -2,12 +2,38 @@ import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useStat
 import { CardRingEngine, RING_DEFAULTS } from './card-ring-engine.mjs';
 import './card-ring.css';
 
+// Retain just one detached canvas, never the settings dialog or its forms.
+let parkedRing;
+let releaseRing;
+
+function parkRing(engine) {
+  engine.suspend();
+  engine.canvas.remove();
+  parkedRing?.destroy();
+  clearTimeout(releaseRing);
+  parkedRing = engine;
+  releaseRing = setTimeout(() => {
+    parkedRing?.destroy();
+    parkedRing = null;
+  }, 60000);
+}
+
+export function prepareAccountRing(items) {
+  if (parkedRing || document.hidden || document.querySelector('.connection-ring-stage')) return;
+  try {
+    parkRing(new CardRingEngine(document.createElement('canvas'), {
+      items, initialView: 'outside', params: RING_DEFAULTS, reducedMotion: true,
+    }));
+  } catch {
+    // The visible component provides the WebGL fallback when opened.
+  }
+}
+
 export const AccountCardRing = React.forwardRef(function AccountCardRing(
   { items, onFrontChange, onCardActivate },
   ref
 ) {
   const stageRef = useRef(null);
-  const canvasRef = useRef(null);
   const engineRef = useRef(null);
   const itemsRef = useRef(items);
   const callbacksRef = useRef({ onFrontChange, onCardActivate });
@@ -26,9 +52,16 @@ export const AccountCardRing = React.forwardRef(function AccountCardRing(
   }), []);
 
   useLayoutEffect(() => {
-    const canvas = canvasRef.current;
     const stage = stageRef.current;
-    if (!canvas || !stage) return;
+    if (!stage) return;
+    clearTimeout(releaseRing);
+    if (parkedRing?.gl?.isContextLost()) {
+      parkedRing.destroy();
+      parkedRing = null;
+    }
+    const canvas = parkedRing?.canvas ?? document.createElement('canvas');
+    canvas.className = 'connection-ring-canvas';
+    stage.append(canvas);
 
     const reducedMq = window.matchMedia('(prefers-reduced-motion: reduce)');
     const schemeMq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -41,7 +74,7 @@ export const AccountCardRing = React.forwardRef(function AccountCardRing(
 
     let engine;
     try {
-      engine = new CardRingEngine(canvas, {
+      const options = {
         items: itemsRef.current,
         initialView: 'outside',
         params: RING_DEFAULTS,
@@ -49,14 +82,24 @@ export const AccountCardRing = React.forwardRef(function AccountCardRing(
         bgColor: readBgColor(),
         onFrontChange: (cardIndex, item) => callbacksRef.current.onFrontChange?.(cardIndex, item),
         onCardClick: (item, cardIndex) => callbacksRef.current.onCardActivate?.(item, cardIndex),
-      });
+      };
+      engine = parkedRing;
+      parkedRing = null;
+      if (engine) engine.resume(options);
+      else engine = new CardRingEngine(canvas, options);
     } catch {
+      canvas.remove();
+      engine?.destroy();
       setWebglError(true);
       return;
     }
     engineRef.current = engine;
 
-    const resizeObserver = new ResizeObserver(() => {
+    const resizeObserver = new ResizeObserver(([entry]) => {
+      if (!entry || engineRef.current !== engine) return;
+      const visible = entry.contentRect.width > 0 && entry.contentRect.height > 0;
+      engine.setVisible(visible);
+      if (!visible) return;
       engine.resize();
       engine.setBgColor(readBgColor());
     });
@@ -85,7 +128,7 @@ export const AccountCardRing = React.forwardRef(function AccountCardRing(
       themeObserver.disconnect();
       reducedMq.removeEventListener('change', onReducedChange);
       schemeMq.removeEventListener('change', onSchemeChange);
-      engine.destroy();
+      parkRing(engine);
       engineRef.current = null;
     };
   }, []);
@@ -120,6 +163,6 @@ export const AccountCardRing = React.forwardRef(function AccountCardRing(
   >
     {webglError
       ? <div className="connection-ring-fallback">当前环境不支持 WebGL 2，无法渲染账号卡片环。</div>
-      : <canvas ref={canvasRef} className="connection-ring-canvas" />}
+      : null}
   </div>;
 });

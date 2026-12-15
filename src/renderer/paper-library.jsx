@@ -427,7 +427,7 @@ function CategoryMenu({ entry, dismiss, create, remove }) {
   </div>;
 }
 
-function LibraryDialog({ title, cancel, submit, busy, issue, children, action = '保存', destructive, paper, editing, onEdit, onRead, onDismiss, tone = '', cover }) {
+function LibraryDialog({ title, cancel, submit, busy, issue, children, action = '保存', destructive, paper, editing, onEdit, onRead, onDismiss, tone = '', cover, categoryEditor }) {
   const ref = useRef(null);
   const editButton = useRef(null);
   const wasEditing = useRef(false);
@@ -469,7 +469,7 @@ function LibraryDialog({ title, cancel, submit, busy, issue, children, action = 
     </> : <button type="submit" disabled={busy} className={destructive ? 'pl-danger' : 'pl-primary'}>{action}</button>}
   </footer>;
   const error = issue && <p className="pl-error" role="alert">{issue}</p>;
-  return <dialog ref={ref} className={'pl-dialog' + (paper ? ' is-details' : '') + tone} aria-label={title}
+  return <dialog ref={ref} className={'pl-dialog' + (paper ? ' is-details' : '') + (categoryEditor ? ' is-category-editor' : '') + tone} aria-label={title}
     style={cover ? { '--pl-preview-ratio': cover.box.width / cover.box.height } : undefined}
     onCancel={(event) => { event.preventDefault(); dismiss(); }}
     onPointerDown={(event) => { backdropPointer.current = event.button === 0 && onBackdrop(event) ? event.pointerId : null; }}
@@ -494,7 +494,7 @@ function LibraryDialog({ title, cancel, submit, busy, issue, children, action = 
 }
 
 export function PaperLibrary({
-  onOpen, onNoteSource, onOpenFile, onSettings, version, availableUpdate, updateState, onOpenUpdate, readerError, tone,
+  onOpen, onNoteSource, onOpenFile, onSettings, version, availableUpdate, updateState, onOpenUpdate, readerError, tone, sunlitAura,
   desktop = readerDesktop, api = defaultApi, notesApi, translateText = defaultTranslateText,
   renderCover = renderPaperCover, indexMetadata = indexPaper,
 }) {
@@ -883,7 +883,7 @@ export function PaperLibrary({
     {tone?.trim() === 'elr-tone-prism-dark' && <div className="polar-night__backdrop" aria-hidden="true">
       {[1, 2, 3].map((band) => <span key={band} className={'polar-night__band is-' + band} />)}
     </div>}
-    {tone?.trim() === 'elr-tone-prism-light' && <div className="elr-sunlit-aura" aria-hidden="true">
+    {sunlitAura && <div className="elr-sunlit-aura" aria-hidden="true">
       {[1, 2, 3].map((id) => <span key={id} className={'elr-sunlit-aura-orb is-' + id} />)}
     </div>}
     <aside className="pl-sidebar" aria-label="论文分类">
@@ -1076,7 +1076,7 @@ export function PaperLibrary({
     {categoryMenu && <CategoryMenu entry={categoryMenu}
       dismiss={(entry) => setCategoryMenu((open) => open === entry ? null : open)}
       create={(category) => showEditor({ kind: 'category', parent: category.id })} remove={requestCategoryRemoval} />}
-    {editor && <LibraryDialog key={editor.kind + (editor.paper?.id || '')} tone={tone} busy={Boolean(busy)}
+    {editor && <LibraryDialog key={editor.kind + (editor.paper?.id || '')} tone={tone} busy={Boolean(busy)} categoryEditor={editor.kind === 'category'}
       paper={detailPaper} editing={editor.editing} cover={editor.cover} issue={error} submit={submit}
       onEdit={() => setEditor({ ...editor, paper: detailPaper, editing: true, tags: detailPaper.tags || [] })}
       onRead={() => { setEditor(null); onOpen(detailPaper); }}

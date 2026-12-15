@@ -605,6 +605,25 @@ function drawProviderPoster(canvas, item, iconImage, paletteHex) {
   ctx.fill();
 }
 
+// Only the small bundled provider icons are shared. GL textures stay per canvas.
+const providerIcons = new Map();
+export function preloadRingIcons(urls) {
+  const pending = [];
+  for (const url of urls) {
+    if (!url) continue;
+    if (!providerIcons.has(url)) {
+      const image = new Image();
+      image.decoding = 'async';
+      image.src = url;
+      const ready = image.decode().catch(() => {});
+      providerIcons.set(url, { image, ready });
+    }
+    const icon = providerIcons.get(url);
+    if (!icon.image.complete) pending.push(icon.ready);
+  }
+  return pending;
+}
+
 export class CardRingEngine {
   constructor(canvas, options = {}) {
     this.canvas = canvas;
@@ -616,7 +635,6 @@ export class CardRingEngine {
     this.bgColor = parseCssColor(options.bgColor);
 
     this.items = options.items || [];
-    this.iconCache = new Map();
     this.posterCanvas = document.createElement('canvas');
     this.posterCanvas.width = TEX_W;
     this.posterCanvas.height = TEX_H;
@@ -847,19 +865,17 @@ export class CardRingEngine {
   }
 
   updateItems(items) {
+    if (items === this.uploadedItems) return;
+    // Ring items contain only public display fields. A refreshed connection
+    // snapshot often has exactly the same icon, badge and subtitle.
+    if (this.uploadedItems && JSON.stringify(items) === JSON.stringify(this.uploadedItems)) return;
+    this.uploadedItems = items;
     this.items = Array.isArray(items) && items.length ? items : [{ provider: 'default', name: 'CoReader' }];
+    const pending = preloadRingIcons(this.items.map((item) => item.icon));
     this._uploadPictures();
-    // Preload any provider icons not yet loaded and refresh textures when ready.
-    for (const item of this.items) {
-      if (!item.icon || this.iconCache.has(item.icon)) continue;
-      const img = new Image();
-      img.decoding = 'async';
-      this.iconCache.set(item.icon, img);
-      img.onload = () => {
-        if (!this.destroyed) this._uploadPictures();
-      };
-      img.src = item.icon;
-    }
+    if (pending.length) void Promise.all(pending).then(() => {
+      if (!this.destroyed && items === this.uploadedItems) this._uploadPictures();
+    });
   }
 
   _uploadPictures() {
@@ -879,7 +895,7 @@ export class CardRingEngine {
 
     for (let i = 0; i < layers; i++) {
       const item = this.items[i];
-      const img = item.icon ? this.iconCache.get(item.icon) : null;
+      const img = providerIcons.get(item.icon)?.image;
       drawProviderPoster(this.posterCanvas, item, img, PALETTES[i % PALETTES.length]);
       gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, TEX_W, TEX_H, 1, gl.RGBA, gl.UNSIGNED_BYTE, this.posterCanvas);
     }
@@ -1045,6 +1061,35 @@ export class CardRingEngine {
       this.lastFront = idx;
       this.onFrontChange(idx, this.items[idx % this.items.length]);
     }
+  }
+
+  setVisible(visible) {
+    if (!visible) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    } else if (!this.rafId && !this.destroyed) this._startLoop();
+  }
+
+  suspend() {
+    cancelAnimationFrame(this.rafId);
+    this.rafId = 0;
+    clearTimeout(this._wheelSnapTimer);
+    this._wheelVel = 0;
+    this.drag = this.offsetAnim = this.bendAnim = this.flipAnim = null;
+    this.pressState.clear();
+    this.onFrontChange = this.onCardClick = () => {};
+  }
+
+  resume(options) {
+    this.onFrontChange = options.onFrontChange;
+    this.onCardClick = options.onCardClick;
+    this.offset = this.lastFront = 0;
+    this.setReducedMotion(options.reducedMotion);
+    this.setBgColor(options.bgColor);
+    this.updateItems(options.items);
+    this.resize();
+    this._render(performance.now());
+    this._startLoop();
   }
 
   _startLoop() {

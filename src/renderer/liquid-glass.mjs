@@ -11,8 +11,45 @@ const surfaces = {
 };
 const modalDialogSelector = '.pl-dialog, .settings.model-center, .settings.connection-detail, .settings.pdf-password, .report-dialog';
 const cardSelector = '.elr-sec:is([data-elr-docked-card], [data-elr-floating-card])';
+const cardWithoutEdgeLens = '.is-collapsed, .is-held-card, .dragging, .is-merge-target, .is-compare-hidden, '
+  + '.is-resizing-edge, [data-elr-folding], [data-elr-fold-preview], [data-elr-split-target]';
 const fixedInkSelector = modalDialogSelector + ', .elr-pdf-outline, ' + cardSelector + ', .elr-pdf-translations.is-parallel';
 const surfaceSelector = Object.keys(surfaces).join(', ');
+
+function createCardEdgeLens(card) {
+  const edges = ['top', 'left', 'right'].map((side) => {
+    const element = document.createElement('span');
+    element.className = 'elr-card-edge-lens is-' + side;
+    element.setAttribute('aria-hidden', 'true');
+    return { element, lens: createGlassLens(element, .12, { rimSize: 14, edge: side }) };
+  });
+  card.append(...edges.map(({ element }) => element));
+  const canShow = () => !card.matches(cardWithoutEdgeLens) && !card.querySelector('.elr-clock-card.is-chrome-hidden');
+  let preparing = false;
+  let size;
+  return {
+    update(rect) {
+      const orientation = card.hasAttribute('data-elr-docked-card') && card.closest('.elr-body.dock-bottom');
+      const nextSize = [Math.round(rect.width), Math.round(rect.height), Boolean(orientation)].join('/');
+      if (preparing || !canShow() || nextSize === size) return;
+      preparing = true;
+      void Promise.all(edges.map(({ lens }) => lens.update(true))).finally(() => {
+        preparing = false;
+        if (!edges[0].element.isConnected) return;
+        const ready = canShow() && edges.every(({ element }) => element.style.getPropertyValue('--elr-liquid-lens'));
+        size = ready ? nextSize : undefined;
+        card.toggleAttribute('data-elr-card-edge-ready', ready);
+      });
+    },
+    clear() {
+      card.removeAttribute('data-elr-card-edge-ready');
+      for (const { element, lens } of edges) {
+        lens.clear();
+        element.remove();
+      }
+    },
+  };
+}
 const uninitializedReaderSurface = ':is(:is(.elr-view:not(.elr-library-view), .elr-floating-host) :is(' +
   surfaceSelector + '), :is(' + modalDialogSelector + ')[open]):not([data-elr-liquid], [data-elr-motion-copy] *)';
 const materialProperties = ['density', 'brightness', 'saturation', 'protection'];
@@ -35,6 +72,7 @@ const mix = (a, b, amount) => a + (b - a) * amount;
 const luminance = ([red, green, blue]) => (.299 * red + .587 * green + .114 * blue) / 255;
 const relativeGray = ([red, green, blue]) => .213 * red + .715 * green + .072 * blue;
 let primeInstalledSurface;
+let primeDropSurface;
 
 export function primeGlassSurface(node) {
   primeInstalledSurface?.(node);
@@ -68,6 +106,7 @@ function applyGlassMaterial(target, material) {
 
 export function transferGlassMaterial(source, target) {
   if (!target || source === target) return;
+  if (target.matches(cardSelector) && primeDropSurface?.(target)) return;
   const material = readGlassMaterial(source);
   if (material) applyGlassMaterial(target, material);
 }
@@ -200,7 +239,7 @@ function backgroundSampler() {
   function point(surface, x, y, fallback) {
     const stack = document.elementsFromPoint(x, y);
     for (const node of stack) {
-      if (surface.contains(node) || node.closest('[data-elr-motion-copy]')) continue;
+      if (surface.contains(node) || node.closest('[data-elr-motion-copy], #elr-card-drag-shield, #elr-floating-lift-layer, .elr-drag-ghost')) continue;
       const page = node.closest(paperSelector);
       if (page && page.closest('.elr-pdf-container')) {
         const pixel = pdfPixel(page, x, y);
@@ -392,7 +431,10 @@ export function installLiquidGlass(readSettings, subscribe) {
     scrollingPdf = null;
     pdfScrollUntil = 0;
     sampleAgain = false;
-    for (const { lens } of active.values()) lens?.clear();
+    for (const { lens, edgeLens } of active.values()) {
+      lens?.clear();
+      edgeLens?.clear();
+    }
     active.clear();
     resize.disconnect();
     // Exit animation copies can still carry the liquid styles of their source.
@@ -403,11 +445,27 @@ export function installLiquidGlass(readSettings, subscribe) {
   function register(surface) {
     const [name, split] = Object.entries(surfaces).find(([selector]) => surface.matches(selector));
     const key = name.split(', ').find((selector) => surface.matches(selector));
-    const state = { key, lens: split && lensSupported ? createGlassLens(surface, split) : null };
+    const state = { key, lens: split && lensSupported ? createGlassLens(surface, split) : null,
+      edgeLens: lensSupported && surface.matches(cardSelector + ', .elr-pdf-outline') ? createCardEdgeLens(surface) : null };
     active.set(surface, state);
     resize.observe(surface);
     return state;
   }
+
+  // Resolve only the destination before the size/FLIP animation starts.
+  // The rest of the workspace stays on the deferred sampling schedule.
+  primeDropSurface = (surface) => {
+    if (!enabled || noGlass.matches || !surface.isConnected) return;
+    const rect = surface.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const state = active.get(surface) ?? register(surface);
+    const scheme = getComputedStyle(surface).colorScheme === 'dark' ? 'dark' : 'light';
+    const samples = sampler.scene(surface, rect, scheme);
+    let step;
+    do { step = samples.next(); } while (!step.done);
+    applyMeasurements([{ surface, state, scheme, scene: step.value, rect }]);
+    return true;
+  };
 
   function update(sync = false) {
     frame = null;
@@ -443,6 +501,7 @@ export function installLiquidGlass(readSettings, subscribe) {
     for (const [surface, state] of active) {
       if (!surface.isConnected || !surface.matches(surfaceSelector) || surface.closest('[data-elr-motion-copy]')) {
         state.lens?.clear();
+        state.edgeLens?.clear();
         clearMaterial(surface);
         resize.unobserve(surface);
         active.delete(surface);
@@ -513,7 +572,7 @@ export function installLiquidGlass(readSettings, subscribe) {
       }
     }
 
-    for (const { surface, state, scheme, scene, rowInk, previousInk, preferenceKey } of measured) {
+    for (const { surface, state, scheme, scene, rect, rowInk, previousInk, preferenceKey } of measured) {
       const fixedInk = surface.matches(fixedInkSelector);
       if (surface.dataset.elrLiquid !== scheme) surface.dataset.elrLiquid = scheme;
       const material = scene ? glassMaterial(scene, scheme, fixedInk ? undefined : (rowInk || previousInk), prefs[scheme], scene.readable, !fixedInk) : null;
@@ -535,6 +594,7 @@ export function installLiquidGlass(readSettings, subscribe) {
         }
       }
       state.lens?.update(Boolean(material));
+      if (material && !noGlass.matches) state.edgeLens?.update(rect);
       surface.removeAttribute('data-elr-liquid-initial');
     }
     if (dirtyInk) {
@@ -658,8 +718,14 @@ export function installLiquidGlass(readSettings, subscribe) {
   }, { capture: true, passive: true });
   document.addEventListener('scroll', scheduleScroll, { capture: true, passive: true });
   document.addEventListener('toggle', updateSoon, true);
-  document.addEventListener('transitionend', schedule, true);
-  document.addEventListener('transitioncancel', schedule, true);
+  function onSurfaceTransition(event) {
+    // Button feedback does not move any glass surface. Avoid resampling the
+    // whole workspace each time the pointer crosses a toolbar button.
+    if (event.target instanceof Element && event.target.closest('.elr-workspace-head > button.elr-card-control')) return;
+    schedule();
+  }
+  document.addEventListener('transitionend', onSurfaceTransition, true);
+  document.addEventListener('transitioncancel', onSurfaceTransition, true);
   document.addEventListener('pointermove', (event) => {
     if (gestureActive()) return;
     if (event.buttons && event.target.closest?.('[data-elr-liquid], .elr-split-handle')) schedule();

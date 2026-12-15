@@ -47,9 +47,10 @@ function EffortSelect({ name, selection, entry, onChange, inherited }) {
 }
 
 export function ModelSettings({ value, connections, offlineModels, updating, onSave, api = window.reader }) {
-  const [question, setQuestion] = useState(value.model ? value : null);
-  const [translation, setTranslation] = useState(value.translation);
-  const [parallel, setParallel] = useState(value.parallelTranslation ?? null);
+  // An untouched field follows a refreshed snapshot. Explicit null is a user choice.
+  const [question = value.model ? value : null, setQuestion] = useState();
+  const [translation = value.translation, setTranslation] = useState();
+  const [parallel = value.parallelTranslation ?? null, setParallel] = useState();
   const [openAlexKey, setOpenAlexKey] = useState('');
   const [clearOpenAlex, setClearOpenAlex] = useState(false);
   const [status, setStatus] = useState(null);

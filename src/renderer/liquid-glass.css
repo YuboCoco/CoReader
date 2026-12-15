@@ -19,41 +19,174 @@ html:root :is(.elr-zoom-menu, .elr-reader-options)[data-elr-liquid][data-elr-liq
   -webkit-backdrop-filter: blur(18px) saturate(var(--elr-liquid-saturation)) brightness(var(--elr-liquid-brightness));
 }
 
-html:root :is(.elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card], .elr-drag-ghost)[data-elr-liquid]::after {
-  box-shadow: none;
+.elr-card-edge-lens {
+  position: absolute;
+  pointer-events: none;
+}
+.elr-sec:is([data-elr-docked-card], [data-elr-floating-card]),
+.elr-pdf-outline {
+  --elr-card-edge-width: 18px;
+  --elr-card-glass-head-depth: 44px;
+  --elr-card-glass-leading-depth: var(--elr-card-edge-width);
+}
+.elr-body.dock-bottom .elr-sec[data-elr-docked-card] {
+  --elr-card-glass-head-depth: var(--elr-card-edge-width);
+  --elr-card-glass-leading-depth: var(--elr-bottom-card-head-width, 52px);
+}
+.elr-card-edge-lens.is-top { inset: 0 0 auto; height: var(--elr-card-glass-head-depth); }
+.elr-card-edge-lens.is-left {
+  inset: var(--elr-card-glass-head-depth) auto 0 0;
+  width: var(--elr-card-glass-leading-depth);
+}
+.elr-card-edge-lens.is-right {
+  inset: var(--elr-card-glass-head-depth) 0 0 auto;
+  width: var(--elr-card-edge-width);
 }
 
 @media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
-  html:root .elr-sec:is([data-elr-docked-card], [data-elr-floating-card])[data-elr-liquid][data-elr-liquid-ink] {
-    --elr-card-glass-rim-light: rgb(255 255 255 / .74);
-    --elr-card-glass-rim-shade: rgb(26 44 66 / .21);
-    --elr-card-glass-rim-cool: rgb(111 182 250 / .35);
-    --elr-card-glass-rim-warm: rgb(237 169 130 / .29);
+  /* WebView2 can reuse a rectangular portion of the dock's filtered backdrop
+     when the toolbar repaints below overlapping floating cards. Composite the
+     reader as one backdrop for the portal, without changing its opacity. */
+  .elr-view[data-elr-glass-overlay] {
+    will-change: opacity;
+  }
+
+  /* The controls repaint above a masked backdrop. Keep their hover damage
+     separate from the frosted layer, including when a capsule crosses it. */
+  .elr-workspace-head > button.elr-card-control {
+    will-change: transform;
+    contain: paint;
+  }
+  .elr-workspace-head > .elr-workspace-frost {
+    clip-path: inset(0);
+  }
+
+  :is(.settings.model-center, .settings.connection-detail, .pl-dialog.is-category-editor)::backdrop {
+    backdrop-filter: blur(8px);
+  }
+  :root {
+    /* Negative spread concentrates the specular peaks on the arcs where
+       both offsets contribute. The straight edges get only the soft falloff. */
+    --elr-card-edge-gloss:
+      inset 4px 4px 2.6px -5px light-dark(rgb(251 254 255 / .76), rgb(215 243 255 / .59)),
+      inset -4px -4px 2.8px -5px light-dark(rgb(222 246 255 / .54), rgb(178 227 255 / .41)),
+      inset 1px 2px 5px -1.5px light-dark(rgb(213 239 255 / .52), rgb(183 223 255 / .43)),
+      inset 0 -4px 8px -4px light-dark(rgb(45 78 108 / .22), rgb(3 14 32 / .36));
+    --elr-card-depth: 0 2px 5px -2px light-dark(rgb(23 47 73 / .24), rgb(0 6 18 / .39)),
+      1px 9px 22px -9px light-dark(rgb(28 53 79 / .23), rgb(0 5 17 / .39));
+  }
+
+  html:root :is(.elr-sec:is([data-elr-docked-card], [data-elr-floating-card]), .elr-pdf-outline)[data-elr-liquid][data-elr-liquid-ink] {
+    --elr-card-glass-accent: color-mix(in srgb, var(--dsw-alias-brand-primary) 13%, transparent);
+    --elr-card-glass-content: var(--elr-liquid-inset-fill);
+    --elr-card-glass-field: color-mix(in srgb, var(--elr-liquid-control-fill) 82%, transparent);
+    --elr-card-glass-inner-edge: color-mix(in srgb, var(--elr-liquid-row-outline) 52%, transparent);
+    --elr-card-content-bg: var(--elr-card-glass-content);
     --elr-frosted-background:
-      radial-gradient(ellipse at 5% 0%, rgb(255 255 255 / calc(var(--elr-liquid-highlight) * .8)), transparent 62%),
-      radial-gradient(ellipse at 100% 100%, color-mix(in srgb, var(--dsw-alias-brand-primary) 9%, transparent), transparent 58%),
+      radial-gradient(ellipse 72px 33px at 0 0, rgb(197 235 255 / .26), transparent),
+      radial-gradient(ellipse 35px 22px at 100% 0, rgb(210 235 255 / .26), transparent),
+      radial-gradient(ellipse 80px 34px at 100% 100%, rgb(151 218 255 / .18), transparent),
+      radial-gradient(ellipse 60px 28px at 0 100%, rgb(38 70 112 / .12), transparent),
+      linear-gradient(155deg, rgb(206 236 255 / calc(var(--elr-liquid-highlight) * .65)), transparent 46%, var(--elr-card-glass-accent)),
       color-mix(in srgb, var(--elr-liquid-base) calc(100% * var(--elr-liquid-opacity)), transparent);
-    --elr-frosted-filter: blur(6px) saturate(var(--elr-liquid-saturation)) brightness(var(--elr-liquid-brightness));
+    --elr-frosted-filter: blur(6px) saturate(calc(var(--elr-liquid-saturation) * 1.09)) brightness(var(--elr-liquid-brightness));
     background: var(--elr-frosted-background);
     backdrop-filter: var(--elr-frosted-filter);
+    box-shadow: var(--elr-card-edge-gloss), var(--elr-card-depth);
+
+    /* Keep overlapping floating surfaces on independent compositing layers.
+       Clip the filtered paint only, leaving the outer shadow and grips intact. */
+    &[data-elr-floating-card]:not(.is-compare-hidden) {
+      will-change: transform;
+    }
+
+    &.is-collapsed:not(.is-merge-target, .over-above, .over-below) {
+      isolation: isolate;
+      background: transparent;
+      backdrop-filter: none;
+      box-shadow: var(--elr-card-depth);
+
+      &::after {
+        content: "";
+        position: absolute;
+        /* Put the filter and paint on one rounded, borderless surface. */
+        inset: -1px;
+        border-radius: inherit;
+        clip-path: inset(0 round var(--elr-sec-radius, 15px));
+        z-index: -1;
+        pointer-events: none;
+        background: var(--elr-frosted-background);
+        backdrop-filter: var(--elr-frosted-filter);
+        box-shadow: var(--elr-card-edge-gloss);
+      }
+    }
   }
 
-  html:root .elr-sec:is([data-elr-docked-card], [data-elr-floating-card])[data-elr-liquid][data-elr-liquid-ink="light"] {
-    --elr-card-glass-rim-light: rgb(255 255 255 / .41);
-    --elr-card-glass-rim-shade: rgb(0 0 0 / .34);
-    --elr-card-glass-rim-cool: rgb(110 181 254 / .30);
-    --elr-card-glass-rim-warm: rgb(250 168 121 / .26);
-  }
-
-  @supports (mask-composite: exclude) {
-    html:root .elr-sec:is([data-elr-docked-card], [data-elr-floating-card])[data-elr-liquid][data-elr-liquid-ink]::after {
-      /* Paint only the rounded rim. The card's single backdrop filter stays on its shell. */
-      padding: 2px;
-      background:
-        linear-gradient(151deg, var(--elr-card-glass-rim-light), transparent 35%, var(--elr-card-glass-rim-shade) 82%, transparent),
-        linear-gradient(27deg, var(--elr-card-glass-rim-warm), transparent 34%, transparent 62%, var(--elr-card-glass-rim-cool));
-      mask: linear-gradient(white 0 0) content-box, linear-gradient(white 0 0);
-      mask-composite: exclude;
+  html:root :is(.elr-sec, .elr-pdf-outline)[data-elr-card-edge-ready][data-elr-liquid][data-elr-liquid-ink]:not(
+    .is-collapsed, .is-held-card, .dragging, .is-merge-target, .is-resizing-edge, [data-elr-folding],
+    [data-elr-fold-preview], [data-elr-split-target], :has(.elr-clock-card.is-chrome-hidden)) {
+    isolation: isolate;
+    /* The tint already spans the border box. Clipping at the padding edge
+       exposes a bright one-pixel gap where the card overlaps the PDF. */
+    overflow: clip;
+    overflow-clip-margin: border-box;
+    background: transparent;
+    backdrop-filter: none;
+    box-shadow: var(--elr-card-depth);
+    /* Keep the broad panel reflection softer than the small capsule. */
+    --elr-card-edge-gloss:
+      inset 3px 3px 6px -5px rgb(189 239 255 / .36),
+      inset -3px -3px 6px -5px rgb(170 221 255 / .24),
+      inset 1px 2px 6px -3px rgb(206 234 255 / .30),
+      inset 0 -5px 11px -7px rgb(6 17 35 / .33);
+    --elr-card-glass-panel-filter: var(--elr-frosted-filter);
+    --elr-card-glass-panel-edge: transparent;
+    --elr-card-glass-panel-shadow: none;
+    --elr-card-glass-input: color-mix(in srgb, var(--elr-card-glass-field) 44%, var(--elr-card-glass-content));
+    --elr-card-glass-input-edge: color-mix(in srgb, var(--elr-card-glass-inner-edge) 55%, transparent);
+    &:not(.over-above)::before {
+      content: "";
+      position: absolute;
+      inset: -1px;
+      z-index: -2;
+      border-radius: inherit;
+      pointer-events: none;
+      /* Fill the gaps behind controls while leaving the outer optical bands clear. */
+      clip-path: inset(0 round var(--elr-sec-radius, 15px));
+      backdrop-filter: blur(4px);
+      mask-image: linear-gradient(to bottom, transparent 12px, #000 29px, #000 calc(100% - 9px), transparent),
+        linear-gradient(to right, transparent 5px, #000 13px calc(100% - 13px), transparent calc(100% - 5px));
+      mask-composite: intersect;
+    }
+    &:not(.over-below)::after {
+      content: "";
+      position: absolute;
+      inset: -1px;
+      border-radius: inherit;
+      z-index: -1;
+      pointer-events: none;
+      background: var(--elr-frosted-background);
+      box-shadow: var(--elr-card-edge-gloss);
+    }
+    > .elr-card-edge-lens {
+      /* The optical strips paint ahead of the tint and the content surfaces. */
+      z-index: -3;
+      clip-path: inset(0);
+      backdrop-filter: blur(1.5px) saturate(1.4) var(--elr-liquid-lens, blur(0px));
+    }
+    > .elr-card-edge-lens.is-top {
+      inset: -1px -1px auto;
+      clip-path: inset(0 round var(--elr-sec-radius, 15px) var(--elr-sec-radius, 15px) 0 0);
+      mask-image: linear-gradient(to bottom, #000 calc(100% - 10px), transparent);
+    }
+    > .elr-card-edge-lens:is(.is-left, .is-right) {
+      --elr-card-edge-fade: to right;
+      mask-image: linear-gradient(var(--elr-card-edge-fade), #000 52%, transparent),
+        linear-gradient(to bottom, transparent, #000 5px calc(100% - 8px), transparent);
+      mask-composite: intersect;
+    }
+    > .elr-card-edge-lens.is-right {
+      --elr-card-edge-fade: to left;
     }
   }
 }
@@ -67,27 +200,30 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
 }
 
 @media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
-  /* The assistant card already blurs the backdrop. Layer the controls on it with tint and an inset rim. */
-  html:root :is(.elr-agent-send > .elr-btn, .elr-agent-actions > .elr-agent-summarize) {
-    --elr-agent-button-base: var(--elr-liquid-control-fill, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 58%, transparent));
-    --elr-agent-button-fill: var(--elr-agent-button-base);
-    --elr-agent-button-edge: var(--elr-liquid-row-outline, var(--elr-glass-rim-shade));
+  /* Reuse the parent's blur, including controls nested in a font-size group. */
+  html:root :is(.elr-agent-send > .elr-btn, .elr-agent-actions > .elr-agent-summarize,
+    .elr-sec[data-elr-liquid] :is(.elr-sel-actions .elr-btn, .elr-selection-copy, .elr-analysis-actions .elr-analysis-icon,
+      .elr-notes-actions > .elr-notes-accent, .elr-notes-top .elr-notes-new),
+    .elr-popup[data-elr-liquid] .elr-popup-head .elr-inline-control,
+    .elr-parallel-actions[data-elr-liquid] > .elr-btn) {
+    --elr-action-button-base: var(--elr-liquid-control-fill, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 58%, transparent));
+    --elr-action-button-fill: var(--elr-action-button-base);
+    --elr-action-button-edge: var(--elr-liquid-row-outline, var(--elr-glass-rim-shade));
     background: linear-gradient(180deg, color-mix(in srgb, var(--elr-glass-rim-light) 28%, transparent), transparent 78%),
-      var(--elr-agent-button-fill);
-    border-color: var(--elr-agent-button-edge);
+      var(--elr-action-button-fill);
+    border-color: var(--elr-action-button-edge);
     box-shadow: inset 0 1px color-mix(in srgb, var(--elr-glass-rim-light) 55%, transparent);
     color: var(--dsw-alias-label-primary);
-  }
-
-  html:root .elr-agent-send > .elr-btn.primary {
-    --elr-agent-button-fill: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, var(--elr-agent-button-base));
-    --elr-agent-button-edge: color-mix(in srgb, var(--dsw-alias-brand-primary) 53%, var(--elr-glass-rim-shade));
-    color: var(--dsw-alias-brand-primary);
-  }
-
-  html:root :is(.elr-agent-send > .elr-btn, .elr-agent-actions > .elr-agent-summarize):is(:hover, :active):not(:disabled) {
-    --elr-agent-button-base: var(--elr-liquid-control-selected, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 78%, transparent));
-    border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--elr-agent-button-edge));
+    &:is(.primary, .elr-notes-accent, .elr-analysis-run, [aria-pressed="true"]) {
+      --elr-action-button-fill: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, var(--elr-action-button-base));
+      --elr-action-button-edge: color-mix(in srgb, var(--dsw-alias-brand-primary) 53%, var(--elr-glass-rim-shade));
+      color: var(--dsw-alias-brand-primary);
+    }
+    &:is(:hover, :active):enabled {
+      --elr-action-button-base: var(--elr-liquid-control-selected, color-mix(in srgb, var(--dsw-alias-bg-layer-1) 78%, transparent));
+      border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 65%, var(--elr-action-button-edge));
+    }
+    &:active:enabled { box-shadow: inset 0 1px 3px var(--elr-glass-rim-shade); }
   }
 
   html:root :is(.elr-card-menu, .elr-card-layout-menu, .elr-card-font-menu, .elr-theme-menu):not([data-elr-liquid]),
@@ -203,21 +339,50 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
   }
 }
 
-/* The ambient card shell filters the scene. Its interior uses tint only. */
 @media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
-  html:root :is([data-elr-docked-card="ambient"], [data-elr-floating-card="ambient"])[data-elr-liquid][data-elr-liquid-ink] {
-    .elr-ambient-body {
-      background: var(--elr-liquid-inset-fill);
-      border-color: var(--elr-liquid-row-outline);
+  /* The tint and blur share the content box, including for active stack members. */
+  html:root .elr-sec:is([data-elr-docked-card], [data-elr-floating-card])[data-elr-liquid][data-elr-liquid-ink] {
+    :is(.elr-out, .elr-agent-feed, .elr-sel-text, .elr-recent-list, .elr-recent-empty,
+      .elr-terms-text, .elr-terms-empty, .elr-album-empty, .elr-ambient-body, .elr-notes-document, .elr-detail-content,
+      .elr-marks-list, .elr-marks-empty, .elr-clock-card:not(.is-chrome-hidden) .elr-clock-stage) {
+      background: var(--elr-card-glass-content);
+      border-color: var(--elr-card-glass-panel-edge, var(--elr-card-glass-inner-edge));
+      backdrop-filter: var(--elr-card-glass-panel-filter, none);
+    }
+
+    .elr-marks :is(.elr-marks-list, .elr-detail-content, .elr-marks-empty) {
+      box-shadow: var(--elr-card-glass-panel-shadow, var(--elr-settings-track-rim));
+    }
+
+    :is(.elr-agent-compose textarea, .elr-sel-edit) {
+      background: var(--elr-card-glass-input, var(--elr-card-glass-field));
+      border-color: var(--elr-card-glass-input-edge, var(--elr-card-glass-inner-edge));
+      backdrop-filter: var(--elr-card-glass-panel-filter, none);
+    }
+
+    .elr-marks:is([data-marks-glass]) {
+      --elr-settings-track: var(--elr-card-glass-content);
+    }
+
+    /* The control groups float directly on the shell. Their individual states
+       keep their own hover and selection treatments. */
+    :is(.elr-agent-scope, .elr-content-tabs, .elr-marks .elr-marks-filter) {
+      background: transparent;
+      border-color: transparent;
+      box-shadow: none;
     }
 
     :is(.elr-ambient-search, .elr-ambient-cat, .elr-ambient-tile, .elr-ambient-preset,
-      .elr-ambient-mode, .elr-ambient-source .elr-btn, .elr-ambient-preset-btn, .elr-ambient-preset-edit input) {
-      background: var(--elr-liquid-control-fill);
+      .elr-ambient-mode, .elr-ambient-source .elr-btn, .elr-ambient-preset-btn, .elr-ambient-preset-edit input,
+      .elr-analysis-output .elr-markdown code, .elr-analysis-output .elr-md-table th,
+      .elr-agent-question, .elr-agent-quotes li, .elr-agent-cite, .elr-agent-source-tag,
+      .elr-ref) {
+      background: var(--elr-card-glass-field);
     }
 
     :is(.elr-ambient-cat[aria-pressed="true"], .elr-ambient-tile.is-active,
-      .elr-ambient-preset.is-active, .elr-ambient-play) {
+      .elr-ambient-preset.is-active, .elr-ambient-play,
+      .elr-agent-scope button[aria-pressed="true"], .elr-content-tabs button[aria-pressed="true"]) {
       background: var(--elr-liquid-control-selected);
     }
 
@@ -227,26 +392,6 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
     }
 
     .elr-ambient-search input::placeholder { color: var(--dsw-alias-label-secondary); }
-  }
-
-  html:root :is([data-elr-docked-card]:not([data-elr-docked-card="ambient"]),
-    [data-elr-floating-card]:not([data-elr-floating-card="ambient"]))[data-elr-liquid][data-elr-liquid-ink] {
-    :is(.elr-out, .elr-agent-feed, .elr-agent-compose textarea, .elr-sel-edit, .elr-sel-text,
-      .elr-recent-list, .elr-recent-empty, .elr-terms-list, .elr-marks-list, .elr-marks-empty,
-      .elr-album-empty, .elr-detail-content) {
-      background: var(--elr-liquid-reading-fill);
-      border-color: var(--elr-liquid-row-outline);
-    }
-
-    :is(.elr-analysis-output .elr-markdown code, .elr-analysis-output .elr-md-table th,
-      .elr-agent-question, .elr-agent-scope, .elr-agent-quotes li, .elr-agent-cite, .elr-agent-source-tag,
-      .elr-content-tabs, .elr-figure-entry, .elr-ref) {
-      background: var(--elr-liquid-control-fill);
-    }
-
-    :is(.elr-agent-scope button[aria-pressed="true"], .elr-content-tabs button[aria-pressed="true"]) {
-      background: var(--elr-liquid-control-selected);
-    }
   }
 }
 

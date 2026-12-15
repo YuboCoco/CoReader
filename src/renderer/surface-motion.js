@@ -297,9 +297,37 @@ export function comparePaneCopy(pane, parent) {
   return copy;
 }
 
-export function animateComparePane(pane, keyboard, exiting, from) {
+export function compareTiming(keyboard, exiting) {
   const timing = motionTiming('md', exiting ? 'exit' : 'enter', keyboard);
-  const closed = { opacity: 0, ...(timing.fadeOnly ? {} : { transform: 'translate3d(7%,0,0)' }) };
+  return timing.fadeOnly || !timing.duration ? timing
+    : { ...timing, duration: 320, easing: 'cubic-bezier(.22,.72,.25,1)' };
+}
+
+// The scroller clips the horizontal extent. Scale the document vertically
+// inside it so both viewport edges stay filled even on the way back to PDF.
+export function animateCompareSource(scroller, page, first, timing) {
+  const viewer = scroller?.querySelector('.pdfViewer');
+  if (!viewer || !page?.isConnected || !first?.width || timing.fadeOnly || !timing.duration) return [];
+  const last = page.getBoundingClientRect();
+  if (!last.width || !last.height) return [];
+  const clip = scroller.getBoundingClientRect();
+  const doc = viewer.getBoundingClientRect();
+  const x = first.width / last.width, y = first.height / last.height;
+  const dx = first.left - clip.left - (last.left - clip.left) * x;
+  const dy = first.top - doc.top - (last.top - doc.top) * y;
+  const move = (node, translate, scale) => node.animate([
+    { transformOrigin: '0 0', translate, scale },
+    { transformOrigin: '0 0', translate: '0px 0px', scale: '1 1' },
+  ], timing);
+  return [
+    move(scroller, dx + 'px 0px', x + ' 1'),
+    move(viewer, '0px ' + dy + 'px', '1 ' + y),
+  ];
+}
+
+export function animateComparePane(pane, keyboard, exiting, from) {
+  const timing = compareTiming(keyboard, exiting);
+  const closed = { opacity: 0, ...(timing.fadeOnly ? {} : { transform: 'translate3d(75%,0,0)' }) };
   const opened = { opacity: 1, ...(timing.fadeOnly ? {} : { transform: 'none' }) };
   const start = from ? { opacity: from.opacity, ...(timing.fadeOnly ? {} : { transform: from.transform }) } : exiting ? opened : closed;
   const frames = [start, exiting ? closed : opened];

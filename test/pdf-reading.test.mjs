@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { blockForAnchor, bodyStyleOfLines, chapterRange, embeddedOutline, flattenOutline, headingOutline,
   captionOfLine, equationNumber, outlineAt, paragraphBlocks, paragraphTermContext, readingLines,
-  sourceScrollOffset, termContextWindow, visualCaptionLabel } from '../src/renderer/pdf-reading.mjs';
+  translationPageIndex, sourceScrollOffset, termContextWindow, visualCaptionLabel } from '../src/renderer/pdf-reading.mjs';
 import { composeMedia, formulaTextInBounds, textOutsideMedia } from '../src/renderer/pdf-layout.mjs';
 import { extractPaperMetadata } from '../src/renderer/pdf-metadata.mjs';
 import { blockAtPoint, bookmarkWithNumber, insertMedia, isDisplayMath, lineInsideMedia, mediaCrop, pdfGraphics, pdfMedia, protectMath, textInsideClips, translationSource } from '../src/renderer/pdf-media.mjs';
@@ -864,4 +864,15 @@ test('mergeSelectionLineRects merges same-line span rects into clean per-line bo
   assert.ok(merged[0].y + merged[0].h <= merged[1].y + 1e-9);
   assert.ok(Math.abs(merged[1].x - 0.1) < 1e-6);
   assert.ok(Math.abs(merged[1].w - 0.39) < 1e-6);
+});
+
+test('translation page follows majority with hysteresis in both directions', () => {
+  const pick = (current, top) => translationPageIndex(4, i => i * 1000, current, top, 600, 3500);
+  assert.equal(pick(0, 720), 0);
+  assert.equal(pick(0, 730), 1);
+  assert.equal(pick(1, 680), 1);
+  assert.equal(pick(1, 669), 0);
+  assert.equal(pick(0, 1800), 2);
+  assert.equal(pick(2, 2900), 3);
+  assert.equal(pick(3, 0), 0);
 });

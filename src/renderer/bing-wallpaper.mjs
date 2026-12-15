@@ -1,4 +1,4 @@
-const DARK_UI_TONES = new Set(['slate', 'navy', 'ink', 'forest', 'plum', 'ember', 'prism-dark']);
+import { isDarkUiTone } from './ui-themes.mjs';
 
 let api = typeof window !== 'undefined' ? window.reader : null;
 
@@ -25,6 +25,23 @@ let loadedDay = '';
 let currentSettings = {};
 let installed = false;
 let lastDarkAppearance = null;
+let saveDirRequest;
+const galleryPreview = new Map();
+
+// The gallery opens at the newest end. Keep just the first two visible rows warm.
+export function prepareWallpaperGallery() {
+  const urls = new Set(state.enabled ? state.items.slice(0, 8).map((item) => item.thumbUrl).filter(Boolean) : []);
+  for (const url of galleryPreview.keys()) if (!urls.has(url)) galleryPreview.delete(url);
+  for (const url of urls) {
+    if (galleryPreview.has(url)) continue;
+    const image = new Image();
+    image.decoding = 'async';
+    image.fetchPriority = 'low';
+    image.src = url;
+    galleryPreview.set(url, image);
+    void image.decode().catch(() => galleryPreview.delete(url));
+  }
+}
 
 function localDayString() {
   const now = new Date();
@@ -55,7 +72,7 @@ export function subscribeBingWallpaper(listener) {
 
 function isDarkAppearance(settings) {
   const tone = settings?.uiTone || 'default';
-  if (DARK_UI_TONES.has(tone)) return true;
+  if (isDarkUiTone(tone)) return true;
   if (tone === 'default') return document.documentElement.dataset.desktopScheme === 'dark';
   return false;
 }
@@ -234,6 +251,7 @@ async function syncCatalog(market, force = false) {
       offline: Boolean(result.offline),
       error: result.error || '',
     });
+    prepareWallpaperGallery();
     if (currentSettings.bingWallpaperEnabled && activeItem) {
       applyActiveWallpaper(activeItem, currentSettings);
     }
@@ -271,16 +289,22 @@ export async function toggleBingFavorite(item = state.activeItem) {
 }
 
 export async function loadBingSaveDir() {
-  const info = await api?.bingWallpaperGetSaveDir?.();
-  if (info?.path) {
-    setState({ saveDir: info.path, saveDirIsDefault: Boolean(info.isDefault) });
-  }
-  return info || null;
+  if (saveDirRequest) return saveDirRequest;
+  const request = Promise.resolve(api?.bingWallpaperGetSaveDir?.()).then((info) => {
+    if (request === saveDirRequest && info?.path) {
+      setState({ saveDir: info.path, saveDirIsDefault: Boolean(info.isDefault) });
+    }
+    return info || null;
+  });
+  saveDirRequest = request;
+  try { return await request; }
+  finally { if (request === saveDirRequest) saveDirRequest = undefined; }
 }
 
 export async function chooseBingSaveDir() {
   const info = await api?.bingWallpaperChooseSaveDir?.();
   if (info?.path) {
+    saveDirRequest = undefined;
     setState({ saveDir: info.path, saveDirIsDefault: Boolean(info.isDefault) });
   }
   return info || null;
@@ -300,6 +324,7 @@ function applySettings(settings) {
 
   const root = document.documentElement;
   if (!enabled) {
+    galleryPreview.clear();
     requestSeq++;
     accentSeq++;
     lastDarkAppearance = null;

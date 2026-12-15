@@ -12,8 +12,13 @@ export const TermsPanel = React.memo(function TermsPanel({ terms, selectedId, on
   const selected = active || terms[0];
   const body = open ? selected?.body : '';
   const content = React.useMemo(() => body ? renderMarkdown(body) : null, [body]);
-  if (!selected) return <div className="elr-terms-empty elr-card-fold-content" inert={!open}>
-    <EmptyState size="card" icon="tag" title="还没有术语记录" />
+  if (!selected) return <div className="elr-terms-shell elr-card-fold-content" inert={!open}>
+    <div className="elr-terms-workspace" data-detail="true">
+      <div className="elr-terms-rail elr-terms-empty-rail">术语列表</div>
+      <div className="elr-terms-empty">
+        <EmptyState size="card" icon="tag" title="还没有术语记录" />
+      </div>
+    </div>
   </div>;
 
   const focusRow = (index) => list.current?.querySelectorAll('.elr-terms-choice')[index]?.focus();

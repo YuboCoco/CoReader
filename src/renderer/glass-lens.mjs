@@ -150,7 +150,7 @@ function mapTiles(width, height, radii, rim) {
 const channelMatrix = (channel) => Array.from({ length: 20 }, (_, index) =>
   index === channel * 6 || index === 18 ? 1 : 0).join(' ');
 
-function createFilter(split) {
+function createFilter(split, tileCount) {
   const id = 'elr-glass-rim-' + ++filterId;
   const svg = svgElement('svg', { width: 0, height: 0, 'aria-hidden': 'true', focusable: 'false' });
   svg.style.cssText = 'position:fixed;inset:0 auto auto 0;pointer-events:none';
@@ -160,7 +160,7 @@ function createFilter(split) {
   const flood = svgElement('feFlood', { 'flood-color': '#808080', result: 'neutral' });
   const merge = svgElement('feMerge', { result: 'map' });
   merge.append(svgElement('feMergeNode', { in: 'neutral' }));
-  const tiles = Array.from({ length: 8 }, (_, index) => {
+  const tiles = Array.from({ length: tileCount }, (_, index) => {
     const result = 'map-tile-' + index;
     merge.append(svgElement('feMergeNode', { in: result }));
     return svgElement('feImage', { result, preserveAspectRatio: 'none' });
@@ -193,7 +193,21 @@ function composited(element) {
   return false;
 }
 
-export function createGlassLens(surface, split) {
+function stripTile(width, height, rim, edge) {
+  const top = edge === 'top';
+  const right = edge === 'right';
+  const sample = (x, y) => {
+    const distance = top ? y + .5 : right ? rim - x - .5 : x + .5;
+    return displacement(top ? 0 : distance * (right ? -1 : 1), top ? distance : 0, rim);
+  };
+  return [{
+    x: right ? width - rim : 0, y: 0,
+    width: top ? width : rim, height: top ? rim : height,
+    url: tileMap(['strip', edge, rim].join('/'), top ? 1 : rim, top ? rim : 1, sample),
+  }];
+}
+
+export function createGlassLens(surface, split, { rimSize, edge } = {}) {
   let active = null;
   let geometry = '';
   let revision = 0;
@@ -206,13 +220,14 @@ export function createGlassLens(surface, split) {
   }
   async function update(enabled) {
     const width = surface.offsetWidth, height = surface.offsetHeight;
-    if (!enabled || Math.min(width, height) < 32 || composited(surface)) {
+    const minSize = edge ? rimSize : 32;
+    if (!enabled || Math.min(width, height) < minSize || composited(surface)) {
       if (geometry || active) clear();
       return;
     }
-    const rim = rimWidth(width, height);
-    const radii = radiiFor(getComputedStyle(surface), width, height);
-    if (!radii) {
+    const rim = rimSize ?? rimWidth(width, height);
+    const radii = edge ? null : radiiFor(getComputedStyle(surface), width, height);
+    if (!edge && !radii) {
       if (geometry || active) clear();
       return;
     }
@@ -220,11 +235,11 @@ export function createGlassLens(surface, split) {
     if (key === geometry) return;
     geometry = key;
     const requested = ++revision;
-    const tiles = mapTiles(width, height, radii, rim);
+    const tiles = edge ? stripTile(width, height, rim, edge) : mapTiles(width, height, radii, rim);
     try {
       const urls = await Promise.all(tiles.map((tile) => tile.url));
       if (revision !== requested || !surface.isConnected) return;
-      active ??= createFilter(split);
+      active ??= createFilter(split, tiles.length);
       setAttributes(active.filter, { width, height });
       active.tiles.forEach((tile, index) => {
         const { x, y, width: tileWidth, height: tileHeight } = tiles[index];

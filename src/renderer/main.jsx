@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { Reader, installCss, installReaderTheme, translate, readReaderSettings, subscribeReaderSettings } from './reader-view.js';
 import { installLiquidGlass } from './liquid-glass.mjs';
 import { installCustomCursors } from './cursors.mjs';
 import { installBingWallpaper } from './bing-wallpaper.mjs';
 import { installAuroraIdle } from './aurora-idle.mjs';
 import { loadLibrary } from './desktop-runtime.js';
-import { ModelCenter } from './model-center.jsx';
+import { ModelCenter, prepareSettings } from './model-center.jsx';
 import { OnboardingTour, WelcomeDialog, shouldStartOnboarding } from './onboarding-tour.jsx';
 import startupLight from '../../assets/coreader-startup-light.webm?url';
 import startupDark from '../../assets/coreader-startup-dark.webm?url';
@@ -121,39 +123,26 @@ function formatMegabytes(bytes) {
   return (Math.max(0, Number(bytes) || 0) / (1024 * 1024)).toFixed(1);
 }
 
-function ReleaseNotes({ notes }) {
-  if (!notes) {
-    return <p className="update-notes-empty">暂无详细更新日志，可点击下方「前往 Release 页面」查看完整说明。</p>;
+function ReleaseNotesLink({ href, baseUrl, children }) {
+  let url;
+  try { url = href ? new URL(href, baseUrl) : null; } catch { return children; }
+  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) return children;
+  return <a href={url.href} onClick={(event) => {
+    event.preventDefault();
+    void api.openLink(url.href).catch(() => {});
+  }}>{children}</a>;
+}
+
+function ReleaseNotes({ notes, url }) {
+  if (notes?.trim()) {
+    return <div className="update-notes-body">
+      <ReactMarkdown skipHtml remarkPlugins={[remarkGfm]} components={{
+        a: ({ href, children }) => <ReleaseNotesLink href={href} baseUrl={url}>{children}</ReleaseNotesLink>,
+        img: () => null,
+      }}>{notes}</ReactMarkdown>
+    </div>;
   }
-  const blocks = [];
-  let listItems = [];
-  const flushList = (keyBase) => {
-    if (!listItems.length) return;
-    blocks.push(<ul key={'ul-' + keyBase}>{listItems}</ul>);
-    listItems = [];
-  };
-  notes.split(/\r?\n/).forEach((rawLine, index) => {
-    const line = rawLine.trim();
-    if (!line) {
-      flushList(index);
-      return;
-    }
-    const heading = /^#{1,4}\s+(.+)$/.exec(line);
-    if (heading) {
-      flushList(index);
-      blocks.push(<h4 key={'h-' + index}>{heading[1]}</h4>);
-      return;
-    }
-    const bullet = /^[-*•]\s+(.+)$/.exec(line);
-    if (bullet) {
-      listItems.push(<li key={'li-' + index}>{bullet[1]}</li>);
-      return;
-    }
-    flushList(index);
-    blocks.push(<p key={'p-' + index}>{line}</p>);
-  });
-  flushList('end');
-  return <div className="update-notes-body">{blocks}</div>;
+  return <p className="update-notes-empty">暂时无法读取更新说明，可点击下方「前往 Release 页面」查看。</p>;
 }
 
 function UpdateDialog({ update, currentVersion, state, onStart, onCancelDownload, onIgnore, onClose }) {
@@ -201,7 +190,7 @@ function UpdateDialog({ update, currentVersion, state, onStart, onCancelDownload
         onClick={busy ? onClose : handleIgnore}>×</button>
     </header>
     <div className="update-notes-box">
-      <ReleaseNotes notes={update.notes} />
+      <ReleaseNotes notes={update.notes} url={update.url} />
     </div>
     {busy && (
       <div className="update-progress-box" role="status">
@@ -238,6 +227,8 @@ function UpdateDialog({ update, currentVersion, state, onStart, onCancelDownload
     </footer>
   </dialog>;
 }
+
+const MemoReader = React.memo(Reader);
 
 class ReaderRecovery extends React.Component {
   state = { failed: false, retried: false };
@@ -287,14 +278,25 @@ function App({ issue: startupIssue, onReady }) {
   const [startupDone, setStartupDone] = useState(false);
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
 
-  const openModelCenter = (target) => {
+  useEffect(() => {
+    if (!startupDone) return;
+    const warm = () => prepareSettings(api);
+    if (window.requestIdleCallback) {
+      const task = window.requestIdleCallback(warm, { timeout: 1500 });
+      return () => window.cancelIdleCallback(task);
+    }
+    const timer = setTimeout(warm, 300);
+    return () => clearTimeout(timer);
+  }, [startupDone]);
+
+  const openModelCenter = React.useCallback((target) => {
     const opts = target && typeof target === 'object' && ('tab' in target || 'section' in target) ? target : {};
     setModelCenter({ tab: opts.tab || 'models', section: opts.section || '', nonce: Date.now() });
-  };
-  const openUpdateDetails = () => {
+  }, []);
+  const openUpdateDetails = React.useCallback(() => {
     setModelCenter(null);
     setUpdateModalOpen(true);
-  };
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -417,7 +419,7 @@ function App({ issue: startupIssue, onReady }) {
       <span>{issue}</span><button className="quiet" aria-label="关闭提示" onClick={() => setIssue('')}>×</button>
     </aside>}
     <ReaderRecovery onRetry={() => setPassword(null)}>
-      <Reader t={translate} version={version} availableUpdate={update} updateState={updateState} onOpenUpdate={openUpdateDetails} nativeFullscreen={nativeFullscreen} modelRevision={revision} onModelSettings={openModelCenter} onPdfPassword={setPassword} />
+      <MemoReader t={translate} version={version} availableUpdate={update} updateState={updateState} onOpenUpdate={openUpdateDetails} nativeFullscreen={nativeFullscreen} modelRevision={revision} onModelSettings={openModelCenter} onPdfPassword={setPassword} />
     </ReaderRecovery>
     {password && <PdfPassword request={password} onClose={() => setPassword(null)} />}
     {update && updateModalOpen && <UpdateDialog

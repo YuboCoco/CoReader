@@ -381,18 +381,101 @@ html[data-elr-aurora-mode="off"] .polar-night__band {
 .elr-view.elr-library-view.polar-night { background-image: none; }
 html[data-elr-bing-wallpaper="on"] .polar-night__backdrop { display: none; }
 
-:is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark) :is(.elr-body, .elr-main, .elr-side, .elr-feature-workspace, .elr-pdf-wrap) {
+:is(.elr-view, .pl-home):not([data-elr-scene]):is(.elr-tone-prism-light, .elr-tone-prism-dark) :is(.elr-body, .elr-main, .elr-side, .elr-feature-workspace, .elr-pdf-wrap) {
   background: transparent;
 }
 
-:is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark) :is(.elr-head, .elr-toolbar, .elr-tabs) {
+:is(.elr-view, .pl-home):not([data-elr-scene]):is(.elr-tone-prism-light, .elr-tone-prism-dark) :is(.elr-head, .elr-toolbar, .elr-tabs) {
   background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 56%, transparent);
   backdrop-filter: blur(10px) saturate(130%);
   -webkit-backdrop-filter: blur(10px) saturate(130%);
 }
 
-:is(.elr-view, .pl-home):is(.elr-tone-prism-light, .elr-tone-prism-dark) .elr-card-head.elr-workspace-head::before {
+:is(.elr-view, .pl-home):not([data-elr-scene]):is(.elr-tone-prism-light, .elr-tone-prism-dark) .elr-card-head.elr-workspace-head::before {
   background: linear-gradient(180deg, color-mix(in srgb, var(--dsw-alias-bg-base) 68%, transparent) 0%, color-mix(in srgb, var(--dsw-alias-bg-base) 26%, transparent) 58%, transparent 100%);
+}
+
+/* Theme artwork spans the reading workspace, behind both the pages and the glass dock. */
+@media (prefers-contrast: no-preference) and (forced-colors: none) {
+  html:not([data-elr-bing-wallpaper="on"]) .elr-view[data-elr-scene] {
+    position: relative;
+    isolation: isolate;
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: -2;
+      pointer-events: none;
+      background-image: var(--elr-board-scene, url("../../assets/reading-patterns/ivory-window-light.jpg"));
+      background-size: cover;
+      background-position: center bottom;
+      background-repeat: no-repeat;
+      opacity: var(--elr-board-scene-opacity, .82);
+    }
+    :is(.elr-body, .elr-main, .elr-side, .elr-feature-workspace, .elr-pdf-wrap) { background: transparent; }
+    :is(.elr-head, .elr-toolbar, .elr-tabs) {
+      background: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 50%, transparent);
+    }
+    .elr-card-head.elr-workspace-head::before {
+      background: linear-gradient(180deg, color-mix(in srgb, var(--dsw-alias-bg-base) 62%, transparent) 0%,
+        color-mix(in srgb, var(--dsw-alias-bg-base) 24%, transparent) 58%, transparent 100%);
+    }
+  }
+  .elr-view[data-elr-scene="scene-green"] {
+    --elr-board-scene: url("../../assets/reading-patterns/pine-valley.jpg");
+    --elr-board-scene-opacity: .88;
+  }
+  .elr-view[data-elr-scene="scene-amber"] {
+    --elr-board-scene: url("../../assets/reading-patterns/wheat-field.jpg");
+    --elr-board-scene-opacity: .76;
+  }
+  .elr-view[data-elr-scene="scene-blue"] {
+    --elr-board-scene: url("../../assets/reading-patterns/rainwashed-lake.jpg");
+  }
+  .elr-view[data-elr-scene="scene-pink"] {
+    --elr-board-scene: url("../../assets/reading-patterns/rose-garden.jpg");
+  }
+  .elr-view[data-elr-scene="scene-prism"] {
+    --elr-board-scene: url("../../assets/reading-patterns/prism-light-room.jpg");
+    --elr-board-scene-opacity: .7;
+  }
+  .elr-view[data-elr-scene="scene-duo-blue"] {
+    --elr-board-scene: url("../../assets/reading-patterns/porcelain-still-life.jpg");
+  }
+  .elr-view[data-elr-scene="scene-duo-orange"] {
+    --elr-board-scene: url("../../assets/reading-patterns/orange-grove.jpg");
+    --elr-board-scene-opacity: .76;
+  }
+  .elr-view[data-elr-scene="scene-duo-green"] {
+    --elr-board-scene: url("../../assets/reading-patterns/oat-meadow.jpg");
+  }
+  .elr-view[data-elr-scene="scene-duo-purple"] {
+    --elr-board-scene: url("../../assets/reading-patterns/violet-hills.jpg");
+  }
+  .elr-view[data-elr-scene="scene-slate"] {
+    --elr-board-scene: url("../../assets/reading-patterns/night-slate.webp");
+    --elr-board-scene-opacity: 1;
+  }
+  .elr-view[data-elr-scene="scene-navy"] {
+    --elr-board-scene: url("../../assets/reading-patterns/night-navy.webp");
+    --elr-board-scene-opacity: 1;
+  }
+  .elr-view[data-elr-scene="scene-ink"] {
+    --elr-board-scene: url("../../assets/reading-patterns/night-ink.webp");
+    --elr-board-scene-opacity: 1;
+  }
+  .elr-view[data-elr-scene="scene-forest"] {
+    --elr-board-scene: url("../../assets/reading-patterns/night-forest.webp");
+    --elr-board-scene-opacity: 1;
+  }
+  .elr-view[data-elr-scene="scene-plum"] {
+    --elr-board-scene: url("../../assets/reading-patterns/night-plum.webp");
+    --elr-board-scene-opacity: 1;
+  }
+  .elr-view[data-elr-scene="scene-ember"] {
+    --elr-board-scene: url("../../assets/reading-patterns/night-ember.webp");
+    --elr-board-scene-opacity: 1;
+  }
 }
 
 /* Bing Daily Wallpaper layer + dynamic accent tokens */
@@ -509,7 +592,7 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"]
 }
 
 @media (hover: hover) {
-  [data-elr-liquid]:hover { --elr-liquid-hover: 1.14; }
+  [data-elr-liquid]:hover:where(:not(.elr-sec, [data-elr-floating-card], [data-elr-docked-card])) { --elr-liquid-hover: 1.14; }
 }
 
 [data-elr-liquid-ink="light"] {
@@ -656,4 +739,94 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"]
   ) {
     corner-shape: round;
   }
+}
+
+/* The picker uses tiny crops so opening it never decodes full wallpapers. */
+[data-tone-preview="slate"] { --tone-preview: #2a303a; }
+[data-tone-preview="default"] { --tone-preview: linear-gradient(125deg, #f2f5fa 50%, #253042 50%); }
+[data-tone-preview="blue"] { --tone-preview: #d4e5f7; }
+[data-tone-preview="green"] { --tone-preview: #d5ebdd; }
+[data-tone-preview="amber"] { --tone-preview: #f4e3c5; }
+[data-tone-preview="pink"] { --tone-preview: #f5dbe3; }
+[data-tone-preview="prism-light"] { --tone-preview: linear-gradient(130deg, #99dcff, #e4e4ff 38%, #ffbbdb 72%, #ffe4ab); }
+[data-tone-preview="navy"] { --tone-preview: #172235; }
+[data-tone-preview="ink"] { --tone-preview: #1c2026; }
+[data-tone-preview="forest"] { --tone-preview: #182821; }
+[data-tone-preview="plum"] { --tone-preview: #251d31; }
+[data-tone-preview="ember"] { --tone-preview: #2d1f1b; }
+[data-tone-preview="prism-dark"] { --tone-preview: linear-gradient(135deg, #183d54, #47c9ad 42%, #5f83df 68%, #7751a9); }
+[data-tone-preview="duo-blue"] { --tone-preview: linear-gradient(135deg, #f8fbff 50%, #1c3554 50%); }
+[data-tone-preview="duo-orange"] { --tone-preview: linear-gradient(135deg, #f5f5f5 50%, #5c3322 50%); }
+[data-tone-preview="duo-green"] { --tone-preview: linear-gradient(135deg, #faf8f2 50%, #234232 50%); }
+[data-tone-preview="duo-purple"] { --tone-preview: linear-gradient(135deg, #f4f3f8 50%, #382a52 50%); }
+[data-tone-preview="scene-ivory"] { --tone-preview: url("../../assets/reading-patterns/ivory-window-light-thumb.webp"); }
+[data-tone-preview="scene-blue"] { --tone-preview: url("../../assets/reading-patterns/rainwashed-lake-thumb.webp"); }
+[data-tone-preview="scene-green"] { --tone-preview: url("../../assets/reading-patterns/pine-valley-thumb.webp"); }
+[data-tone-preview="scene-amber"] { --tone-preview: url("../../assets/reading-patterns/wheat-field-thumb.webp"); }
+[data-tone-preview="scene-pink"] { --tone-preview: url("../../assets/reading-patterns/rose-garden-thumb.webp"); }
+[data-tone-preview="scene-duo-blue"] { --tone-preview: url("../../assets/reading-patterns/porcelain-still-life-thumb.webp"); }
+[data-tone-preview="scene-duo-orange"] { --tone-preview: url("../../assets/reading-patterns/orange-grove-thumb.webp"); }
+[data-tone-preview="scene-duo-green"] { --tone-preview: url("../../assets/reading-patterns/oat-meadow-thumb.webp"); }
+[data-tone-preview="scene-duo-purple"] { --tone-preview: url("../../assets/reading-patterns/violet-hills-thumb.webp"); }
+[data-tone-preview="scene-prism"] { --tone-preview: url("../../assets/reading-patterns/prism-light-room-thumb.webp"); }
+[data-tone-preview="scene-slate"] { --tone-preview: url("../../assets/reading-patterns/night-slate-thumb.webp"); }
+[data-tone-preview="scene-navy"] { --tone-preview: url("../../assets/reading-patterns/night-navy-thumb.webp"); }
+[data-tone-preview="scene-ink"] { --tone-preview: url("../../assets/reading-patterns/night-ink-thumb.webp"); }
+[data-tone-preview="scene-forest"] { --tone-preview: url("../../assets/reading-patterns/night-forest-thumb.webp"); }
+[data-tone-preview="scene-plum"] { --tone-preview: url("../../assets/reading-patterns/night-plum-thumb.webp"); }
+[data-tone-preview="scene-ember"] { --tone-preview: url("../../assets/reading-patterns/night-ember-thumb.webp"); }
+
+.elr-tone-grid [data-tone-preview] {
+  flex: none;
+  width: 32px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--tone-preview) center / cover;
+  box-shadow: inset 0 0 0 1px rgb(128 138 153 / .24);
+}
+html:root .elr-tone-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+  gap: 3px;
+}
+html:root .elr-tone-grid .elr-theme-chip {
+  border-radius: 9px;
+  padding: 6px;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+}
+html:root .elr-tone-grid .elr-theme-chip:hover {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
+}
+html:root .elr-tone-grid .elr-theme-chip[aria-pressed="true"] {
+  background: linear-gradient(150deg, rgb(255 255 255 / .14), transparent),
+    color-mix(in srgb, var(--dsw-alias-brand-primary) 17%, transparent);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: inset 0 1px 1px rgb(255 255 255 / .22), 0 1px 4px rgb(0 0 0 / .08);
+}
+html:root .elr-tone-grid .elr-theme-chip[aria-pressed="true"]::after {
+  content: "";
+  width: 9px;
+  height: 5px;
+  margin: 0 3px 3px auto;
+  border: solid var(--dsw-alias-brand-primary);
+  border-width: 0 0 2px 2px;
+  transform: rotate(-45deg);
+  flex: none;
+}
+html:root .elr-theme-menu-sublabel:has(+ .elr-tone-grid) { margin: 7px 6px 0; }
+@supports (appearance: base-select) {
+  .elr-tone-select::before, .elr-tone-select option::before {
+    content: "";
+    flex: none;
+    width: 32px;
+    height: 20px;
+    border-radius: 5px;
+    background: var(--tone-preview) center / cover;
+    box-shadow: inset 0 0 0 1px rgb(128 138 153 / .24);
+  }
+  html:root select.elr-tone-select optgroup { padding: 9px 4px 2px; }
+  html:root select.elr-tone-select option { padding: 6px 8px; gap: 9px; }
+  html:root select.elr-tone-select option::checkmark { order: 1; margin-inline-start: auto; }
 }

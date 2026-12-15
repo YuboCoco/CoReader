@@ -1,9 +1,16 @@
 use crate::crypto::{constant_time_eq, random_hex};
 use crate::http_client::{self, HttpRequest};
 use crate::library::Library;
+use image::codecs::{
+    jpeg::JpegEncoder,
+    png::{PngDecoder, PngEncoder},
+    webp::WebPDecoder,
+};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -58,6 +65,121 @@ pub fn is_album_image_name(name: &str) -> bool {
         return false;
     }
     album_mime_type(name).is_some()
+}
+
+const ALBUM_THUMBNAIL_MAX_EDGE: u32 = 2048;
+const ALBUM_THUMBNAIL_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(PartialEq, Eq)]
+struct AlbumThumbnailKey {
+    path: PathBuf,
+    modified: SystemTime,
+    bytes: u64,
+    width: u32,
+    height: Option<u32>,
+}
+
+struct AlbumThumbnail {
+    mime: &'static str,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct AlbumThumbnails {
+    entries: VecDeque<(AlbumThumbnailKey, Arc<AlbumThumbnail>)>,
+    bytes: usize,
+}
+
+impl AlbumThumbnails {
+    fn get(
+        &mut self, path: &Path, mime: &str, width: u32, height: Option<u32>,
+    ) -> Option<Arc<AlbumThumbnail>> {
+        let metadata = path.metadata().ok()?;
+        let modified = metadata.modified().ok()?;
+        let key = AlbumThumbnailKey {
+            path: path.to_owned(), modified, bytes: metadata.len(), width, height,
+        };
+        if let Some(i) = self.entries.iter().position(|(entry, _)| *entry == key) {
+            let entry = self.entries.remove(i)?;
+            let thumbnail = Arc::clone(&entry.1);
+            self.entries.push_back(entry);
+            return Some(thumbnail);
+        }
+        let thumbnail = Arc::new(make_album_thumbnail(path, mime, width, height)?);
+        let size = thumbnail.bytes.len();
+        while self.bytes + size > ALBUM_THUMBNAIL_CACHE_BYTES || self.entries.len() >= 96 {
+            let Some((_, removed)) = self.entries.pop_front() else { break };
+            self.bytes -= removed.bytes.len();
+        }
+        if size <= ALBUM_THUMBNAIL_CACHE_BYTES {
+            self.bytes += size;
+            self.entries.push_back((key, Arc::clone(&thumbnail)));
+        }
+        Some(thumbnail)
+    }
+}
+
+fn make_album_thumbnail(path: &Path, mime: &str, width: u32, height: Option<u32>) -> Option<AlbumThumbnail> {
+    let file = BufReader::new(File::open(path).ok()?);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(12_000);
+    limits.max_image_height = Some(12_000);
+    limits.max_alloc = Some(160 * 1024 * 1024);
+    let mut decoder: Box<dyn ImageDecoder> = match mime {
+        "image/png" => {
+            let decoder = PngDecoder::with_limits(file, limits.clone()).ok()?;
+            if decoder.is_apng().ok()? { return None; }
+            Box::new(decoder)
+        }
+        "image/webp" => {
+            let decoder = WebPDecoder::new(file).ok()?;
+            if decoder.has_animation() { return None; }
+            Box::new(decoder)
+        }
+        "image/jpeg" | "image/bmp" => {
+            let mut reader = ImageReader::new(file).with_guessed_format().ok()?;
+            reader.limits(limits.clone());
+            Box::new(reader.into_decoder().ok()?)
+        }
+        _ => return None,
+    };
+    decoder.set_limits(limits).ok()?;
+    let orientation = decoder.orientation().ok()?;
+    let (mut source_width, mut source_height) = decoder.dimensions();
+    if matches!(orientation, Orientation::Rotate90 | Orientation::Rotate270
+        | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH)
+    {
+        std::mem::swap(&mut source_width, &mut source_height);
+    }
+    let x_scale = f64::from(width) / f64::from(source_width);
+    // Match object-fit: cover while preserving the source aspect ratio.
+    let scale = height.map_or(x_scale, |h| x_scale.max(f64::from(h) / f64::from(source_height)))
+        .min(f64::from(ALBUM_THUMBNAIL_MAX_EDGE) / f64::from(source_width.max(source_height)));
+    if scale >= 1.0 { return None; }
+    let profile = decoder.icc_profile().ok().flatten();
+    let mut photo = DynamicImage::from_decoder(decoder).ok()?;
+    photo.apply_orientation(orientation);
+    let scaled = |side: u32| (f64::from(side) * scale).round().max(1.0) as u32;
+    let (thumb_width, thumb_height) = (scaled(photo.width()), scaled(photo.height()));
+    let preview = if scale <= 0.5 {
+        photo.thumbnail_exact(thumb_width, thumb_height)
+    } else {
+        photo.resize_exact(thumb_width, thumb_height, image::imageops::FilterType::Triangle)
+    };
+    let mut bytes = Vec::new();
+    let mime = if preview.color().has_alpha() {
+        let mut encoder = PngEncoder::new(&mut bytes);
+        if let Some(profile) = profile { let _ = encoder.set_icc_profile(profile); }
+        let pixels = preview.into_rgba8();
+        encoder.write_image(&pixels, pixels.width(), pixels.height(), image::ExtendedColorType::Rgba8).ok()?;
+        "image/png"
+    } else {
+        let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 86);
+        if let Some(profile) = profile { let _ = encoder.set_icc_profile(profile); }
+        encoder.encode_image(&preview.into_rgb8()).ok()?;
+        "image/jpeg"
+    };
+    Some(AlbumThumbnail { mime, bytes })
 }
 
 pub fn ambient_mime_type(name: &str) -> Option<&'static str> {
@@ -759,6 +881,7 @@ pub struct MediaServer {
     pub assets_dir: PathBuf,
     pub bing: BingStore,
     pub allowed_origins: Arc<Mutex<HashSet<String>>>,
+    album_thumbnails: Arc<Mutex<AlbumThumbnails>>,
 }
 
 impl MediaServer {
@@ -788,6 +911,7 @@ impl MediaServer {
             assets_dir,
             bing,
             allowed_origins: Arc::new(Mutex::new(origins)),
+            album_thumbnails: Arc::default(),
         };
         let state = server.clone();
         std::thread::spawn(move || {
@@ -1029,6 +1153,22 @@ fn handle_connection(mut stream: TcpStream, server: &MediaServer) -> std::io::Re
             return send_empty(&mut stream, "404 Not Found", &cors);
         };
         let mime = album_mime_type(&name).unwrap_or("application/octet-stream");
+        let dimension = |param: &str| url.query_pairs().find(|(key, _)| key == param)
+            .and_then(|(_, value)| value.parse::<u32>().ok()).filter(|&value| value > 0)
+            .map(|value| value.clamp(32, ALBUM_THUMBNAIL_MAX_EDGE));
+        if let Some(width) = dimension("w") {
+            let thumbnail = server.album_thumbnails.lock().ok()
+                .and_then(|mut cache| cache.get(&target, mime, width, dimension("h")));
+            if let Some(thumbnail) = thumbnail {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\n{cors}Content-Type: {}\r\nContent-Length: {}\r\n\r\n",
+                    thumbnail.mime, thumbnail.bytes.len(),
+                );
+                stream.write_all(head.as_bytes())?;
+                if method != "HEAD" { stream.write_all(&thumbnail.bytes)?; }
+                return Ok(());
+            }
+        }
         return stream_file(&mut stream, &target, mime, &cors, method == "HEAD");
     }
 
@@ -1104,5 +1244,21 @@ mod tests {
         assert!(is_ambient_audio_path("rain/light-rain.mp3"));
         assert!(!is_ambient_audio_path("../rain/light-rain.mp3"));
         assert!(!is_ambient_audio_path("C:/evil.mp3"));
+    }
+
+    #[test]
+    fn album_preview_covers_the_card_and_reuses_the_cached_result() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/photo/2.jpg");
+        let mut cache = AlbumThumbnails::default();
+        let preview = cache.get(&source, "image/jpeg", 512, Some(512)).unwrap();
+        let repeat = cache.get(&source, "image/jpeg", 512, Some(512)).unwrap();
+        assert!(Arc::ptr_eq(&preview, &repeat));
+
+        let photo = image::load_from_memory(&preview.bytes).unwrap();
+        assert_eq!(photo.height(), 512);
+        assert!(photo.width() > 512 && photo.width() <= ALBUM_THUMBNAIL_MAX_EDGE);
+        let picker = cache.get(&source, "image/jpeg", 360, None).unwrap();
+        assert_eq!(image::load_from_memory(&picker.bytes).unwrap().width(), 360);
+        assert_eq!(cache.bytes, preview.bytes.len() + picker.bytes.len());
     }
 }

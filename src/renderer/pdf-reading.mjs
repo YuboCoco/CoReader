@@ -545,6 +545,26 @@ export function paragraphTermContext(blocks, index, term) {
     + afterLabel + termContextWindow(following, 0, 0, afterLimit);
 }
 
+// Keep the current page while the boundary is inside the middle 10%.
+// Read only the offsets along the binary search path, including on long PDFs.
+export function translationPageIndex(count, start, current, top, height, extent) {
+  if (top <= 0 || count < 2) return 0;
+  if (top + height >= extent - 1) return count - 1;
+  const index = Math.max(0, Math.min(count - 1, current));
+  const lower = top + height * .55;
+  const upper = top + height * .45;
+  const boundary = start(index);
+  if (boundary > upper && boundary < lower) return index;
+  const line = boundary >= lower ? lower - .001 : upper;
+  let low = 0, high = count - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (start(mid) <= line) low = mid;
+    else high = mid - 1;
+  }
+  return low;
+}
+
 export function sourceScrollOffset(current, pageStart, pageEnd, viewportSize, focusStart, focusEnd, inset = 0) {
   let next = current;
   if (!Number.isFinite(focusStart)) next = pageStart;

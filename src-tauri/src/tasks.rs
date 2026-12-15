@@ -46,6 +46,7 @@ struct SummaryDraft {
 struct JobState {
     route: String,
     paper: Option<String>,
+    parallel_paragraph: bool,
     cancel: Arc<AtomicBool>,
     done: bool,
     progress: Option<ProgressState>,
@@ -97,6 +98,9 @@ impl TaskManager {
             };
             self.library.paper(pid).map_err(|_| "无效的文献任务。")?;
         }
+        let parallel_paragraph = route == "translate"
+            && paper.is_some()
+            && input.get("parallelParagraph").and_then(Value::as_bool) == Some(true);
 
         let mut map = self.jobs.lock().map_err(|_| "任务调度器不可用。")?;
         // Prune finished jobs older than 120s
@@ -113,7 +117,12 @@ impl TaskManager {
         }
         for existing in map.values() {
             if let Ok(st) = existing.lock() {
-                if !st.done && st.paper == paper && st.route == route {
+                if !st.done
+                    && !st.cancel.load(Ordering::Acquire)
+                    && st.paper == paper
+                    && st.route == route
+                    && st.parallel_paragraph == parallel_paragraph
+                {
                     return Err("当前文献已有同类任务在运行。".into());
                 }
             }
@@ -123,6 +132,7 @@ impl TaskManager {
         let job = Arc::new(Mutex::new(JobState {
             route: route.to_string(),
             paper,
+            parallel_paragraph,
             cancel: cancel.clone(),
             done: false,
             progress: None,
@@ -1603,6 +1613,41 @@ mod tests {
         let ok = split_parallel_result("第一段译文 [[COREADER_PAGE_BREAK]] 第二段译文").unwrap();
         assert_eq!(ok, vec!["第一段译文", "第二段译文"]);
         assert!(split_parallel_result("只有一段").is_err());
+    }
+
+    #[test]
+    fn parallel_paragraph_job_can_start_while_bulk_translation_is_running() {
+        let dir = std::env::temp_dir().join(format!("coreader-parallel-jobs-{}", uuid::Uuid::new_v4()));
+        let library = Library::open_standalone(&dir).unwrap();
+        let pdf = dir.join("paper.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\nbody\n%%EOF\n").unwrap();
+        let imported = library.import_file(pdf.to_str().unwrap(), None, true).unwrap();
+        let paper = imported["id"].as_str().unwrap();
+        let manager = TaskManager::new(
+            library.clone(),
+            ModelCenter::new(library),
+            LocalInference::default(),
+        );
+        manager.jobs.lock().unwrap().insert(
+            uuid::Uuid::new_v4().to_string(),
+            Arc::new(Mutex::new(JobState {
+                route: "translate".into(),
+                paper: Some(paper.into()),
+                parallel_paragraph: false,
+                cancel: Arc::new(AtomicBool::new(false)),
+                done: false,
+                progress: None,
+                result: None,
+                error: None,
+                finished_at: None,
+            })),
+        );
+        assert!(manager.start("translate", json!({ "paper": paper }), uuid::Uuid::new_v4().to_string()).is_err());
+        let request = uuid::Uuid::new_v4().to_string();
+        let started = manager.start("translate", json!({
+            "paper": paper, "parallelParagraph": true,
+        }), request.clone()).unwrap();
+        assert_eq!(started["id"], request);
     }
 
     #[test]

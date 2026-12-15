@@ -8,6 +8,7 @@
 
   --duration-sm: 180ms;
   --duration-column: 220ms;
+  --duration-dock-column: 260ms;
   --duration-md: 300ms;
   --duration-lg: 420ms;
   --duration-exit-sm: 150ms;

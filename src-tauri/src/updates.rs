@@ -1,5 +1,6 @@
 use crate::crypto::hex_encode;
 use crate::http_client::{self, HttpRequest};
+use dom_query::Document;
 use semver::Version;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -13,6 +14,43 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_RELEASES_API: &str = "https://api.github.com/repos/YuboCoco/CoReader/releases/latest";
 const DEFAULT_RELEASES_WEB: &str = "https://github.com/YuboCoco/CoReader/releases/latest";
+
+fn release_notes_from_page(page: &str) -> Option<String> {
+    let document = Document::from(page);
+    let notes = document.select_single("[data-test-selector='body-content'].markdown-body");
+    let body = notes.nodes().first()?.md(Some(&["script", "style", "meta", "head", "template", "iframe", "svg", "img"]));
+    (!body.trim().is_empty()).then(|| body.trim().to_owned())
+}
+
+fn fetch_release_notes(url: &url::Url, current_version: &str) -> Option<String> {
+    let mut req = HttpRequest::get(url.as_str());
+    req.timeout = Duration::from_secs(5);
+    req.follow_redirects = false;
+    req.headers.push(("Accept".into(), "text/html".into()));
+    req.headers.push(("User-Agent".into(), format!("CoReader/{current_version}")));
+    let mut page = Vec::new();
+    let response = http_client::send_stream(&req, |chunk| {
+        if page.len() + chunk.len() > 2 * 1024 * 1024 {
+            return Err("发布页内容超出大小限制。".into());
+        }
+        page.extend_from_slice(chunk);
+        Ok(())
+    }).ok()?;
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    release_notes_from_page(std::str::from_utf8(&page).ok()?)
+}
+
+#[cfg(debug_assertions)]
+fn local_release_page_fixture(api_endpoint: &str) -> Option<String> {
+    let api = url::Url::parse(api_endpoint).ok()?;
+    let web = url::Url::parse(&std::env::var("COREADER_UPDATE_WEB_URL").ok()?).ok()?;
+    if !matches!(api.host_str(), Some("127.0.0.1" | "localhost")) || api.origin() != web.origin() {
+        return None;
+    }
+    Some(web.into())
+}
 
 /// Coalesces high-frequency download chunk callbacks into smooth UI progress events,
 /// always preserving the initial download-start event and the final 100% completion event.
@@ -179,10 +217,14 @@ impl UpdateManager {
         let custom_endpoint = std::env::var("COREADER_UPDATE_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        #[cfg(debug_assertions)]
+        let local_web = custom_endpoint.as_deref().and_then(local_release_page_fixture);
+        #[cfg(not(debug_assertions))]
+        let local_web: Option<String> = None;
         self.check_at(
             current_version,
             custom_endpoint.as_deref().unwrap_or(DEFAULT_RELEASES_API),
-            custom_endpoint.is_none().then_some(DEFAULT_RELEASES_WEB),
+            custom_endpoint.is_none().then_some(DEFAULT_RELEASES_WEB).or(local_web.as_deref()),
         )
     }
 
@@ -198,22 +240,33 @@ impl UpdateManager {
             .push(("Accept".into(), "application/vnd.github+json".into()));
         req.headers
             .push(("User-Agent".into(), format!("CoReader/{current_version}")));
-        let api_failure = match http_client::send(&req) {
+        let mut release = match http_client::send(&req) {
             Ok(resp) if (200..300).contains(&resp.status) => {
-                return self.parse_api_release(current_version, &resp.body);
+                self.parse_api_release(current_version, &resp.body)?
             }
-            Ok(resp) if matches!(resp.status, 403 | 429) || resp.status >= 500 => {
-                format!("HTTP {}", resp.status)
+            result => {
+                let failure = match result {
+                    Ok(resp) if matches!(resp.status, 403 | 429) || resp.status >= 500 => format!("HTTP {}", resp.status),
+                    Ok(resp) => return Err(format!("检查更新失败（HTTP {}）。", resp.status)),
+                    Err(err) => err,
+                };
+                let web_latest_url = web_latest_url.ok_or_else(|| format!("检查更新失败（{failure}）。"))?;
+                self.check_via_web_redirect(current_version, web_latest_url).map_err(|err| {
+                    format!("更新 API 不可用（{failure}），GitHub 发布页回退失败。{err}")
+                })?
             }
-            Ok(resp) => return Err(format!("检查更新失败（HTTP {}）。", resp.status)),
-            Err(err) => err,
         };
-        if let Some(web_latest_url) = web_latest_url {
-            return self.check_via_web_redirect(current_version, web_latest_url).map_err(|err| {
-                format!("更新 API 不可用（{api_failure}），GitHub 发布页回退失败。{err}")
+        if release["available"].as_bool() == Some(true) && release["notes"].as_str().unwrap_or("").trim().is_empty() {
+            let notes = web_latest_url.and_then(|base| {
+                let version = release["version"].as_str()?;
+                let url = url::Url::parse(base).ok()?.join(&format!("tag/v{version}")).ok()?;
+                fetch_release_notes(&url, current_version)
             });
+            if let Some(notes) = notes {
+                release["notes"] = Value::String(notes);
+            }
         }
-        Err(format!("检查更新失败（{api_failure}）。"))
+        Ok(release)
     }
 
     fn parse_api_release(&self, current_version: &str, body: &[u8]) -> Result<Value, String> {
@@ -643,16 +696,22 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let sums_body = format!("{hash}  CoReader-0.2.6-Setup-win-x64.exe\n");
         let server = std::thread::spawn(move || {
-            for (idx, stream) in listener.incoming().flatten().take(8).enumerate() {
+            for (idx, stream) in listener.incoming().flatten().take(13).enumerate() {
                 let mut s = stream;
                 let mut buf = [0u8; 2048];
                 let len = s.read(&mut buf).unwrap();
                 let request = String::from_utf8_lossy(&buf[..len]);
                 let (path, status, headers, body) = match idx {
-                    0 | 3 | 5 => ("/api/latest", "403 Forbidden", "", ""),
-                    1 | 4 | 6 => ("/releases/latest", "302 Found", "Location: /releases/tag/v0.2.6\r\n", ""),
-                    2 => ("/releases/download/v0.2.6/SHA256SUMS.txt", "200 OK", "", sums_body.as_str()),
-                    _ => ("/releases/download/v0.2.6/SHA256SUMS.txt", "404 Not Found", "", ""),
+                    0 | 4 | 6 | 9 => ("/api/latest", "403 Forbidden", "", ""),
+                    1 | 5 | 7 | 10 => ("/releases/latest", "302 Found", "Location: /releases/tag/v0.2.6\r\n", ""),
+                    2 | 11 => ("/releases/download/v0.2.6/SHA256SUMS.txt", "200 OK", "", sums_body.as_str()),
+                    3 => ("/releases/tag/v0.2.6", "200 OK", "", r#"<main>
+                      <nav>站点导航</nav>
+                      <div data-pjax="true" data-test-selector="body-content" class="markdown-body tmp-my-3">
+                        <h2>更新内容</h2><ul><li><strong>阅读器</strong>支持新版说明 &amp; 跳转。</li></ul>
+                      </div><details>Assets</details></main>"#),
+                    8 => ("/releases/download/v0.2.6/SHA256SUMS.txt", "404 Not Found", "", ""),
+                    _ => ("/releases/tag/v0.2.6", "404 Not Found", "", ""),
                 };
                 assert!(request.starts_with(&format!("GET {path} ")), "{request}");
                 write!(s, "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -668,6 +727,9 @@ mod tests {
         assert_eq!(res["version"], "0.2.6");
         assert_eq!(res["assetName"], "CoReader-0.2.6-Setup-win-x64.exe");
         assert_eq!(res["sha256"], hash);
+        let notes = res["notes"].as_str().unwrap();
+        assert!(notes.contains("## 更新内容") && notes.contains("**阅读器**") && notes.contains("& 跳转"));
+        assert!(!notes.contains("站点导航") && !notes.contains("Assets"));
         assert_eq!(
             res["downloadUrl"],
             format!("{origin}/releases/download/v0.2.6/CoReader-0.2.6-Setup-win-x64.exe")
@@ -675,6 +737,10 @@ mod tests {
         assert_eq!(mgr.check_at("0.2.6", &api, Some(&web)).unwrap()["available"], false);
         let err = mgr.check_at("0.2.5", &api, Some(&web)).unwrap_err();
         assert!(err.contains("HTTP 403") && err.contains("校验清单") && err.contains("HTTP 404"), "{err}");
+        let missing_notes = mgr.check_at("0.2.5", &api, Some(&web)).unwrap();
+        assert_eq!(missing_notes["available"], true);
+        assert_eq!(missing_notes["notes"], "");
+        assert_eq!(missing_notes["sha256"], hash);
         server.join().unwrap();
     }
 }

@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { watchFloatingSurface } from './floating-surface.js';
 import { postReader, readStore, writeStore } from './desktop-runtime.js';
 import { blockForAnchor, chapterRange, embeddedOutline, flattenOutline, outlineAt, outlineFromHeadings, paragraphBlocks,
-  sourceScrollOffset } from './pdf-reading.mjs';
+  sourceScrollOffset, translationPageIndex } from './pdf-reading.mjs';
 import { blockAtPoint, bookmarkWithNumber, insertMedia, lineInsideMedia, mediaCrop, pdfGraphics, pdfMedia, protectMath, renderMedia, textInsideClips, translationSource, viewportBounds } from './pdf-media.mjs';
 import { composeMedia, formulaTextInBounds, readLayout, textOutsideMedia } from './pdf-layout.mjs';
 import { EmptySkeleton, EmptyState } from './empty-state.jsx';
@@ -21,6 +21,7 @@ const electronParallel = {
 };
 const scopes = { page: '翻译本页', chapter: '翻译本章', paper: '翻译全文' };
 const minOriginalWidth = 32;
+const mediaCropKey = (page, block) => [page, block.kind, ...block.bounds].join(':');
 const minTranslationWidth = 28;
 
 export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, pdfJob, container, readText, formatLines, transition, services = electronParallel }) {
@@ -43,7 +44,6 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   const owner = useRef('pdf');
   const restore = useRef(null);
   const originalScale = useRef(null);
-  const isolatedPage = useRef(null);
   const currentMode = useRef(mode);
   currentMode.current = mode;
 
@@ -120,6 +120,10 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     const proxy = await job.pdf.getPage(number);
     signal.throwIfAborted();
     return renderMedia(proxy, blocks, signal);
+  }
+
+  async function getRecroppedMedia(number, block, bounds, signal) {
+    return (await getAssets(number, [{ ...block, bounds }], signal)).get(block.index);
   }
 
   function loadOutline() {
@@ -347,17 +351,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     });
   }
 
-  function isolateOriginalPage(view) {
-    const node = view?.div || null;
-    if (isolatedPage.current !== node) {
-      isolatedPage.current?.removeAttribute('data-elr-source-page');
-      isolatedPage.current = node;
-      node?.setAttribute('data-elr-source-page', '');
-    }
-    container.current?.toggleAttribute('data-elr-single-source', Boolean(node));
-  }
-
-  function keepOriginalInView(location, align = false, fitParagraph = false) {
+  function keepOriginalInView(location, align = false, fitParagraph = false, turn = false) {
     const frame = container.current;
     const viewer = pdfState.current?.viewer;
     const view = viewer?.getPageView(location.page - 1);
@@ -365,7 +359,6 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
       goOriginal(location);
       return;
     }
-    isolateOriginalPage(view);
     const paper = view.div.getBoundingClientRect();
     const viewport = frame.getBoundingClientRect();
     const pageTop = frame.scrollTop + paper.top + view.div.clientTop - viewport.top - frame.clientTop;
@@ -394,7 +387,11 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
       ? Math.max(0, pageTop - (height - view.div.clientHeight) / 2)
       : sourceScrollOffset(desiredTop,
           pageTop, pageTop + view.div.clientHeight, height, focusTop, focusBottom, inset);
-    if (Math.abs(frame.scrollTop - top) > .5) frame.scrollTop = top;
+    if (Math.abs(frame.scrollTop - top) > .5) {
+      const smooth = turn && Math.abs(frame.scrollTop - top) < 2 * height
+        && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      frame.scrollTo({ top, behavior: smooth ? 'smooth' : 'instant' });
+    }
     if (bounds && Number.isFinite(location.x) && view.div.clientWidth > frame.clientWidth) {
       const left = sourceScrollOffset(frame.scrollLeft, pageLeft, pageLeft + view.div.clientWidth, frame.clientWidth,
         pageLeft + Math.min(bounds[0], bounds[2]), pageLeft + Math.max(bounds[0], bounds[2]), 14);
@@ -458,11 +455,6 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   }
 
   useLayoutEffect(() => {
-    if (mode !== 'compare' || !ready) isolateOriginalPage();
-    return () => isolateOriginalPage();
-  }, [mode, ready, paper, edition]);
-
-  useLayoutEffect(() => {
     const viewer = pdfState.current?.viewer;
     if (!viewer || !ready) return;
     const apply = () => {
@@ -482,16 +474,19 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     const duration = transition?.current.duration || 0;
     if (!duration) { apply(); return; }
     transition.current.duration = 0;
+    transition.current.prepare?.();
+    apply();
+    transition.current.play?.();
     const finish = () => {
       clearTimeout(timer);
       transition.current.finish = null;
-      try { apply(); } finally { transition.current.end?.(); }
+      transition.current.end?.();
     };
-    const timer = setTimeout(finish, duration);
+    const timer = setTimeout(finish, duration + 80);
     transition.current.finish = finish;
     return () => {
       clearTimeout(timer);
-      if (transition.current.finish === finish) transition.current.finish = null;
+      if (transition.current.finish === finish) finish();
     };
   }, [mode, ready, transition]);
 
@@ -685,7 +680,6 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   function onOriginalPage(number) {
     if (currentMode.current === 'pdf') setPage(number);
     if (currentMode.current === 'compare' && owner.current === 'pdf') {
-      isolateOriginalPage(pdfState.current?.viewer.getPageView(number - 1));
       setPage(number);
     }
   }
@@ -695,7 +689,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     anchor.current = location;
     if (location.page !== page) setPage(location.page);
     if (outlineOpen) setTranslatedRead(location);
-    if (currentMode.current === 'compare') keepOriginalInView(location);
+    if (currentMode.current === 'compare') keepOriginalInView(location, false, false, location.page !== page);
   }
 
   async function getChapter() {
@@ -708,7 +702,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   const current = (mode === 'pdf' && originalSection) ||
     (outline.entries?.length ? outlineAt(outline.entries, currentLocation)?.id : 'page-' + page);
   return { mode, changeMode, showSource, locateSource, outline, outlineOpen, setOutlineOpen, loadOutline, loadBlocks, getChapter,
-    target, current, ratio, jump, onOriginalPage, followTranslation, selectedParagraph, hover, setHover, getAssets, loadMedia,
+    target, current, ratio, jump, onOriginalPage, followTranslation, selectedParagraph, hover, setHover, getAssets, getRecroppedMedia, loadMedia,
     useTranslation: () => {
       const changed = owner.current !== 'translation';
       owner.current = 'translation';
@@ -861,6 +855,7 @@ export function OriginalPdfMediaAction({ hit, container, label, onExplain }) {
 
 export function PdfSplitHandle({ stage, ratio, onChange, onInteraction, previewHost, tone, onResizeStart, onResizeEnd }) {
   const drag = useRef(null);
+  const staged = useRef(null);
   const clampRatio = (value) => Math.max(minOriginalWidth, Math.min(100 - minTranslationWidth, Math.round(value)));
   const ratioAt = (event, pointer) => clampRatio(pointer.ratio + (event.clientX - pointer.startX) * 100 / pointer.width);
   const clearDrag = () => {
@@ -868,7 +863,7 @@ export function PdfSplitHandle({ stage, ratio, onChange, onInteraction, previewH
     if (!pointer) return;
     drag.current = null;
     cancelAnimationFrame(pointer.frame);
-    pointer.preview.remove();
+    pointer.preview.hide();
     pointer.wrap.classList.remove('is-resizing-compare');
     if (pointer.handle.hasPointerCapture(pointer.id)) pointer.handle.releasePointerCapture(pointer.id);
     onResizeEnd();
@@ -880,12 +875,21 @@ export function PdfSplitHandle({ stage, ratio, onChange, onInteraction, previewH
       window.removeEventListener('blur', clearDrag);
       window.removeEventListener('resize', clearDrag);
       clearDrag();
+      staged.current?.remove();
+      staged.current = null;
     };
-  }, [onResizeEnd]);
+  }, [onResizeEnd, previewHost, tone]);
   const move = (event) => {
     const pointer = drag.current;
     if (pointer?.id !== event.pointerId) return;
     pointer.pending = ratioAt(event, pointer);
+    if (!pointer.visible) {
+      pointer.preview.update(pointer.span * (100 - pointer.pending) / 100);
+      pointer.preview.show();
+      pointer.visible = true;
+      pointer.wrap.classList.add('is-resizing-compare');
+      return;
+    }
     if (!pointer.frame) pointer.frame = requestAnimationFrame(() => {
       pointer.frame = 0;
       pointer.preview.update(pointer.span * (100 - pointer.pending) / 100);
@@ -898,7 +902,17 @@ export function PdfSplitHandle({ stage, ratio, onChange, onInteraction, previewH
     clearDrag();
     if (next !== pointer.ratio) onChange(next);
   };
-  return <div className="elr-pdf-parallel-divider" role="separator" aria-label="调整原文和译文宽度"
+  const prepare = (handle) => {
+    if (drag.current || !previewHost) return;
+    const divider = handle.offsetWidth;
+    const rect = handle.parentElement.getBoundingClientRect();
+    if (staged.current) staged.current.place(rect, divider);
+    else staged.current = createResizePreview(previewHost, rect, {
+      direction: 'right', tone, divider, readerTitle: '原文', sideTitle: '译文', staged: true,
+    });
+  };
+  return <div className="elr-pdf-parallel-divider"
+    onPointerEnter={(event) => prepare(event.currentTarget)} onFocus={(event) => prepare(event.currentTarget)} role="separator" aria-label="调整原文和译文宽度"
     aria-orientation="vertical" aria-valuemin={minOriginalWidth} aria-valuemax={100 - minTranslationWidth}
     aria-valuenow={ratio} tabIndex={0}
     onPointerDown={(event) => {
@@ -909,14 +923,13 @@ export function PdfSplitHandle({ stage, ratio, onChange, onInteraction, previewH
       const wrap = handle.parentElement;
       const divider = handle.offsetWidth;
       const span = Math.max(1, box.width - divider);
+      if (!staged.current) prepare(handle);
+      const preview = staged.current;
+      if (!preview) return;
+      preview.place(box, divider);
       handle.setPointerCapture(event.pointerId);
-      const preview = createResizePreview(previewHost, wrap.getBoundingClientRect(), {
-        direction: 'right', tone, divider, readerTitle: '原文', sideTitle: '译文',
-      });
-      preview.update(span * (100 - ratio) / 100);
       drag.current = { id: event.pointerId, startX: event.clientX, width: box.width, span, ratio, pending: ratio, frame: 0, preview, handle, wrap };
       handle.focus({ preventScroll: true });
-      wrap.classList.add('is-resizing-compare');
       onResizeStart();
       event.preventDefault();
     }} onPointerMove={move} onPointerUp={end}
@@ -972,7 +985,7 @@ function savedTranslation(page, block) {
 }
 
 export const PdfTranslations = React.memo(function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePaper = false, target, selectedParagraph, surfaceRef, loadBlocks, getChapter, getModel,
-  onRead, onUserInput, onOriginal, onPage, getAssets, hover, onHover, onExplainMedia, renderModelMenu, services = electronParallel }) {
+  onRead, onUserInput, onOriginal, onPage, getAssets, hover, onHover, onExplainMedia, onRecaptureMedia, renderModelMenu, services = electronParallel }) {
   const scroll = useRef(null);
   const sheetDrag = useRef(null);
   const [sheetWidth, setSheetWidth] = useState(() => Number(readStore('pdf-compare-sheet-width', 0)) || 0);
@@ -980,8 +993,11 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   const actions = useRef(null);
   const latest = useRef(null);
   const pendingFrame = useRef(0);
+  const scrollGeometry = useRef(null);
   const cache = useRef(new Map());
   const operation = useRef(null);
+  const paragraphOperation = useRef(null);
+  const paragraphWrites = useRef(Promise.resolve());
   const editingParagraphs = useRef(false);
   const mounted = useRef(false);
   const autoStarted = useRef(false);
@@ -989,7 +1005,26 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   const sheetHeights = useRef(new Map());
   const centeredLayout = useRef(null);
   const [results, setResults] = useState({});
+  const cropStore = 'parallel-media-crops.' + paper;
+  const [crops, setCrops] = useState(() => readStore(cropStore, {}));
+  const cropsRef = useRef(crops);
+  const mediaCache = useRef(new Map());
+  const manualImages = useRef(new Map());
+  const recapture = useMemo(() => (number, block) => {
+    onRecaptureMedia(number, block, (bounds, image) => {
+      if (!mounted.current) return;
+      const key = mediaCropKey(number, block);
+      const next = { ...cropsRef.current, [key]: bounds };
+      if (!writeStore(cropStore, next)) throw new Error('无法保存截取区域。');
+      cropsRef.current = next;
+      manualImages.current.set(key, image);
+      if (manualImages.current.size > 8) manualImages.current.delete(manualImages.current.keys().next().value);
+      setCrops(next);
+    });
+  }, [cropStore, onRecaptureMedia]);
   const [task, setTask] = useState(null);
+  const [paragraphTask, setParagraphTask] = useState(null);
+  const [paragraphNotice, setParagraphNotice] = useState('');
   const [problem, setProblem] = useState('');
   const [failure, setFailure] = useState(null);
   const [edits, setEdits] = useState(null);
@@ -1000,10 +1035,10 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   const [showHidden, setShowHidden] = useState(false);
   const [paragraphMenu, setParagraphMenu] = useState(null);
   const [mergeSource, setMergeSource] = useState(null);
-  const [, setRevision] = useState(0);
   const editsReady = edits !== null;
   const hidden = useMemo(() => new Set(edits?.hidden.map(paragraphKey)), [edits]);
   const merged = useMemo(() => new Map(edits?.merged.map((entry) => [paragraphKey(entry), entry])), [edits]);
+  const editState = useRef({ hidden, merged });
   const hasParagraphs = results[page]?.data?.blocks.some((block) => !block.kind && !hidden.has(paragraphKey(paragraphEntry(page, block))));
   const targetPage = target?.page || page;
   const centerTranslation = mode === 'compare' && Boolean(target?.centerTranslation);
@@ -1120,6 +1155,7 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
     return () => {
       mounted.current = false;
       operation.current?.abort();
+      paragraphOperation.current?.abort();
       cancelAnimationFrame(pendingFrame.current);
     };
   }, []);
@@ -1129,7 +1165,7 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
     let active = true;
     setEditsError('');
     Promise.resolve().then(() => services.edits(paper)).then((changes) => {
-      if (active) setEdits(changes);
+      if (active) applyEdits(changes);
     }).catch((error) => {
       if (active) setEditsError(error.message);
     });
@@ -1143,10 +1179,16 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   }, [mode]);
 
   useEffect(() => {
-    if (task || failure || !problem) return;
+    if (!paragraphNotice) return;
+    const timer = setTimeout(() => setParagraphNotice(''), 4500);
+    return () => clearTimeout(timer);
+  }, [paragraphNotice]);
+
+  useEffect(() => {
+    if (task || paragraphTask || failure || !problem) return;
     const timer = setTimeout(() => setProblem(''), 4500);
     return () => clearTimeout(timer);
-  }, [task, failure, problem]);
+  }, [task, paragraphTask, failure, problem]);
 
   useEffect(() => {
     if (mode === 'pdf') {
@@ -1156,13 +1198,25 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
     }
     let active = true;
     const nearby = [page, page + 1, page - 1].filter((number) => number >= 1 && number <= pageCount);
-    setResults((previous) => Object.fromEntries(nearby.filter((number) => previous[number]).map((number) => [number, previous[number]])));
+    // Avoid a separate sheet eviction render before the new page is ready.
+    // The active page remains urgent, adjacent sheets can yield to scrolling.
     async function prepare() {
       for (const number of nearby) {
         if (!active) break;
         const result = await load(number).then((data) => ({ data }), (error) => ({ error: error.message }));
-        if (active) setResults((previous) => previous[number]?.data && previous[number].data === result.data
-          ? previous : { ...previous, [number]: result });
+        if (!active) break;
+        const commit = () => setResults((previous) => {
+          const prune = number === page && Object.keys(previous).some((key) => !nearby.includes(Number(key)));
+          const same = result.data && previous[number]?.data === result.data;
+          if (!prune && same) return previous;
+          const next = { ...previous, [number]: same ? previous[number] : result };
+          if (prune) for (const key of Object.keys(next)) {
+            if (!nearby.includes(Number(key))) delete next[key];
+          }
+          return next;
+        });
+        if (number === page) commit();
+        else React.startTransition(commit);
       }
     }
     prepare();
@@ -1172,11 +1226,11 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   useLayoutEffect(() => {
     const node = scroll.current;
     if (!node || !editsReady || (mode === 'compare' && target?.preserveTranslationScroll)) return;
-    const sheet = node.children[targetPage - 1];
-    const row = currentBlock && sheet?.querySelector('[data-pdf-paragraph="' + currentBlock.index + '"]');
     const previous = lastTarget.current;
     const id = [mode, targetPage, target?.navigation, currentBlock?.index].join(':');
     if (previous?.id === id || (previous?.target === target && previous?.ready && previous?.page !== page)) return;
+    const sheet = node.children[targetPage - 1];
+    const row = currentBlock && sheet?.querySelector('[data-pdf-paragraph="' + currentBlock.index + '"]');
     lastTarget.current = { id, target, page: targetPage, ready: Boolean(targetView) };
     latest.current = targetPage + ':' + (currentBlock?.index ?? '');
     const destination = target && (Number.isFinite(target.y) || Number.isInteger(target.index)) ? row || sheet : sheet;
@@ -1214,32 +1268,65 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
     };
   }, [centerTranslation, targetPage, currentBlock, target?.navigation, editsReady]);
 
+  useLayoutEffect(() => {
+    const node = scroll.current;
+    if (!node) return;
+    const invalidate = () => { scrollGeometry.current = null; };
+    const resize = new ResizeObserver(invalidate);
+    resize.observe(node);
+    // Only populated pages can change heights without a React update.
+    for (const number of Object.keys(results)) {
+      const sheet = node.children[Number(number) - 1];
+      if (sheet) resize.observe(sheet);
+    }
+    invalidate();
+    return () => resize.disconnect();
+  }, [mode, results, edits, sheetWidth, translationFont, showHidden, Boolean(task || paragraphTask || paragraphNotice || problem || mergeSource || editsError)]);
+
   function scrollChanged() {
-    onHover(null);
+    const currentSheet = page;
     if (pendingFrame.current) return;
     pendingFrame.current = requestAnimationFrame(() => {
       pendingFrame.current = 0;
       const node = scroll.current;
       if (!node) return;
-      const top = node.scrollTop;
-      const line = top + Math.min(56, node.clientHeight * .15);
-      // Page shells stay in the scroll flow even when their text and images are unloaded.
-      let low = 0;
-      let high = node.children.length - 1;
-      if (top > 0 && top + node.clientHeight >= node.scrollHeight - 1) low = high;
-      while (low < high) {
-        const middle = (low + high + 1) >> 1;
-        // Advance only when the next sheet reaches the top of the translation pane.
-        if (node.children[middle].offsetTop <= top + 1) low = middle;
-        else high = middle - 1;
+      if (!scrollGeometry.current) {
+        scrollGeometry.current = {
+          height: node.clientHeight, extent: node.scrollHeight, rows: new Map(),
+          pages: new Map(),
+        };
       }
-      const sheet = node.children[low];
+      const geometry = scrollGeometry.current;
+      const top = node.scrollTop;
+      const line = top + Math.min(56, geometry.height * .15);
+      const start = (index) => {
+        if (!geometry.pages.has(index)) geometry.pages.set(index, node.children[index].offsetTop);
+        return geometry.pages.get(index);
+      };
+      const sheetIndex = translationPageIndex(node.children.length, start, currentSheet - 1, top, geometry.height, geometry.extent);
+      const sheet = node.children[sheetIndex];
       if (!sheet) return;
       const page = Number(sheet.dataset.pdfSheet);
-      const rows = sheet.querySelectorAll('[data-pdf-paragraph]');
-      const nearest = Array.from(rows).find((row) =>
-        row.offsetTop + (row.offsetParent === sheet ? sheet.offsetTop : 0) + row.offsetHeight > line) || rows[rows.length - 1];
-      const index = nearest ? Number(nearest.dataset.pdfParagraph) : undefined;
+      let rows = geometry.rows.get(page);
+      if (!rows) {
+        rows = { nodes: sheet.querySelectorAll('[data-pdf-paragraph]'), bottoms: [] };
+        geometry.rows.set(page, rows);
+      }
+      // Paragraphs are in visual order. Measure only the binary search path
+      // on first entry, and reuse viewport-independent offsets until resize.
+      let origin;
+      let low = 0;
+      let high = rows.nodes.length - 1;
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        if (rows.bottoms[mid] === undefined) {
+          origin ??= node.getBoundingClientRect().top + node.clientTop - top;
+          rows.bottoms[mid] = rows.nodes[mid].getBoundingClientRect().bottom - origin;
+        }
+        if (rows.bottoms[mid] <= line) low = mid + 1;
+        else high = mid;
+      }
+      const index = rows.nodes.length ? Number(rows.nodes[low].dataset.pdfParagraph) : undefined;
       const key = page + ':' + (index ?? '');
       if (latest.current === key) return;
       latest.current = key;
@@ -1265,16 +1352,32 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
     });
   }
 
+  function applyEdits(next) {
+    editState.current = {
+      hidden: new Set(next.hidden.map(paragraphKey)),
+      merged: new Map(next.merged.map((entry) => [paragraphKey(entry), entry])),
+    };
+    if (mounted.current) setEdits(next);
+  }
+
+  function queueParagraphWrite(write) {
+    const pending = paragraphWrites.current.then(write);
+    paragraphWrites.current = pending.catch(() => {});
+    return pending;
+  }
+
   async function editParagraph(action, entry) {
-    if (!edits || operation.current || editingParagraphs.current) return;
+    if (!edits || editingParagraphs.current) return;
     editingParagraphs.current = true;
     setEditBusy(true);
     setFailure(null);
     try {
-      const next = action === 'merge' && services.mergeCached
-        ? await services.mergeCached(paper, entry) : await services.edit(paper, action, entry);
+      await queueParagraphWrite(async () => {
+        const next = action === 'merge' && services.mergeCached
+          ? await services.mergeCached(paper, entry) : await services.edit(paper, action, entry);
+        applyEdits(next);
+      });
       if (!mounted.current) return;
-      setEdits(next);
       if (action === 'hide') {
         onHover(null);
         setUndoEntry(entry);
@@ -1292,7 +1395,7 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   }
 
   async function mergeParagraphs(target) {
-    if (!mergeSource || operation.current || editingParagraphs.current) return;
+    if (!mergeSource || paragraphOperation.current || editingParagraphs.current) return;
     const entries = [mergeSource, target].sort((first, second) => first.entry.page - second.entry.page);
     if (entries[1].entry.page - entries[0].entry.page !== 1) return;
     if (services.cachedOnly || mergeSource.useCached) {
@@ -1302,17 +1405,16 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
     }
     const controller = new AbortController();
     const { signal } = controller;
-    operation.current = controller;
+    paragraphOperation.current = controller;
     setMergeSource(null);
-    setProblem('');
-    setFailure(null);
-    setTask({ merging: true, page: entries[0].entry.page });
+    setParagraphNotice('');
+    setParagraphTask({ merging: true, page: entries[0].entry.page });
     try {
       const selectedModel = await getModel();
       signal.throwIfAborted();
       const parts = entries.map(({ block }, index) => protectParallelBlock(block, index));
       const result = await (services.request || postReader)('/translate', {
-        ...selectedModel, parallelParts: parts.map(({ source }) => source),
+        ...selectedModel, paper, parallelParagraph: true, parallelParts: parts.map(({ source }) => source),
       }, 300000, signal);
       signal.throwIfAborted();
       if (!result?.ok || !Array.isArray(result.parts) || result.parts.length !== 2
@@ -1321,16 +1423,16 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
       }
       const model = result.modelName || result.model || '';
       const changes = entries.map(({ entry }, index) => ({ ...entry, model, text: parts[index].restore(result.parts[index]) }));
-      const next = await services.edit(paper, 'merge', changes);
-      if (mounted.current) {
-        setEdits(next);
-        setProblem('已合并翻译，译文保留在原段落位置。');
-      }
+      await queueParagraphWrite(async () => {
+        signal.throwIfAborted();
+        applyEdits(await services.edit(paper, 'merge', changes));
+      });
+      if (mounted.current) setParagraphNotice('已合并翻译，译文保留在原段落位置。');
     } catch (error) {
-      if (mounted.current) setProblem(signal.aborted ? '已取消合并翻译，原译文已保留。' : error.message);
+      if (mounted.current) setParagraphNotice(signal.aborted ? '已取消合并翻译，原译文已保留。' : error.message);
     } finally {
-      if (operation.current === controller) operation.current = null;
-      if (mounted.current) setTask(null);
+      paragraphOperation.current = null;
+      if (mounted.current) setParagraphTask(null);
     }
   }
 
@@ -1357,17 +1459,20 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   }
 
   async function translate(scope, only, startPage = page, { auto = false } = {}) {
-    if (operation.current || editingParagraphs.current || !edits) return;
+    const channel = only ? paragraphOperation : operation;
+    const setProgress = only ? setParagraphTask : setTask;
+    const setNotice = only ? setParagraphNotice : setProblem;
+    if (channel.current || !edits) return;
     const controller = new AbortController();
     const { signal } = controller;
-    operation.current = controller;
-    setProblem('');
-    setFailure(null);
-    setTask({ page: startPage, index: only?.index, done: 0 });
+    channel.current = controller;
+    setNotice('');
+    if (!only) setFailure(null);
+    setProgress({ page: startPage, index: only?.index, done: 0 });
     let total = 0;
     let location = { page: startPage, index: only?.index };
     try {
-      const selectedModel = await getModel();
+      const selectedModel = { ...await getModel(), paper, parallelParagraph: Boolean(only) };
       signal.throwIfAborted();
       const range = scope === 'paper' ? { firstPage: 1, lastPage: pageCount }
         : scope === 'chapter' ? await getChapter() : { firstPage: startPage, lastPage: startPage };
@@ -1383,34 +1488,42 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
         for (const block of blocks) {
           signal.throwIfAborted();
           const key = paragraphKey(paragraphEntry(number, block));
-          if (hidden.has(key) || merged.has(key)) continue;
+          const unavailable = () => editState.current.hidden.has(key) || editState.current.merged.has(key);
+          if (unavailable()) continue;
           if (!only && savedTranslation(data, block)) continue;
           location = { page: number, index: block.index };
-          setTask({ ...location, done: total, last: range.lastPage });
+          setProgress({ ...location, done: total, last: range.lastPage });
           const translated = await translateBlock(block, selectedModel, signal);
           signal.throwIfAborted();
-          const record = await services.save(paper, number, {
-            index: translationIndex(block), source: translationSource(block), ...translated,
+          await queueParagraphWrite(async () => {
+            signal.throwIfAborted();
+            if (unavailable() || (!only && savedTranslation(data, block))) return;
+            const record = await services.save(paper, number, {
+              index: translationIndex(block), source: translationSource(block), ...translated,
+            });
+            data.translations.set(record.index, record);
+            data.bySource.set(record.source, record);
+            total++;
+            if (mounted.current) setResults((previous) => previous[number]?.data === data
+              ? { ...previous, [number]: { data } } : previous);
           });
-          data.translations.set(record.index, record);
-          data.bySource.set(record.source, record);
-          if (mounted.current) { total++; setRevision((previous) => previous + 1); }
         }
       }
       if (mounted.current && (total || !auto)) {
-        setProblem(total ? '已保存 ' + total + ' 段译文。' : '所选范围没有待翻译的段落。');
+        setNotice(total ? '已保存 ' + total + ' 段译文。' : '所选范围没有待翻译的段落。');
       }
     } catch (error) {
       if (mounted.current) {
-        if (signal.aborted) setProblem('已暂停，可以继续翻译剩余段落。');
+        if (only) setNotice(signal.aborted ? '已取消段落翻译。' : error.message);
+        else if (signal.aborted) setProblem('已暂停，可以继续翻译剩余段落。');
         else {
           setFailure({ ...location, text: error.message });
           setProblem('第 ' + location.page + ' 页未完成。已保留成功的译文。');
         }
       }
     } finally {
-      if (operation.current === controller) operation.current = null;
-      if (mounted.current) setTask(null);
+      channel.current = null;
+      if (mounted.current) setProgress(null);
     }
   }
 
@@ -1423,6 +1536,23 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
     autoStarted.current = true;
     void translate('paper', null, page, { auto: true });
   }, [autoTranslatePaper, pageCount, edits]);
+
+  // Keep memoized sheets independent of reader scroll and hover renders.
+  // Dispatch through the latest committed callbacks so edits never use stale data.
+  const sheetHandlers = useRef(null);
+  useLayoutEffect(() => {
+    sheetHandlers.current = { getAssets, onOriginal, translate, onHover, onExplainMedia,
+      recapture, onMerge: mergeParagraphs, onParagraphMenu: openParagraphMenu };
+  });
+  const actionsForSheet = useMemo(() => {
+    const forward = (name) => (...args) => sheetHandlers.current[name]?.(...args);
+    return {
+      getAssets: forward('getAssets'), onOriginal: forward('onOriginal'), translate: forward('translate'),
+      onHover: forward('onHover'), onMerge: forward('onMerge'), onParagraphMenu: forward('onParagraphMenu'),
+      onExplainMedia: onExplainMedia ? forward('onExplainMedia') : undefined,
+      recapture: onRecaptureMedia ? forward('recapture') : undefined,
+    };
+  }, [Boolean(onExplainMedia), Boolean(onRecaptureMedia)]);
 
   if (mode === 'pdf') return null;
   const loading = !results[page] || !edits;
@@ -1450,10 +1580,12 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
       {mode === 'compare' && Boolean(edits?.hidden.length) && <button type="button" className="elr-btn elr-parallel-font-btn"
         aria-label="恢复已删除的段落" title="恢复已删除的段落" aria-expanded={showHidden} onClick={() => setShowHidden((previous) => !previous)}>恢复</button>}
     </div>
-    {(task || problem || mergeSource || editsError) && <div className="elr-parallel-status" role="status">
+    {(task || paragraphTask || paragraphNotice || problem || mergeSource || editsError) && <div className="elr-parallel-status" role="status">
       {editsError ? '无法读取段落编辑记录。' : mergeSource ? '已选第 ' + mergeSource.entry.page + ' 页的段落，请选择相邻页的续段。'
         : task?.merging ? '正在合并翻译两段原文…'
-          : task ? '正在翻译第 ' + task.page + ' 页' + (task.last > task.page ? ' / ' + task.last : '') + ' · 已完成 ' + task.done + ' 段' : problem}
+          : task ? '正在翻译第 ' + task.page + ' 页' + (task.last > task.page ? ' / ' + task.last : '') + ' · 已完成 ' + task.done + ' 段' : paragraphTask ? (paragraphTask.merging ? '正在合并翻译两段原文…' : '正在翻译所选段落…') : problem}
+      {paragraphNotice && <span>{paragraphNotice}</span>}
+      {task && paragraphTask && <span>{paragraphTask.merging ? ' · 正在合并译文' : ' · 正在翻译所选段落'}</span>}
       {mergeSource && <button type="button" className="elr-btn" onClick={() => setMergeSource(null)}>取消选择</button>}
       {editsError && <button type="button" className="elr-btn" onClick={() => setEditRetry((value) => value + 1)}>重试</button>}
       {!task && !mergeSource && undoEntry && problem === '已删除此段。' &&
@@ -1464,7 +1596,7 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
       <section className="elr-parallel-hidden" aria-label="已删除的段落">
         {edits.hidden.map((entry) => <div key={paragraphKey(entry)}>
           <span>第 {entry.page} 页</span><p>{entry.source.replace(/^math\/v1:/, '')}</p>
-          <button type="button" className="elr-btn" disabled={editBusy || Boolean(task)} onClick={() => editParagraph('restore', entry)}>恢复此段</button>
+          <button type="button" className="elr-btn" disabled={editBusy} onClick={() => editParagraph('restore', entry)}>恢复此段</button>
         </div>)}
       </section>}
     <div className="elr-parallel-scroll" data-center-target={centerTranslation || undefined}
@@ -1480,19 +1612,19 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
         return <section className="elr-parallel-sheet" key={number} data-pdf-sheet={number} aria-label={'第 ' + number + ' 页'}
           style={result ? undefined : { minHeight: sheetHeights.current.get(number) || 'max(280px, 68cqh)' }}>
           <h3 className="elr-parallel-sheet-label">第 {number} 页</h3>
-          {result && edits ? <TranslationSheet page={number} result={result} mode={mode} getAssets={getAssets}
+          {result && edits ? <TranslationSheet page={number} result={result} mode={mode} {...actionsForSheet}
             sheetHeights={sheetHeights} selectedIndex={selectedParagraph?.page === number ? selectedParagraph.index : undefined}
-            task={task} failure={failure} onOriginal={onOriginal} translate={translate} hover={hover} onHover={onHover}
+            task={paragraphTask?.page === number ? paragraphTask : task?.page === number ? task : null}
+            failure={failure?.page === number ? failure : null} hover={hover?.page === number ? hover : null}
             hidden={hidden} merged={merged} editBusy={editBusy} mergeSource={mergeSource}
-            onExplainMedia={onExplainMedia} cachedOnly={services.cachedOnly} keepUnmatched={services.keepUnmatched}
-            onMerge={mergeParagraphs} onParagraphMenu={openParagraphMenu} />
+            crops={crops} mediaCache={mediaCache} manualImages={manualImages} cachedOnly={services.cachedOnly} keepUnmatched={services.keepUnmatched} />
             : !editsError && Math.abs(page - number) <= 1 && <EmptySkeleton variant="sheet" rows={3} label="正在提取段落…" />}
           {mode === 'compare' && [sheetGrip(-1, number), sheetGrip(1, number)]}
         </section>;
       })}
     </div>
     {mode === 'compare' && paragraphMenu && <ParallelParagraphMenu entry={paragraphMenu} dismiss={dismissParagraphMenu}
-      actionsDisabled={Boolean(task || editBusy)}
+      actionsDisabled={editBusy} paragraphBusy={Boolean(paragraphTask)} bulkActive={Boolean(task)}
       renderModelMenu={renderModelMenu} cachedOnly={services.cachedOnly} allowCachedMerge={Boolean(services.mergeCached)}
       onTranslate={() => translate('page', paragraphMenu.block, paragraphMenu.entry.page)}
       onHide={() => editParagraph('hide', paragraphMenu.entry)}
@@ -1505,7 +1637,7 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   </section>;
 });
 
-function ParallelParagraphMenu({ entry, dismiss, actionsDisabled, onTranslate, onHide, onMerge, onUnmerge, renderModelMenu, cachedOnly, allowCachedMerge }) {
+function ParallelParagraphMenu({ entry, dismiss, actionsDisabled, paragraphBusy, bulkActive, onTranslate, onHide, onMerge, onUnmerge, renderModelMenu, cachedOnly, allowCachedMerge }) {
   const menu = useRef(null);
   const actions = useRef(null);
   const configure = useRef(null);
@@ -1586,13 +1718,13 @@ function ParallelParagraphMenu({ entry, dismiss, actionsDisabled, onTranslate, o
       buttons[next].focus({ preventScroll: true });
     }}>
     <div ref={actions} role="menu" aria-label="译文段落操作" className="elr-parallel-paragraph-menu">
-    {!cachedOnly && !entry.merged && <button type="button" role="menuitem" disabled={actionsDisabled} onClick={() => close(onTranslate)}>
+    {!cachedOnly && !entry.merged && (!bulkActive || entry.translated) && <button type="button" role="menuitem" disabled={actionsDisabled || paragraphBusy} onClick={() => close(onTranslate)}>
       {entry.translated ? '重译此段' : '翻译此段'}
     </button>}
-    <button type="button" role="menuitem" disabled={actionsDisabled || (cachedOnly && !entry.translated)} onClick={() => close(entry.merged ? onUnmerge : onMerge)}>
+    <button type="button" role="menuitem" disabled={actionsDisabled || paragraphBusy || (cachedOnly && !entry.translated)} onClick={() => close(entry.merged ? onUnmerge : onMerge)}>
       {entry.merged ? '取消合并翻译' : cachedOnly ? '与另一段合并已有译文' : '与另一段合并翻译'}
     </button>
-    {allowCachedMerge && !entry.merged && entry.translated && <button type="button" role="menuitem" disabled={actionsDisabled}
+    {allowCachedMerge && !entry.merged && entry.translated && <button type="button" role="menuitem" disabled={actionsDisabled || paragraphBusy}
       onClick={() => close(() => onMerge(true))}>与另一段合并已有译文</button>}
     {renderModelMenu && <button ref={configure} type="button" role="menuitem" className="elr-parallel-configure-model"
       aria-haspopup="dialog" aria-expanded={configuring} aria-controls={configuring ? modelPanelId : undefined}
@@ -1612,7 +1744,7 @@ function ParallelParagraphMenu({ entry, dismiss, actionsDisabled, onTranslate, o
 
 const TranslationSheet = React.memo(function TranslationSheet({ page, result, mode, getAssets, sheetHeights, selectedIndex, task, failure,
   onOriginal, translate, hover, onHover, hidden, merged, editBusy, mergeSource, onMerge, onParagraphMenu,
-  onExplainMedia, cachedOnly, keepUnmatched }) {
+  onExplainMedia, recapture, crops, mediaCache, manualImages, cachedOnly, keepUnmatched }) {
   const label = useRef(null);
   const [media, setMedia] = useState(null);
   const view = result.data;
@@ -1632,17 +1764,33 @@ const TranslationSheet = React.memo(function TranslationSheet({ page, result, mo
     return () => resize.disconnect();
   }, [page, result]);
   useEffect(() => {
-    const blocks = view?.blocks.filter((block) => block.kind);
+    const blocks = view?.blocks.filter((block) => block.kind).map((block) => {
+      const bounds = crops[mediaCropKey(page, block)];
+      return bounds ? { ...block, bounds } : block;
+    });
     if (!blocks?.length) return;
     const request = new AbortController();
     const { signal } = request;
-    getAssets(page, blocks, signal).then((images) => {
-      if (!signal.aborted) setMedia({ view, images });
-    }).catch(() => {
-      if (!signal.aborted) setMedia({ view, error: true });
-    });
-    return () => request.abort();
-  }, [page, view]);
+    const cropSignature = JSON.stringify(blocks.map(({ bounds }) => bounds));
+    const cached = mediaCache.current.get(page);
+    if (cached?.view === view && cached.cropSignature === cropSignature) {
+      setMedia(cached);
+      return;
+    }
+    const timer = setTimeout(() => {
+      getAssets(page, blocks, signal).then((images) => {
+        if (signal.aborted) return;
+        const asset = { view, cropSignature, images };
+        mediaCache.current.delete(page);
+        mediaCache.current.set(page, asset);
+        if (mediaCache.current.size > 8) mediaCache.current.delete(mediaCache.current.keys().next().value);
+        setMedia(asset);
+      }).catch(() => {
+        if (!signal.aborted) setMedia({ view, error: true });
+      });
+    }, 110);
+    return () => { clearTimeout(timer); request.abort(); };
+  }, [page, view, crops, getAssets, mediaCache, manualImages]);
   return <>
     <span ref={label} hidden />
     {result.error ? <EmptyState size="card" icon="alert" title="此页暂时无法解析"
@@ -1658,7 +1806,7 @@ const TranslationSheet = React.memo(function TranslationSheet({ page, result, mo
             };
             if (block.kind) {
               const asset = media?.view === view ? media : null;
-              const image = asset?.images?.get(block.index);
+              const image = manualImages.current.get(mediaCropKey(page, block)) || asset?.images?.get(block.index);
               const label = block.kind === 'formula' ? '原文公式' : block.kind === 'table' ? '原文表格' : '原文插图';
               return <figure className={'elr-paragraph elr-parallel-media is-' + block.kind} key={block.index}
                 data-pdf-paragraph={block.index} data-kind={block.kind} data-layout-source={block.layout} data-hovered={hovered || undefined}
@@ -1667,10 +1815,16 @@ const TranslationSheet = React.memo(function TranslationSheet({ page, result, mo
                   style={{ width: image.naturalWidth + 'px' }} draggable={false} />
                   : asset?.error ? <p>{block.label || label} <button type="button" className="elr-btn" onClick={() => onOriginal(anchor)}>查看原文</button></p>
                     : <div className="elr-media-placeholder" aria-label={label} style={{ aspectRatio: (block.right - block.x) / (block.y - block.bottom) }} />}
-                {mode === 'compare' && onExplainMedia && <button type="button" className="elr-btn elr-parallel-media-explain"
-                  onClick={(event) => onExplainMedia(page, block, event.currentTarget.getBoundingClientRect())}>
-                  {block.kind === 'formula' ? '解释公式' : block.kind === 'table' ? '解释表格' : '解释插图'}
-                </button>}
+                {mode === 'compare' && <div className="elr-parallel-media-actions">
+                  {onExplainMedia && <button type="button" className="elr-btn"
+                    onClick={(event) => {
+                      const bounds = crops[mediaCropKey(page, block)];
+                      onExplainMedia(page, bounds ? { ...block, bounds, formulaText: '' } : block, event.currentTarget.getBoundingClientRect());
+                    }}>
+                    {block.kind === 'formula' ? '解释公式' : block.kind === 'table' ? '解释表格' : '解释插图'}
+                  </button>}
+                  {recapture && <button type="button" className="elr-btn" onClick={() => recapture(page, block)}>重新截取</button>}
+                </div>}
               </figure>;
             }
             const entry = paragraphEntry(page, block);

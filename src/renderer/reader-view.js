@@ -1,6 +1,9 @@
+import { createVisualQueue } from './visual-queue.mjs';
 // The reader surface comes from the English Literature Reader plug-in.
 // Native Windows storage and model requests are provided by desktop-runtime.js.
 import React from 'react';
+import { isDarkUiTone, isSceneTone, UI_TONES, uiToneClass, uiToneName, validUiTone } from './ui-themes.mjs';
+import { UiToneSelect } from './ui-tone-select.jsx';
 import { leadingLatex, renderFigureMarkdown, renderFormulaHeader, renderInline, renderMarkdown } from './reader-markdown.mjs';
 import { createPortal, flushSync } from 'react-dom';
 import { NotesPanel } from './notes-panel.jsx';
@@ -46,6 +49,7 @@ import ZoomIn from 'kubai-icons-react/duotone/icons/zoom-in';
 import { EmptyState } from './empty-state.jsx';
 import ZoomOut from 'kubai-icons-react/duotone/icons/zoom-out';
 import * as desktop from './desktop-runtime.js';
+import { settingsData } from './settings-data.mjs';
 import { alignPageTextLayer } from './pdf-text-align.mjs';
 import { createPdfTextLayerQueue } from './pdf-text-layer-queue.mjs';
 import { createPdfiumRaster } from './pdfium-raster.mjs';
@@ -63,7 +67,7 @@ import { installNotePreview } from './note-preview.mjs';
 import './card-beam.css';
 import { FigurePicker } from './figure-picker.jsx';
 import { LayoutIcon } from './layout-icons.jsx';
-import { animateComparePane, animateSelectionSurface, comparePaneCopy,
+import { animateCompareSource, compareTiming, animateComparePane, animateSelectionSurface, comparePaneCopy,
   motionDuration, motionEasing, motionTiming, reduceMotion, scrollWithMotion } from './surface-motion.js';
 import { OriginalPdfMediaAction, PdfOutline, PdfSplitHandle, PdfTranslations,
   useOriginalPdfMedia, usePdfReading } from './pdf-reading.jsx';
@@ -96,12 +100,6 @@ const offlinePopupModels = Object.entries(localTranslationModels).map(([id, { la
 const LIGHT_PAGE_THEMES = ['default', 'paper', 'eye', 'ivory', 'mist', 'sage', 'linen'];
 const DARK_PAGE_THEMES = ['dark-slate', 'dark-midnight', 'dark-sepia', 'dark-forest', 'dark-oled'];
 const PAGE_THEMES = [...LIGHT_PAGE_THEMES, ...DARK_PAGE_THEMES];
-const UI_TONES = {
-  system: ['default'],
-  light: ['blue', 'green', 'amber', 'pink', 'prism-light'],
-  dark: ['slate', 'navy', 'ink', 'forest', 'plum', 'ember', 'prism-dark'],
-  duo: ['duo-blue', 'duo-orange', 'duo-green', 'duo-purple'],
-};
 const FIGURE_SORT_ORDERS = ['document-asc', 'document-desc', 'time-asc', 'time-desc'];
 const figureNumberOrder = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 // (v13 #1) One coalesced decoration pass per burst of pdf.js page events.
@@ -735,7 +733,7 @@ if (!['summary', 'references', 'figure', 'agent'].includes(shared.analysisTab)) 
   }
   shared.cardHeights = heights;
 }
-if (shared.uiTone !== 'default' && !Object.values(UI_TONES).some((tones) => tones.includes(shared.uiTone))) shared.uiTone = 'default';
+if (!validUiTone(shared.uiTone)) shared.uiTone = 'default';
 if (!['smooth', 'quality', 'off'].includes(shared.auroraMode)) shared.auroraMode = 'smooth';
 shared.bingWallpaperEnabled = Boolean(shared.bingWallpaperEnabled);
 shared.bingWallpaperMarket = shared.bingWallpaperMarket === 'en-US' ? 'en-US' : 'zh-CN';
@@ -805,12 +803,15 @@ const subscribeReaderSettings = (listener) => {
   return () => sharedListeners.delete(listener);
 };
 scheduleSnapshot();
-function useShared(key) {
+function useReaderSubscription() {
   const [, force] = React.useReducer((n) => n + 1, 0);
   React.useEffect(() => {
     sharedListeners.add(force);
     return () => { sharedListeners.delete(force); };
   }, [force]);
+}
+
+function useShared(key) {
   const setValue = React.useCallback((next) => {
     const prev = readShared()[key];
     const v = typeof next === 'function' ? next(prev) : next;
@@ -852,10 +853,9 @@ function installReaderTheme(signal) {
   let nativeScheme;
   const update = () => {
     const { uiTone } = readReaderSettings();
-    const customTone = uiTone !== 'default' && Object.values(UI_TONES).some((tones) => tones.includes(uiTone));
-    const nextClass = customTone ? 'elr-tone-' + uiTone : '';
+    const nextClass = uiToneClass(uiTone).trim();
     const systemScheme = nativeScheme ?? (system.matches ? 'dark' : 'light');
-    const scheme = customTone ? (UI_TONES.dark.includes(uiTone) ? 'dark' : 'light') : systemScheme;
+    const scheme = uiTone === 'default' ? systemScheme : (isDarkUiTone(uiTone) ? 'dark' : 'light');
     if (nextClass !== currentClass) {
       if (currentClass) root.classList.remove(currentClass);
       if (nextClass) root.classList.add(nextClass);
@@ -1059,7 +1059,6 @@ const CSS = [
   '.elr-drag-ghost[data-elr-lifting] { visibility: hidden; transition: none; }',
   '.elr-sec[data-elr-lift-source] { opacity: 0 !important; pointer-events: none; }',
   '.elr-sec[data-elr-floating-lift] .elr-card-fold-content { content-visibility: hidden; }',
-  '.elr-card-drag-shell.is-drop-expanding { z-index: 201; will-change: transform; }',
   '.elr-card-drag-shield { position: fixed; inset: 0; z-index: 198; cursor: grabbing; user-select: none; }',
   '.elr-drag-ghost-label { max-width: 100%; max-height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 650; }',
   '.elr-drag-ghost.is-vertical .elr-drag-ghost-label { writing-mode: vertical-rl; }',
@@ -1149,7 +1148,7 @@ const CSS = [
   '.elr-card-label { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; max-height: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: .01em; }',
   '.elr-card-label::before { content: ""; flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-brand-primary); opacity: .82; }',
   '.elr-card-content { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; }',
-  '.elr-selection-content { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; padding: var(--elr-card-content-gap) var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); overflow: hidden auto; }',
+  '.elr-selection-content { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; padding: 0 var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); overflow: hidden auto; }',
   '.elr-floating-card .elr-selection-content { overscroll-behavior: contain; }',
   '.elr-sel-actions { flex: 0 0 auto; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-bottom: 7px; }',
   '.elr-selection-font-controls { display: inline-flex; gap: 4px; }',
@@ -1187,8 +1186,8 @@ const CSS = [
   // paper and the user asked for it to be cancelled.
   '.elr-markdown :is(h2,h3,h4,h5,h6) { font-size: calc(14px + var(--elr-card-font-adjust, 0px)); margin: 14px 0 6px; color: var(--dsw-alias-brand-primary); }',
   '.elr-markdown :is(h4,h5,h6) { font-size: calc(13px + var(--elr-card-font-adjust, 0px)); }',
-  '.elr-figure-out { display: flex; flex-direction: column; gap: var(--elr-card-content-gap); }',
-  '.elr-content-tools { flex: none; display: grid; gap: var(--elr-card-content-gap); padding: 0 var(--elr-card-inset) 0 var(--elr-card-leading); }',
+  '.elr-figure-out:not([hidden]) { display: flex; flex-direction: column; gap: var(--elr-card-content-gap); }',
+  '.elr-content-tools { flex: none; display: grid; gap: var(--elr-card-content-gap); }',
   '.elr-content-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 9px; background: var(--dsw-alias-bg-base); }',
   '.elr-content-tabs button { min-width: 0; padding: 5px 3px; border: 0; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: calc(12px + var(--elr-card-font-adjust, 0px)); cursor: pointer; }',
   '.elr-content-tabs button:hover { color: var(--dsw-alias-label-primary); }',
@@ -1199,8 +1198,7 @@ const CSS = [
   '.elr-figure-entry { flex: 0 0 auto; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); }',
   '.elr-figure-entry-head { display: flex; align-items: center; gap: 4px; padding: 5px 7px; }',
   '.elr-figure-entry-toggle { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 5px 3px; border: 0; border-radius: 4px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-weight: 600; text-align: left; cursor: pointer; overflow-wrap: anywhere; }',
-  '.elr-figure-entry-toggle::before { content: ""; flex: 0 0 6px; height: 6px; box-sizing: border-box; border-right: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: rotate(-45deg); }',
-  '.elr-figure-entry-toggle[aria-expanded="true"]::before { transform: rotate(45deg); }',
+  '.elr-figure-entry-toggle::after { margin-left: auto; content: ""; flex: 0 0 6px; height: 6px; box-sizing: border-box; border-right: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: rotate(-45deg); }',
   '.elr-figure-entry-toggle:hover { background: var(--dsw-alias-bg-layer-2); }',
   '.elr-figure-entry-head :is(.elr-figure-entry-page,.elr-figure-entry-remove) { min-height: 25px; height: 25px; border-radius: 7px; flex: 0 0 auto; }',
   '.elr-figure-entry-head .elr-figure-entry-page { min-width: 24px; width: auto; padding-inline: 5px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }',
@@ -1208,9 +1206,8 @@ const CSS = [
   '.elr-figure-entry-head .elr-figure-entry-page:disabled { opacity: .55; cursor: default; }',
   '.elr-figure-entry-head .elr-figure-entry-remove { width: 25px; }',
   '.elr-generation-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: calc(11px + var(--elr-card-font-adjust, 0px)); color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }',
-  '.elr-figure-entry .elr-generation-meta { padding: 2px 10px 8px; }',
   '.elr-summary-error { overflow-wrap: anywhere; }',
-  '.elr-figure-entry-body { padding: 6px 10px 10px; border-top: 1px solid var(--dsw-alias-border-l1); overflow-wrap: anywhere; }',
+  '.elr-figure-entry-body { overflow-wrap: anywhere; }',
   '.elr-figure-entry-body blockquote { margin: 4px 0 8px; padding-inline-start: 8px; border-inline-start: 2px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); white-space: pre-line; }',
   '.elr-figure-activity { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1); color: var(--dsw-alias-label-secondary); font-size: calc(12px + var(--elr-card-font-adjust, 0px)); }',
   '.elr-markdown p, .elr-markdown li { line-height: 1.7; }',
@@ -1680,7 +1677,7 @@ const CSS = [
   '.elr-seg.active { color: var(--dsw-alias-brand-primary); background: var(--dsw-alias-bg-layer-1); box-shadow: 0 1px 4px rgba(20,28,45,.10); }',
   '.elr-side-body { gap: 10px; padding: 0 11px 11px; }',
   '.elr-sec { border-color: color-mix(in srgb, var(--dsw-alias-border-l1) 83%, transparent); border-radius: 14px; background: var(--dsw-alias-bg-layer-1); box-shadow: 0 1px 1px rgba(20,28,45,.025), 0 6px 18px rgb(12 20 34 / .14); }',
-  '.elr-body:not(.dock-bottom) .elr-sec:hover:not(.over) { box-shadow: 0 4px 8px rgb(12 20 34 / .12), 0 8px 20px rgb(12 20 34 / .13); }',
+
   '.elr-card-control { border-radius: 8px; transition: background-color var(--duration-feedback) var(--ease-out), transform var(--duration-feedback) var(--ease-out); }',
   '.elr-card-control:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); }',
   '.elr-card-control:active { transform: scale(.92); }',
@@ -1702,7 +1699,7 @@ const CSS = [
   '@media (prefers-reduced-motion: reduce) { .elr-view :is(.elr-head .elr-btn, .elr-head .elr-icon-btn, .elr-toolbar .elr-btn, .elr-toolbar .elr-icon-btn, .elr-card-control, .elr-tab):active { transform: none; } .elr-selection-tools button:active:not(:disabled) { scale: none; } }',
   // Final readability and layering fixes for the Apple-style surface.
   '.settings { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l2); box-shadow: 0 20px 60px rgba(15,23,42,.22); }',
-  '.settings:is(.model-center,.connection-detail)::backdrop { background: var(--elr-glass-scrim); backdrop-filter: blur(8px); }',
+  '.settings:is(.model-center,.connection-detail)::backdrop { background: var(--elr-glass-scrim); }',
   '.settings .model-center-header, .settings .connection-detail-header { background: transparent; border-bottom-color: var(--dsw-alias-border-l1); }',
   '.settings .connection-card, .settings .subscription-card, .settings .account-settings, .settings .advanced-config { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l1); }',
   '.settings .connection-card:hover, .settings .subscription-card summary:hover { background: var(--dsw-alias-bg-layer-2); }',
@@ -1744,6 +1741,9 @@ const CSS = [
   '.elr-card-head.elr-workspace-head { position: absolute; inset: 0 0 auto 0; z-index: 6; box-sizing: border-box; min-height: ' + BOTTOM_DOCK_HEAD_H + 'px; margin-bottom: 0; padding: 9px 12px 10px; background: transparent; container-type: inline-size; isolation: isolate; }',
   '.elr-card-head.elr-workspace-head::before { content: ""; position: absolute; inset: 0 0 -28px 0; z-index: -1; pointer-events: none; background: linear-gradient(180deg, color-mix(in srgb, var(--elr-duo-side, var(--dsw-alias-bg-base)) 72%, transparent), color-mix(in srgb, var(--elr-duo-side, var(--dsw-alias-bg-base)) 38%, transparent) 52%, transparent 100%); }',
   '.elr-workspace-frost { position: absolute; inset: 0 0 -28px; z-index: -2; pointer-events: none; }',
+  // Avoid overlapping the first card's backdrop when compositing floating glass.
+  // The header's non-filtered gradient still fades out over the next 28px.
+  '.elr-view[data-elr-glass-overlay] .elr-workspace-frost { bottom: 0; }',
   '@supports (mask-image: linear-gradient(black, transparent)) { .elr-workspace-frost { backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); mask-image: linear-gradient(to bottom, black 28%, rgb(0 0 0 / .78) 50%, rgb(0 0 0 / .36) 72%, rgb(0 0 0 / .09) 89%, transparent 98%); } }',
   '@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) { .elr-workspace-frost { bottom: 0; background: var(--dsw-alias-bg-layer-1); backdrop-filter: none; -webkit-backdrop-filter: none; mask-image: none; } }',
   '.elr-card-font-menu > label { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; font-size: 12px; }',
@@ -1840,6 +1840,7 @@ const CSS = [
   '.elr-album-empty { margin: 0 var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); padding: var(--elr-card-content-gap); border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--elr-card-content-radius); background: var(--elr-card-content-bg); flex: 1 1 auto; min-height: 0; display: grid; place-items: center; }',
   '.elr-album-stage { position: relative; flex: 1 1 auto; min-height: 0; margin: 0 var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--elr-card-content-radius); background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 72%, transparent); overflow: hidden; cursor: pointer; contain: layout paint; }',
   '.elr-album-card.has-photos .elr-album-stage { margin: 0; border: 0; border-radius: 0; }',
+  '.elr-album-photo-host { display: contents; }',
   '.elr-album-photo { position: absolute; inset: 0; width: 100%; height: 100%; display: block; object-fit: cover; user-select: none; will-change: transform, opacity; }',
   '.elr-album-photo.is-entering { opacity: 0; pointer-events: none; z-index: 2; }',
   '.elr-album-photo.is-visible { opacity: 1; z-index: 1; }',
@@ -1899,14 +1900,15 @@ const CSS = [
   '.elr-analysis-card-body > .elr-col > .elr-toolbar { border-bottom: 0; padding-block-start: 0; }',
   '.elr-analysis-card-body .elr-tabs { flex: 0 0 auto; }',
   '.elr-analysis-card-body .elr-out, .elr-analysis-card-body .elr-analysis-body, .elr-analysis-card-body .elr-figure-list { min-height: 0; overflow: auto; }',
-  '.elr-analysis-actions { position: absolute; top: calc(var(--elr-card-content-gap) + 6px); right: calc(var(--elr-card-inset) + 8px); z-index: 4; display: flex; align-items: center; justify-content: flex-end; gap: 3px; }',
+  '.elr-analysis-actions { position: absolute; top: 6px; right: calc(var(--elr-card-inset) + 8px); z-index: 4; display: flex; align-items: center; justify-content: flex-end; gap: 3px; }',
   '.elr-analysis-card-body:has(> .elr-analysis-actions) > .elr-col > .elr-out, .elr-analysis-card-body:has(> .elr-analysis-actions) > .elr-out { padding-top: 34px; }',
   '.elr-analysis-actions .elr-analysis-icon { color: var(--dsw-alias-label-primary); }',
   '.elr-analysis-icon:disabled { opacity: .45; cursor: default; }',
   '.elr-analysis-actions .elr-analysis-run { color: var(--dsw-alias-brand-primary); }',
   '.elr-analysis-info .elr-generation-meta { display: grid; gap: 5px; margin: 0; padding: 2px 4px; border: 0; background: transparent; overflow-wrap: anywhere; }',
   '.elr-analysis-info-coverage { margin: 8px 4px 2px; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l2); font-size: .87em; line-height: 1.5; overflow-wrap: anywhere; }',
-  '.elr-analysis-card-body > .elr-col > .elr-out, .elr-analysis-card-body > .elr-out, .elr-agent-slot > .elr-out { width: auto; min-width: 0; margin: var(--elr-card-content-gap) var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); padding: var(--elr-card-content-gap); }',
+  '.elr-analysis-card-body > .elr-col > .elr-out, .elr-analysis-card-body > .elr-out, .elr-agent-slot > .elr-out { width: auto; min-width: 0; margin: 0 var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); padding: var(--elr-card-content-gap); }',
+  '.elr-analysis-card-body > .elr-col > * + .elr-out { margin-top: var(--elr-card-content-gap); }',
   ':is(.elr-analysis-card-body > .elr-col > .elr-out, .elr-analysis-card-body > .elr-out, .elr-agent-slot > .elr-out, .elr-recent-list, .elr-recent-empty, .elr-marks-list, .elr-marks-empty) { border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--elr-card-content-radius); background: var(--elr-card-content-bg); }',
   ':is(.elr-recent-list, .elr-recent-empty, .elr-marks-list, .elr-marks-empty):not(.elr-detail-navigation) { margin: 0 var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); padding: var(--elr-card-content-gap); }',
   '.elr-summary-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }',
@@ -1960,7 +1962,6 @@ const CSS = [
   '.elr-clock-pill[aria-pressed="true"] { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 55%, transparent); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, rgb(255 255 255 / .14)); color: var(--dsw-alias-brand-primary); font-weight: 600; }',
   '.elr-body.dock-bottom [data-elr-docked-card] > :first-child > :not(.elr-function-head) { min-width: 0; margin-block-start: var(--elr-card-inset); }',
   '.elr-body.dock-bottom [data-elr-docked-card="album"] > .elr-album-card.has-photos > :not(.elr-function-head) { margin-block-start: 0; }',
-  '.elr-body.dock-bottom [data-elr-docked-card] .elr-selection-content { padding-block-start: 0; }',
   '.elr-body.dock-bottom [data-elr-docked-card] .elr-analysis-card-body > .elr-col > .elr-toolbar { min-height: 35px; padding: 0 8px 6px; }',
   '.elr-detail-split { display: grid; grid-template-columns: minmax(92px, 37%) minmax(0, 1fr); gap: var(--elr-card-content-gap); margin: 0 var(--elr-card-inset) var(--elr-card-inset) var(--elr-card-leading); flex: 1 1 0; min-height: 0; min-width: 0; }',
   '.elr-detail-navigation { align-content: start; padding: 5px; }',
@@ -2027,14 +2028,11 @@ const CSS = [
   '.elr-feature-column > .elr-sec, .elr-floating-card { transition: box-shadow var(--duration-feedback) var(--ease-out); }',
   '.elr-body.dock-bottom .elr-feature-column > .elr-sec.is-collapsed { flex: 0 0 54px; width: 54px; min-width: 54px; max-width: 54px; min-height: 0; max-height: none; }',
   '@media (prefers-reduced-motion: reduce) { .elr-side, .elr-side.is-stowed { transition: none; } .elr-sec:not(.dragging) > :first-child > .elr-card-fold-content { transition-duration: var(--duration-reduced); } }',
-  '.elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card] { background: var(--elr-frosted-background); --elr-sec-radius: 15px; border: 1px solid transparent; border-radius: var(--elr-sec-radius); box-shadow: 0 2px 4px rgb(12 20 34 / .12), 0 8px 18px rgb(12 20 34 / .12); backdrop-filter: var(--elr-frosted-filter); }',
+  '.elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card] { background: var(--elr-frosted-background); --elr-sec-radius: var(--elr-card-window-radius); border: 1px solid transparent; border-radius: var(--elr-sec-radius); box-shadow: 0 2px 4px rgb(12 20 34 / .12), 0 8px 18px rgb(12 20 34 / .12); backdrop-filter: var(--elr-frosted-filter); }',
   '.elr-sec[data-elr-floating-card] { --elr-card-fill: var(--elr-glass-floating-fill); --elr-card-blur: var(--elr-glass-floating-blur); box-shadow: 0 3px 8px rgb(10 18 30 / .17), 0 12px 36px rgb(10 18 30 / .24); }',
   '.elr-sec[data-elr-docked-card="recent"] { --elr-card-fill: calc(var(--elr-glass-docked-fill) - 4%); }',
   '.elr-recent-item.current { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 11%, transparent); }',
   '.elr-recent-item:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent); }',
-  // Paint the bevel inside the existing border box. Offset, feathered shadows
-  // merge at the rounded corners and follow the same light across every card.
-  '.elr-sec[data-elr-docked-card]::after, .elr-sec[data-elr-floating-card]::after { content: ""; position: absolute; inset: 0; border-radius: calc(var(--elr-sec-radius) - 1px); pointer-events: none; z-index: 2; box-shadow: var(--elr-frosted-rim); }',
   '.elr-sec[data-elr-floating-card][data-elr-folding] { contain: layout; }',
   '.elr-gesturing:not(.elr-card-dragging) :is(.elr-card-menu, .elr-capsule-popover, .elr-reader-capsule, .elr-toolbar) { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }',
   '@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) { .elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card], .elr-drag-ghost { background: var(--dsw-alias-bg-layer-1); backdrop-filter: none; } }',
@@ -2110,8 +2108,35 @@ const readerIconPaths = {
   stowBottom: 'M5 5l5 5 5-5m-11 8h12',
   edit: 'M13.8 3.6a1.7 1.7 0 0 1 2.4 2.4l-8.6 8.6-3.3.8.8-3.3 8.7-8.5zM12.2 5.2l2.4 2.4',
   underline: 'M5 3.5v6a5 5 0 0 0 10 0v-6M4.5 17h11',
+  copy: 'M7 7h8a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 15 17H7a1.5 1.5 0 0 1-1.5-1.5v-7A1.5 1.5 0 0 1 7 7ZM4 13H3.5A1.5 1.5 0 0 1 2 11.5v-7A1.5 1.5 0 0 1 3.5 3h8A1.5 1.5 0 0 1 13 4.5V5',
+  note: 'M6 2.8h5.5L16 7.3V16a1.2 1.2 0 0 1-1.2 1.2H6A1.2 1.2 0 0 1 4.8 16V4A1.2 1.2 0 0 1 6 2.8Zm5.5 0v4.5H16M7.5 10h5.8m-5.8 3.2h5.8',
   trash: 'M4.5 6h11M8 6V4.2a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1V6m2 0-.7 9.3a1.5 1.5 0 0 1-1.5 1.4H8.2a1.5 1.5 0 0 1-1.5-1.4L6 6m2.7 3v4.5m2.6-4.5v4.5',
 };
+
+function focusSelectionTool(event) {
+  const step = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity }[event.key];
+  if (step === undefined) return;
+  const buttons = Array.from(event.currentTarget.querySelectorAll('button:enabled'));
+  const index = buttons.indexOf(event.target);
+  event.preventDefault();
+  buttons[clampPopup(index + step, 0, buttons.length - 1)]?.focus();
+}
+
+function appendMarkActionIcon(button, icon) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', readerIconPaths[icon]);
+  svg.appendChild(path);
+  button.appendChild(svg);
+}
 
 function readerIcon(name, size = 20, flip = false) {
   const Glyph = readerIcons[name];
@@ -2190,6 +2215,8 @@ function gestureStart(styleWorkspace = true) {
   gestureDepth += 1;
   if (styleWorkspace) document.body.classList.add(GESTURE_CLASS);
 }
+function beginPaneGesture() { gestureStart(false); }
+
 function gestureEnd() {
   gestureDepth = Math.max(0, gestureDepth - 1);
   if (gestureDepth > 0) return;
@@ -2226,19 +2253,21 @@ function startCardPointerGesture(host) {
   shield.className = 'elr-card-drag-shield';
   shield.setAttribute('aria-hidden', 'true');
   (host || document.body).appendChild(shield);
-  const unmark = markCardDragging();
+  // The capture shield already owns hit testing and the cursor. Changing
+  // inherited styles on body here would invalidate the full PDF text layer.
   gestureStart(false);
   return () => {
-    unmark();
     shield.remove();
     gestureEnd();
   };
 }
 
 function cardPreviewMaterial(source, style = getComputedStyle(source)) {
-  const rim = getComputedStyle(source, '::after').boxShadow;
+  const overlay = getComputedStyle(source, '::after');
+  const rim = overlay.boxShadow;
   const shadows = [style.boxShadow, rim].filter((value) => value && value !== 'none');
-  if (!shadows.some((value) => value.includes('inset'))
+  if (!source.matches('[data-elr-docked-card], [data-elr-floating-card]')
+    && !shadows.some((value) => value.includes('inset'))
     && !matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)').matches) {
     const light = style.getPropertyValue('--elr-glass-rim-light').trim() || 'rgb(255 255 255 / .45)';
     const shade = style.getPropertyValue('--elr-glass-rim-shade').trim() || 'rgb(12 20 34 / .12)';
@@ -2246,7 +2275,9 @@ function cardPreviewMaterial(source, style = getComputedStyle(source)) {
       'inset 0 1px 1px color-mix(in srgb, ' + light + ' 35%, transparent)');
   }
   return {
-    background: style.background,
+    background: source.matches('[data-elr-docked-card], [data-elr-floating-card]') && style.backgroundImage === 'none'
+      && overlay.backgroundImage !== 'none'
+      ? overlay.background : style.background,
     borderColor: style.borderColor,
     boxShadow: shadows.join(', ') || 'none',
     color: style.color,
@@ -2255,22 +2286,43 @@ function cardPreviewMaterial(source, style = getComputedStyle(source)) {
   };
 }
 
+const CAPSULE_RADIUS = 'var(--elr-card-capsule-radius)';
+
+function attachCapsuleLens(shell) {
+  shell.classList.add('elr-drag-capsule-glass');
+  shell.style.removeProperty('-webkit-backdrop-filter');
+  shell.style.backdropFilter = 'blur(1.5px) saturate(1.4) var(--elr-liquid-lens, blur(0px))';
+  const lens = supportsGlassLens() ? createGlassLens(shell, .12) : null;
+  void lens?.update(true);
+  return lens;
+}
+
 function createCardDragShell(host, box, radius, material, title) {
   const shell = document.createElement('div');
   shell.className = 'elr-card-drag-shell';
   shell.setAttribute('aria-hidden', 'true');
-  const { '--elr-card-grip-accent': gripAccent, ...surface } = material;
   Object.assign(shell.style, {
     left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px',
-    borderRadius: radius, ...surface,
   });
-  if (gripAccent) shell.style.setProperty('--elr-card-grip-accent', gripAccent);
+  for (const [property, value] of Object.entries(material)) {
+    if (property.startsWith('--')) shell.style.setProperty(property, value);
+    else shell.style[property] = value;
+  }
+  shell.style.setProperty('--elr-outline-radius', radius);
   const label = document.createElement('span');
   label.className = 'elr-card-shrink-title';
   label.textContent = title;
   shell.appendChild(label);
   (host || document.body).appendChild(shell);
   return shell;
+}
+
+function styleFloatingOutline(shell, glass) {
+  shell.classList.add('is-floating-outline');
+  if (!glass) return;
+  shell.style.removeProperty('backdrop-filter');
+  shell.style.removeProperty('-webkit-backdrop-filter');
+  shell.classList.add('has-motion-glass');
 }
 
 function cardTitlePosition(card, box, folding = false, movingLabel) {
@@ -2280,9 +2332,15 @@ function cardTitlePosition(card, box, folding = false, movingLabel) {
   range.selectNodeContents(label);
   const text = range.getBoundingClientRect();
   const clip = label.getBoundingClientRect();
+  const style = getComputedStyle(label);
+  const toggle = label.nextElementSibling?.matches('.elr-card-switch-symbol')
+    ? label.nextElementSibling.getBoundingClientRect() : null;
   const albumTitleHidden = card.querySelector(folding ? '.elr-album-card.has-photos' : '.elr-album-card.is-head-hidden');
   return {
     text: label.textContent,
+    fontFamily: style.fontFamily,
+    vertical: style.writingMode === 'vertical-rl',
+    toggle: toggle && { x: toggle.left + toggle.width / 2 - box.left, y: toggle.top + toggle.height / 2 - box.top },
     x: Math.min(text.right, clip.right) / 2 + Math.max(text.left, clip.left) / 2 - box.left,
     y: albumTitleHidden ? CARD_HEADER_HEIGHT / 2 : (text.top + text.bottom) / 2 - box.top,
     hidden: Boolean(albumTitleHidden),
@@ -2298,13 +2356,27 @@ function moveCardPreviewLabel(shell, color) {
   return label;
 }
 
-function cardOutlineFrames(from, to) {
+function cardOutlineFrames(from, to, fromRadius, toRadius) {
+  const scaleX = from.width / Math.max(1, to.width);
+  const scaleY = from.height / Math.max(1, to.height);
+  // The registered scalars follow the same easing as the transform. The shell
+  // divides its corner radius by these values before the transform stretches it.
   return [
     { transformOrigin: 'top left', transform: 'translate3d(' + (from.left - to.left) + 'px,'
-      + (from.top - to.top) + 'px,0) scale(' + (from.width / Math.max(1, to.width)) + ','
-      + (from.height / Math.max(1, to.height)) + ')' },
-    { transformOrigin: 'top left', transform: 'translate3d(0,0,0) scale(1,1)' },
+      + (from.top - to.top) + 'px,0) scale(' + scaleX + ',' + scaleY + ')',
+      ...(fromRadius && { '--elr-outline-radius': fromRadius, '--elr-outline-scale-x': scaleX, '--elr-outline-scale-y': scaleY }) },
+    { transformOrigin: 'top left', transform: 'translate3d(0,0,0) scale(1,1)',
+      ...(toRadius && { '--elr-outline-radius': toRadius, '--elr-outline-scale-x': 1, '--elr-outline-scale-y': 1 }) },
   ];
+}
+
+function floatingOutlineFrames(from, to, radius, endRadius = radius) {
+  // Resize only the empty, isolated shell. Scaling its painted pixels also
+  // stretches Chromium's mask and shadow rasterization, even with fixed radii.
+  return [from, to].map(({ left, top, width, height }, index) => ({
+    left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px',
+    '--elr-outline-radius': index ? endRadius : radius,
+  }));
 }
 
 function cardTitleFrame(box, point) {
@@ -2888,7 +2960,7 @@ function nearestPdfCaret(x, y, container, options = null) {
   if (caretNode?.nodeType === Node.TEXT_NODE && caretNode.data.trim()) {
     const span = caretNode.parentElement?.closest('.textLayer span:not(.markedContent)');
     if (span && (!container || container.contains(span))) {
-      const cached = cachePdfSelectionPage(span.closest('.page[data-page-number]'), options?.pageCache);
+      const cached = options?.pageCache?.get(span.closest('.page[data-page-number]'));
       const rect = cached?.spanEntries[cached.indices.get(caretNode)]?.rect || span.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0
         && x >= rect.left - 14 && x <= rect.right + 14
@@ -3057,30 +3129,38 @@ const PAGE_THEME_SWATCHES = {
   'dark-oled': '#0d0f14',
 };
 
-const UI_TONE_SWATCHES = {
-  slate: 'linear-gradient(135deg, #111317, #303a4c)',
-  default: '#191c22',
-  blue: '#d4e5f7',
-  green: '#d5ebdd',
-  amber: '#f4e3c5',
-  pink: '#f5dbe3',
-  'prism-light': 'linear-gradient(135deg, #d7e8ff, #f5d8f0)',
-  navy: '#172235',
-  ink: '#1c2026',
-  forest: '#182821',
-  plum: '#251d31',
-  ember: '#2d1f1b',
-  'prism-dark': 'linear-gradient(135deg, #183d54, #47c9ad 42%, #5f83df 68%, #7751a9)',
-  'duo-blue': 'linear-gradient(135deg, #f8fbff 50%, #1c3554 50%)',
-  'duo-orange': 'linear-gradient(135deg, #f5f5f5 50%, #5c3322 50%)',
-  'duo-green': 'linear-gradient(135deg, #faf8f2 50%, #234232 50%)',
-  'duo-purple': 'linear-gradient(135deg, #f4f3f8 50%, #382a52 50%)',
-};
-
-function albumFileUrl(folderPath, fileName, maxWidth = 0) {
+function albumFileUrl(folderPath, fileName, maxWidth = 0, height = 0) {
   const path = '/album-file?folder=' + encodeURIComponent(folderPath) + '&name=' + encodeURIComponent(fileName);
   const base = window.reader?.mediaUrl?.(path) || 'litreader://app' + path;
-  return maxWidth > 0 ? base + '&w=' + maxWidth : base;
+  return base + (maxWidth > 0 ? '&w=' + maxWidth : '') + (height > 0 ? '&h=' + height : '');
+}
+
+function afterAlbumGesture(callback) {
+  let frame = 0;
+  const resume = () => {
+    document.removeEventListener('reader-gesture-end', resume);
+    frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(run);
+    });
+  };
+  const run = () => {
+    if (gestureDepth) document.addEventListener('reader-gesture-end', resume);
+    else callback();
+  };
+  run();
+  return () => {
+    document.removeEventListener('reader-gesture-end', resume);
+    cancelAnimationFrame(frame);
+  };
+}
+
+function prepareAlbumPhoto(url) {
+  const image = new Image();
+  image.decoding = 'async';
+  image.draggable = false;
+  image.src = url;
+  const ready = image.decode().then(() => true, () => image.complete && image.naturalWidth > 0);
+  return { url, image, ready };
 }
 
 const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, intervalSec, order = 'sequential', transition = 'fade', open, playback, floatingHost, toneCls, header, onSaveAlbum, onContextMenu }) {
@@ -3091,6 +3171,10 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
   const [picker, setPicker] = React.useState(null);
   const hideTimerRef = React.useRef(null);
   const pressingRef = React.useRef(false);
+  const stageRef = React.useRef(null);
+  const photoHostRef = React.useRef(null);
+  const photoLoadingRef = React.useRef(false);
+  const [photoSize, setPhotoSize] = React.useState(null);
   const orderMode = normalizeAlbumOrder(order);
   const transitionMode = normalizeAlbumTransition(transition);
 
@@ -3110,6 +3194,31 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
 
   const resolvedFolder = state.folder || folder;
   const hasPhotos = Boolean(resolvedFolder) && activeImages.length > 0;
+
+  React.useLayoutEffect(() => {
+    const stage = stageRef.current;
+    if (!hasPhotos || !open || !stage) return undefined;
+    let timer;
+    const measure = () => {
+      const { clientWidth, clientHeight } = stage;
+      if (!clientWidth || !clientHeight) return;
+      const scale = Math.min(window.devicePixelRatio || 1, 2);
+      const bucket = (value) => Math.min(2048, Math.ceil(value * scale / 128) * 128);
+      const width = bucket(clientWidth);
+      const height = bucket(clientHeight);
+      setPhotoSize((previous) => previous?.width === width && previous.height === height ? previous : { width, height });
+    };
+    const observer = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = setTimeout(measure, 120);
+    });
+    measure();
+    observer.observe(stage);
+    return () => {
+      observer.disconnect();
+      clearTimeout(timer);
+    };
+  }, [hasPhotos, open]);
 
   const scheduleAutoHide = React.useCallback(() => {
     clearHideTimer();
@@ -3166,6 +3275,20 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
     });
   }, [activeImages, orderMode]);
 
+  const effectiveOrder = playState.order.length === activeImages.length ? playState.order : null;
+  const activePos = activeImages.length > 0 ? playState.pos % activeImages.length : 0;
+  const activeIdx = effectiveOrder ? effectiveOrder[activePos] : activePos;
+  const nextCycle = React.useMemo(() => {
+    if (orderMode !== 'random' || !effectiveOrder || activeImages.length < 2 || activePos !== activeImages.length - 1) return null;
+    return buildAlbumPlayOrder(activeImages.length, true, -1, activeIdx);
+  }, [activeIdx, activeImages.length, activePos, effectiveOrder, orderMode]);
+  const nextPos = activeImages.length ? (activePos + 1) % activeImages.length : 0;
+  const nextIdx = nextCycle?.[0] ?? effectiveOrder?.[nextPos] ?? nextPos;
+  const cycleRef = React.useRef(null);
+  React.useLayoutEffect(() => {
+    cycleRef.current = { currentOrder: effectiveOrder, nextCycle };
+  }, [effectiveOrder, nextCycle]);
+
   const advancePlayState = React.useCallback((delta) => {
     const n = activeImages.length;
     if (n <= 1) return;
@@ -3176,7 +3299,8 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
       const dir = delta < 0 ? 'prev' : 'next';
       if (orderMode === 'random' && nextPos >= n) {
         const lastIdx = currentOrder[currentPos];
-        return { order: buildAlbumPlayOrder(n, true, -1, lastIdx), pos: 0, dir };
+        const preparedOrder = cycleRef.current?.currentOrder === currentOrder ? cycleRef.current.nextCycle : null;
+        return { order: preparedOrder || buildAlbumPlayOrder(n, true, -1, lastIdx), pos: 0, dir };
       }
       return { order: currentOrder, pos: (nextPos + n) % n, dir };
     });
@@ -3198,17 +3322,23 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
     if (!open || !hasPhotos || activeImages.length <= 1) return undefined;
     const delayMs = normalizeAlbumInterval(intervalSec) * 1000;
     let id = null;
-    const start = () => {
+    let cancelResume;
+    const start = (wait = delayMs) => {
       if (id || document.hidden) return;
-      id = setInterval(() => {
-        advancePlayState(1);
-      }, delayMs);
+      id = setTimeout(() => {
+        id = null;
+        cancelResume = afterAlbumGesture(() => {
+          if (document.hidden) return;
+          if (photoLoadingRef.current) { start(250); return; }
+          advancePlayState(1);
+          start();
+        });
+      }, wait);
     };
     const stop = () => {
-      if (id) {
-        clearInterval(id);
-        id = null;
-      }
+      clearTimeout(id);
+      id = null;
+      cancelResume?.();
     };
     const onVisibility = () => (document.hidden ? stop() : start());
     start();
@@ -3306,100 +3436,94 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
     window.addEventListener('pointercancel', release);
   };
 
-  const effectiveOrder = playState.order.length === activeImages.length ? playState.order : null;
-  const activePos = activeImages.length > 0 ? playState.pos % activeImages.length : 0;
-  const activeIdx = effectiveOrder ? effectiveOrder[activePos] : activePos;
-  const nextIdx = activeImages.length > 1
-    ? (effectiveOrder ? effectiveOrder[(activePos + 1) % activeImages.length] : (activePos + 1) % activeImages.length)
-    : -1;
   const activeName = hasPhotos ? activeImages[activeIdx] : '';
-  const photoUrl = activeName ? albumFileUrl(resolvedFolder, activeName, 1200) : '';
-  const nextName = open && hasPhotos && nextIdx >= 0 ? activeImages[nextIdx] : '';
-  const nextPhotoUrl = nextName ? albumFileUrl(resolvedFolder, nextName, 1200) : '';
-  const [photoLayer, setPhotoLayer] = React.useState({
-    slots: ['', ''],
-    active: 0,
-    leaving: -1,
-    animating: false,
-    dir: 'next',
-    seq: 0,
-  });
-  const fadeCleanupRef = React.useRef(null);
-  const transitionRafRef = React.useRef(null);
+  const nextName = hasPhotos && activeImages.length > 1 ? activeImages[nextIdx] : '';
+  const urlForPhoto = (name) => name && photoSize ? albumFileUrl(resolvedFolder, name, photoSize.width, photoSize.height) : '';
+  const photoUrl = urlForPhoto(activeName);
+  const nextPhotoUrl = urlForPhoto(nextName);
+  const shownPhotoRef = React.useRef(null);
+  const preparedPhotoRef = React.useRef(null);
+  const finishPhotoRef = React.useRef(null);
 
   React.useEffect(() => {
-    if (!photoUrl) {
-      if (fadeCleanupRef.current) { clearTimeout(fadeCleanupRef.current); fadeCleanupRef.current = null; }
-      if (transitionRafRef.current) { cancelAnimationFrame(transitionRafRef.current); transitionRafRef.current = null; }
-      setPhotoLayer({ slots: ['', ''], active: 0, leaving: -1, animating: false, dir: 'next', seq: 0 });
-      return undefined;
+    const host = photoHostRef.current;
+    if (!hasPhotos) {
+      finishPhotoRef.current?.();
+      shownPhotoRef.current = null;
+      preparedPhotoRef.current = null;
     }
+    if (!open || !photoUrl || !host) return undefined;
+
     let cancelled = false;
-    const commitPhoto = () => {
-      if (cancelled) return;
-      if (fadeCleanupRef.current) { clearTimeout(fadeCleanupRef.current); fadeCleanupRef.current = null; }
-      if (transitionRafRef.current) { cancelAnimationFrame(transitionRafRef.current); transitionRafRef.current = null; }
-      setPhotoLayer((prevState) => {
-        const currentUrl = prevState.slots[prevState.active];
-        if (currentUrl === photoUrl && !prevState.animating) return prevState;
-        if (!currentUrl) {
-          const nextSlots = [...prevState.slots];
-          nextSlots[prevState.active] = photoUrl;
-          return { ...prevState, slots: nextSlots, leaving: -1, animating: false, dir: playState.dir || 'next', seq: prevState.seq + 1 };
-        }
-        const nextActive = prevState.active === 0 ? 1 : 0;
-        const nextSlots = [...prevState.slots];
-        nextSlots[nextActive] = photoUrl;
-        const nextSeq = prevState.seq + 1;
-        transitionRafRef.current = requestAnimationFrame(() => {
-          transitionRafRef.current = null;
-          if (cancelled) return;
-          fadeCleanupRef.current = setTimeout(() => {
-            fadeCleanupRef.current = null;
-            setPhotoLayer((settled) => {
-              if (settled.seq !== nextSeq) return settled;
-              const cleaned = [...settled.slots];
-              if (settled.leaving >= 0 && settled.leaving !== settled.active) cleaned[settled.leaving] = '';
-              return { ...settled, slots: cleaned, leaving: -1, animating: false };
-            });
-          }, motionDuration('lg') + 80);
-        });
-        return {
-          slots: nextSlots,
-          active: nextActive,
-          leaving: prevState.active,
-          animating: true,
-          dir: playState.dir || 'next',
-          seq: nextSeq,
-        };
+    let cancelLoad;
+    let cancelCommit;
+    let cancelPreload;
+    const preload = () => {
+      if (cancelled || !nextPhotoUrl || nextPhotoUrl === photoUrl || preparedPhotoRef.current?.url === nextPhotoUrl) return;
+      cancelPreload = afterAlbumGesture(() => {
+        preparedPhotoRef.current = prepareAlbumPhoto(nextPhotoUrl);
       });
     };
-    const loader = new Image();
-    loader.decoding = 'async';
-    loader.src = photoUrl;
-    if (loader.decode) {
-      void loader.decode().then(commitPhoto, commitPhoto);
-    } else if (loader.complete) {
-      commitPhoto();
+    const showPhoto = ({ image }) => {
+      photoLoadingRef.current = false;
+      finishPhotoRef.current?.();
+      const previous = shownPhotoRef.current;
+      const previousImage = previous?.image;
+      const duration = motionDuration('lg');
+      const animate = previousImage && host.contains(previousImage) && duration > 0
+        && (previous.name !== activeName || previous.folder !== resolvedFolder);
+      image.alt = activeName;
+      image.className = 'elr-album-photo ' + (animate ? 'is-entering-active' : 'is-visible');
+      host.parentElement.dataset.dir = playState.dir;
+      shownPhotoRef.current = { url: photoUrl, image, name: activeName, folder: resolvedFolder };
+
+      if (!animate) {
+        host.replaceChildren(image);
+        preload();
+        return;
+      }
+      previousImage.className = 'elr-album-photo is-leaving';
+      previousImage.setAttribute('aria-hidden', 'true');
+      host.appendChild(image);
+      const finish = () => {
+        clearTimeout(timer);
+        finishPhotoRef.current = null;
+        previousImage.remove();
+        image.className = 'elr-album-photo is-visible';
+      };
+      const timer = setTimeout(finish, duration + 80);
+      finishPhotoRef.current = finish;
+      preload();
+    };
+    if (shownPhotoRef.current?.url === photoUrl && host.contains(shownPhotoRef.current.image)) {
+      preload();
     } else {
-      loader.onload = commitPhoto;
-      loader.onerror = commitPhoto;
+      photoLoadingRef.current = true;
+      cancelLoad = afterAlbumGesture(() => {
+        const job = preparedPhotoRef.current?.url === photoUrl
+          ? preparedPhotoRef.current
+          : prepareAlbumPhoto(photoUrl);
+        if (job === preparedPhotoRef.current) preparedPhotoRef.current = null;
+        void job.ready.then((ready) => {
+          if (cancelled) return;
+          if (ready) cancelCommit = afterAlbumGesture(() => showPhoto(job));
+          else {
+            photoLoadingRef.current = false;
+            preload();
+          }
+        });
+      });
     }
-    return () => { cancelled = true; };
-  }, [photoUrl, playState.dir]);
+    return () => {
+      cancelled = true;
+      photoLoadingRef.current = false;
+      cancelLoad?.();
+      cancelCommit?.();
+      cancelPreload?.();
+    };
+  }, [activeName, hasPhotos, nextPhotoUrl, open, photoUrl, playState.dir, resolvedFolder]);
 
-  React.useEffect(() => {
-    if (!nextPhotoUrl) return undefined;
-    const preload = new Image();
-    preload.decoding = 'async';
-    preload.src = nextPhotoUrl;
-    return () => { preload.src = ''; };
-  }, [nextPhotoUrl]);
-
-  React.useEffect(() => () => {
-    if (fadeCleanupRef.current) clearTimeout(fadeCleanupRef.current);
-    if (transitionRafRef.current) cancelAnimationFrame(transitionRafRef.current);
-  }, []);
+  React.useEffect(() => () => finishPhotoRef.current?.(), []);
 
   let emptyTitle = '选择照片文件夹';
   let emptyActionLabel = '选择文件夹';
@@ -3492,28 +3616,12 @@ const AlbumCard = React.memo(function AlbumCard({ folder, selectedImages, interv
   },
     header,
     hasPhotos ? h('div', {
+      ref: stageRef,
       className: 'elr-album-stage elr-card-fold-content',
       'data-transition': transitionMode,
-      'data-dir': photoLayer.dir || 'next',
       inert: !open,
     },
-      [0, 1].map((slotIdx) => {
-        const src = photoLayer.slots[slotIdx];
-        if (!src) return null;
-        const isActive = slotIdx === photoLayer.active;
-        const isLeaving = slotIdx === photoLayer.leaving && photoLayer.animating;
-        if (!isActive && !isLeaving) return null;
-        const stateCls = isActive ? (photoLayer.animating ? 'is-entering-active' : 'is-visible') : 'is-leaving';
-        return h('img', {
-          key: 'slot-' + slotIdx,
-          src,
-          alt: isActive ? activeName : '',
-          'aria-hidden': isActive ? undefined : true,
-          className: 'elr-album-photo ' + stateCls,
-          decoding: 'sync',
-          draggable: false,
-        });
-      }),
+      h('div', { ref: photoHostRef, className: 'elr-album-photo-host' }),
       h('div', { className: 'elr-album-hud', onClick: (e) => e.stopPropagation() },
         h('span', { className: 'elr-album-hud-count' }, (activePos + 1) + ' / ' + activeImages.length),
         activeImages.length > 1 ? h('button', {
@@ -4221,7 +4329,110 @@ function isPdf(file) {
   return name.endsWith('.pdf') || file.type === 'application/pdf';
 }
 
+const normText = (value) => String(value == null ? '' : value).replace(/\s+/g, '');
+
+// Opening the search capsule should not reconcile the PDF or workspace.
+const ReaderSearch = React.forwardRef(function ReaderSearch({
+  t, findQuery, findQueryRef, findBusy, findSearchedRef, findAt, findHits,
+  canStepFind, setFindQuery, resetFindResults, stepFind, clearFind,
+}, ref) {
+  const [findControl, setFindControl] = React.useState({ open: false, motion: false });
+  const findRegionId = React.useId();
+  const findInputRef = React.useRef(null);
+  const findButtonRef = React.useRef(null);
+  const findBoxRef = React.useRef(null);
+  React.useLayoutEffect(() => {
+    if (findControl.open) findInputRef.current?.focus({ preventScroll: true });
+  }, [findControl.open]);
+  React.useEffect(() => {
+    if (!findControl.open) return;
+    const dismissEmptyFind = (event) => {
+      if (findQueryRef.current.trim() || findBoxRef.current?.contains(event.target)) return;
+      setFindControl({ open: false, motion: true });
+    };
+    document.addEventListener('pointerdown', dismissEmptyFind, true);
+    return () => document.removeEventListener('pointerdown', dismissEmptyFind, true);
+  }, [findControl.open]);
+  const openFind = (motion) => {
+    if (findControl.open) findInputRef.current?.focus({ preventScroll: true });
+    else setFindControl({ open: true, motion });
+  };
+  const closeFind = (motion) => {
+    setFindControl({ open: false, motion });
+    if (findQueryRef.current || findBusy || findHits.length) clearFind();
+    findButtonRef.current?.focus({ preventScroll: true });
+  };
+  React.useImperativeHandle(ref, () => ({
+    open: openFind, reset: () => setFindControl({ open: false, motion: false }),
+  }));
+  return h('div', {
+      ref: findBoxRef,
+      className: 'elr-find' + (findControl.open ? ' is-open' : '') + (findControl.motion ? ' use-motion' : ''),
+      onKeyDown: (event) => {
+        if (!findControl.open || event.key !== 'Escape' || event.nativeEvent?.isComposing) return;
+        event.preventDefault();
+        closeFind(false);
+      },
+    },
+      h('button', {
+        type: 'button', ref: findButtonRef, className: 'elr-find-toggle',
+        title: t('find.placeholder'), 'aria-label': t('find.placeholder'),
+        'aria-expanded': findControl.open, 'aria-controls': findRegionId,
+        onClick: (event) => findControl.open ? closeFind(event.detail > 0) : openFind(event.detail > 0),
+      }, readerIcon('search')),
+      h('div', { id: findRegionId, className: 'elr-find-content', inert: !findControl.open, 'aria-hidden': !findControl.open || undefined,
+        role: 'search', 'aria-label': t('find.placeholder') },
+          h('input', {
+            ref: findInputRef,
+            className: 'elr-find-input',
+            type: 'search',
+            value: findQuery,
+            placeholder: t('find.placeholder'),
+            'aria-label': t('find.placeholder'),
+            title: t('find.hint'),
+            spellCheck: false,
+            onChange: (event) => {
+              const next = event.target.value;
+              const changed = normText(next) !== normText(findQueryRef.current);
+              findQueryRef.current = next;
+              setFindQuery(next);
+              if (changed) resetFindResults();
+            },
+            onKeyDown: (event) => {
+              if (event.key !== 'Enter' || event.nativeEvent?.isComposing) return;
+              event.preventDefault();
+              stepFind(event.shiftKey ? -1 : 1);
+            },
+          }),
+          findQuery ? h('span', { className: 'elr-find-actions' },
+            h('output', {
+              className: 'elr-find-count',
+              role: 'status',
+              'aria-label': findBusy ? t('find.searching') : undefined,
+            }, findBusy ? '…' : (findSearchedRef.current ? (findAt + 1) + '/' + findHits.length : '')),
+            h('button', {
+              type: 'button', className: 'elr-find-btn is-prev', disabled: !canStepFind,
+              title: t('find.prev'), 'aria-label': t('find.prev'),
+              onClick: () => stepFind(-1),
+            }),
+            h('button', {
+              type: 'button', className: 'elr-find-btn is-next', disabled: !canStepFind,
+              title: t('find.next'), 'aria-label': t('find.next'),
+              onClick: () => stepFind(1),
+            }),
+            h('button', {
+              type: 'button', className: 'elr-find-btn',
+              title: t('find.clear'), 'aria-label': t('find.clear'),
+              onClick: () => { clearFind(); findInputRef.current?.focus({ preventScroll: true }); },
+            }, '×')
+          ) : null
+      )
+  );
+});
+
 function Reader(props) {
+  // Subscribe once per reader, not once for each persisted preference.
+  useReaderSubscription();
   const t = props.t;
   const summaryDesktop = window.reader;
   const selectionHintId = React.useId();
@@ -4301,7 +4512,7 @@ function Reader(props) {
   const [bingWallpaper, setBingWallpaper] = React.useState(() => getBingWallpaperState());
   React.useEffect(() => subscribeBingWallpaper(setBingWallpaper), []);
   // Floating cards also need the tone when the portal host is under document.body.
-  const toneCls = uiTone === 'default' ? '' : ' elr-tone-' + uiTone;
+  const toneCls = uiToneClass(uiTone);
   const [popupOn, setPopupOn] = useShared('popupOn');
   const [autoTranslatePaper] = useShared('autoTranslatePaper');
   const [paperId, setPaperId] = useShared('paperId');
@@ -4391,7 +4602,7 @@ function Reader(props) {
   const layoutMenuRef = React.useRef(null);
   const [featureCardColumns] = useShared('featureCardColumns');
   const hostScheme = useHostScheme();
-  const scheme = uiTone === 'default' ? hostScheme : (UI_TONES.dark.includes(uiTone) ? 'dark' : 'light');
+  const scheme = uiTone === 'default' ? hostScheme : (isDarkUiTone(uiTone) ? 'dark' : 'light');
 
   // Local (per-mount) state.
   const [meta, setMeta] = React.useState(null);
@@ -4410,7 +4621,7 @@ function Reader(props) {
     const timer = window.setTimeout(() => setSelectionCopied(false), 1400);
     return () => window.clearTimeout(timer);
   }, [selectionCopied]);
-  const offlineModels = useOfflineModels(window.reader?.offlineModels);
+  const offlineModels = useOfflineModels(window.reader?.offlineModels, false);
   const installedOffline = window.reader?.offlineModels
     ? offlinePopupModels.filter(({ id }) => offlineModels.data?.models.some((model) => model.id === id && model.installed))
     : offlinePopupModels;
@@ -4605,26 +4816,34 @@ function Reader(props) {
     const previous = lastColumnMode.current;
     if (!side) { stopColumnMotion.current?.(); lastColumnMode.current = null; return; }
     const changing = previous?.dual !== previewDualColumns || previous?.dock !== dock || previous?.stowed !== workspaceStowed;
+    const interrupted = changing && stopColumnMotion.current ? side.getBoundingClientRect() : null;
     if (changing) stopColumnMotion.current?.();
     const current = side.getBoundingClientRect();
     if (changing || !stopColumnMotion.current) lastColumnMode.current = { dock, dual: previewDualColumns, stowed: workspaceStowed, box: current };
     if (!side || previous?.dock !== dock || previous.dual === previewDualColumns || dock === 'bottom'
       || previous.stowed || workspaceStowed || side.closest('.is-resizing-panes') || reduceMotion()) return;
     const before = cardPositionsBeforeMove.current;
-    const from = before?.panel ?? previous.box;
+    const from = interrupted ?? before?.panel ?? previous.box;
     const delta = dock === 'left' ? from.right - current.right : from.left - current.left;
     if (Math.abs(delta) < 1) return;
-    if (before) before.column = true;
+    if (before) {
+      before.column = true;
+      before.panelShift = delta;
+    }
     side.classList.add('is-column-transitioning');
     gestureStart(false);
     const motion = side.animate([{ transform: `translate3d(${delta}px,0,0)` }, { transform: 'translate3d(0,0,0)' }],
-      { ...motionTiming('column', 'response'), fill: 'both' });
+      { ...motionTiming('dock-column', 'move'), fill: 'both' });
+    const dividerMotion = resizeRef.current?.animate(motion.effect.getKeyframes(),
+      { ...motionTiming('dock-column', 'move'), fill: 'both' });
+    if (dividerMotion) dividerMotion.currentTime = 0;
     motion.id = 'elr-column-shift';
     motion.currentTime = 0;
     const finish = () => {
       if (stopColumnMotion.current !== finish) return;
       stopColumnMotion.current = null;
       motion.cancel();
+      dividerMotion?.cancel();
       side.classList.remove('is-column-transitioning');
       dragGeometryVersion.current += 1;
       gestureEnd();
@@ -4662,25 +4881,24 @@ function Reader(props) {
       text: running.label.textContent, hidden: getComputedStyle(running.label).opacity === '0' } : cardTitlePosition(card, box);
     if (!title || !box.width || !box.height) return null;
     const style = getComputedStyle(card);
-    return { box, title, radius: style.borderRadius, collapsed: card.classList.contains('is-collapsed'),
+    const radius = running ? getComputedStyle(source).getPropertyValue('--elr-outline-radius') : style.borderTopLeftRadius;
+    return { box, title, radius, collapsed: card.classList.contains('is-collapsed'),
       material: { ...cardPreviewMaterial(card, style),
         '--elr-card-grip-accent': style.getPropertyValue('--dsw-alias-brand-primary').trim() } };
   };
 
-  const rememberCardFold = (keys, floatingClose) => {
-    const grid = !floatingClose && !workspaceStowed ? sideTopElRef.current?.querySelector('.elr-feature-grid') : null;
+  const rememberCardFold = (keys, floatingCard, prepared) => {
+    const grid = !floatingCard && !workspaceStowed ? sideTopElRef.current?.querySelector('.elr-feature-grid') : null;
     const scroll = grid && { top: grid.scrollTop, left: grid.scrollLeft };
     const cards = new Map();
     if (!reduceMotion()) {
       for (const key of keys) {
-        const card = floatingHost.querySelector('[data-elr-floating-card="' + key + '"]')
-          ?? (dock === 'bottom' ? null : grid?.querySelector('[data-elr-docked-card="' + key + '"]'));
+        const card = floatingCard ?? floatingHost.querySelector('[data-elr-floating-card="' + key + '"]')
+          ?? grid?.querySelector('[data-elr-docked-card="' + key + '"]');
         if (!card) continue;
-        const from = floatingClose?.from ?? measureCardFold(card);
+        const from = prepared?.card === card ? prepared.from : measureCardFold(card);
         if (!from) continue;
-        const destination = floatingClose && !cardFoldAnimations.current.has(card)
-          ? floatingCapsuleBox(floatingClose.saved, from.box.width, floatingBounds) : null;
-        cards.set(card, { ...from, destination });
+        cards.set(card, from);
       }
     }
     cancelCardFolds();
@@ -4696,12 +4914,17 @@ function Reader(props) {
     }
     for (const [card, from] of before.cards) {
       if (!card.isConnected || from.collapsed === card.classList.contains('is-collapsed')) continue;
-      const destination = from.destination;
-      const to = destination ? { left: destination.x, top: destination.y, width: destination.w, height: destination.h }
-        : card.getBoundingClientRect();
-      const title = destination ? { x: to.width / 2, y: to.height / 2 } : cardTitlePosition(card, to, true);
-      if (!title || !to.height || !to.width) continue;
-      playCardFold(card, from, to, title, destination ? from.radius : getComputedStyle(card).borderRadius);
+      // Floating cards have an explicit box. Skip laying out their content
+      // while measuring the destination and let it render at the handoff.
+      const floating = card.hasAttribute('data-elr-floating-card');
+      if (floating) card.setAttribute('data-elr-fold-preview', '');
+      const to = card.getBoundingClientRect();
+      const title = cardTitlePosition(card, to, true);
+      if (!title || !to.height || !to.width) {
+        if (floating) card.removeAttribute('data-elr-fold-preview');
+        continue;
+      }
+      playCardFold(card, from, to, title, getComputedStyle(card).borderTopLeftRadius);
     }
   }, [selectionCardOpen, recentOpen, termsOpen, marksOpen, notesOpen, albumOpen, ambientOpen, clockOpen, analysisOpen, floatingHost]);
 
@@ -4713,9 +4936,31 @@ function Reader(props) {
     const timing = { ...motionTiming('sm', 'response'), fill: 'both' };
     const shell = createCardDragShell(floatingHost, to, radius, from.material, from.title.text);
     shell.classList.add('is-fold-preview');
+    shell.style.border = 'none';
+    const vertical = card.hasAttribute('data-elr-docked-card') && dock === 'bottom';
+    shell.classList.toggle('is-vertical', vertical);
+    styleFloatingOutline(shell, glassEnabled !== false);
     const label = moveCardPreviewLabel(shell, from.material.color);
+    label.style.fontFamily = from.title.fontFamily || title.fontFamily;
+    label.classList.toggle('is-vertical', vertical);
+    if (vertical) label.style.setProperty('--elr-drag-label-span', Math.max(0, to.height - 12) + 'px');
+    // Keep the switch outside the text bounds so fading it never shifts the title.
+    const toggle = from.title.toggle || title.toggle;
+    let switchLabel;
+    if (toggle) {
+      switchLabel = document.createElement('span');
+      switchLabel.className = 'elr-card-switch-symbol elr-fold-preview-label';
+      switchLabel.setAttribute('aria-hidden', 'true');
+      switchLabel.textContent = '⇄';
+      label.after(switchLabel);
+      const offset = from.title.toggle ? from.title : title;
+      const frame = (box, point) => cardTitleFrame(box, {
+        x: point.x + toggle.x - offset.x, y: point.y + toggle.y - offset.y, hidden: !point.toggle,
+      });
+      switchLabel.animate([frame(from.box, from.title), frame(to, title)], timing);
+    }
     const titleMotion = label.animate([cardTitleFrame(from.box, from.title), cardTitleFrame(to, title)], timing);
-    const outline = shell.animate(cardOutlineFrames(from.box, to), timing);
+    const outline = shell.animate(floatingOutlineFrames(from.box, to, radius), timing);
     card.setAttribute('data-elr-fold-preview', '');
     const finish = () => {
       if (cardFoldAnimations.current.get(card)?.shell !== shell) return;
@@ -4723,6 +4968,7 @@ function Reader(props) {
       card.removeAttribute('data-elr-fold-preview');
       outline.cancel();
       titleMotion.cancel();
+      switchLabel?.remove();
       shell.remove();
       label.remove();
       if (!cardFoldAnimations.current.size && cardFoldGestureActive.current) {
@@ -4732,7 +4978,6 @@ function Reader(props) {
     };
     cardFoldAnimations.current.set(card, { shell, label, finish });
     void outline.finished.then(finish, finish);
-    return finish;
   }
 
   React.useEffect(() => () => cancelCardFolds(), [dock, paperId]);
@@ -4751,7 +4996,8 @@ function Reader(props) {
     if (settling && draggedKey && ghostBox) {
       boxes.set(draggedKey, { left: ghostBox.x, top: ghostBox.y, width: ghostBox.w, height: ghostBox.h, scale: ghostScale });
     }
-    cardPositionsBeforeMove.current = { settling, draggedKey: settling ? draggedKey : null, boxes, anchoredKey,
+    const split = sideTopElRef.current?.querySelector('.elr-dock-row[data-drop-mode="split"] > .is-wide > [data-elr-docked-card]');
+    cardPositionsBeforeMove.current = { settling, splitKey: split?.dataset.elrDockedCard, draggedKey: settling ? draggedKey : null, boxes, anchoredKey,
       panel: sideElRef.current?.getBoundingClientRect() };
   };
 
@@ -4800,6 +5046,15 @@ function Reader(props) {
   }, [savedCardGroups, dockRows, sectionOrder, floatingCards, floatingHost]);
 
   React.useLayoutEffect(() => {
+    const handoff = cardMaterialHandoff.current;
+    if (!handoff || ghost) return;
+    cardMaterialHandoff.current = null;
+    const host = handoff.floating ? floatingHost : sideTopElRef.current;
+    const attribute = handoff.floating ? 'data-elr-floating-card' : 'data-elr-docked-card';
+    transferGlassMaterial(handoff.source, host?.querySelector('[' + attribute + '="' + handoff.key + '"]'));
+  }, [floatingCards, ghost, savedCardGroups, dockRows, floatingHost]);
+
+  React.useLayoutEffect(() => {
     const before = cardPositionsBeforeMove.current;
     if (!before) return;
     cardPositionsBeforeMove.current = null;
@@ -4813,6 +5068,24 @@ function Reader(props) {
       const previous = before.boxes.get(key);
       if (!previous) return [];
       const current = card.getBoundingClientRect();
+      const slot = card.parentElement;
+      const row = slot?.parentElement;
+      const splitting = row?.dataset.dropMode === 'split';
+      if (slot?.classList.contains('is-wide') && (splitting || key === before.splitKey)) {
+        // Animate the layout box, not its pixels. Grid alignment holds the
+        // outside edge while text and controls reflow at the displayed width.
+        const bounds = row.getBoundingClientRect();
+        const right = splitting && row.dataset.dropSlot === 'left';
+        const widening = splitting && before.column && bounds.width > previous.width + 1;
+        const startWidth = widening ? bounds.width : previous.width;
+        const offset = widening
+          ? -before.panelShift
+          : right ? previous.right - current.right : previous.left - current.left;
+        return [{ card: slot, splitFrames: [
+          { width: startWidth + 'px', transform: 'translate3d(' + offset + 'px,' + (previous.top - current.top) + 'px,0)' },
+          { width: current.width + 'px', transform: 'translate3d(0,0,0)' },
+        ] }];
+      }
       if (!before.column && key === before.anchoredKey && Math.abs(previous.left - current.left) < 1
         && Math.abs(previous.width - current.width) < 1 && Math.abs(previous.bottom - current.bottom) < 1) {
         if (Math.abs(previous.height - current.height) < 1) return [];
@@ -4840,23 +5113,44 @@ function Reader(props) {
     const reduced = reduceMotion();
     const timing = reduced
       ? { duration: 0, easing: 'linear' }
-      : before.column ? motionTiming('column', 'response')
+      : before.column ? motionTiming('dock-column', 'move')
       : before.settling
         ? motionTiming('sm', 'settle')
         : motionTiming('sm', 'response');
     if (reduced) return;
-    for (const { card, x, y, sx, sy, scaled, anchoredFrames } of offsets) {
-      const frames = anchoredFrames ?? (scaled ? [
+    for (const { card, x, y, sx, sy, scaled, anchoredFrames, splitFrames } of offsets) {
+      const frames = splitFrames ?? anchoredFrames ?? (scaled ? [
         { transformOrigin: 'top left', transform: 'translate3d(' + x + 'px,' + y + 'px,0) scale(' + sx + ',' + sy + ')' },
         { transformOrigin: 'top left', transform: 'translate3d(0,0,0) scale(1, 1)' },
       ] : [{ transform: 'translate3d(' + x + 'px,' + y + 'px,0)' }, { transform: 'translate3d(0,0,0)' }]);
-      const animation = card.animate(frames, anchoredFrames ? motionTiming('sm', 'move') : timing);
+      const animation = card.animate(frames, splitFrames ? motionTiming('dock-column', 'move')
+        : anchoredFrames && !before.column ? motionTiming('sm', 'move') : timing);
       animation.id = before.settling && card.dataset.elrDockedCard === before.draggedKey
         ? 'elr-card-settle' : 'elr-card-avoidance';
       running.set(card, animation);
-      animation.onfinish = () => running.delete(card);
+      animation.onfinish = () => { if (running.get(card) === animation) running.delete(card); };
     }
   }, [ghost, cardDrop, cards, sectionOrder, featureCardColumns, dockRows, savedCardGroups, previewDualColumns]);
+
+  // Tie the hint to actual layout motion. Never delay hit testing or drops.
+  React.useLayoutEffect(() => {
+    if (!cardDrop?.split || cardDrop.swap || dock === 'bottom') return;
+    const row = sideTopElRef.current?.querySelector('.elr-dock-row[data-drop-mode="split"]');
+    if (!row) return;
+    const moving = [sideElRef.current, row.querySelector('.is-wide')]
+      .flatMap(node => node?.getAnimations() ?? [])
+      .filter(animation => ['elr-column-shift', 'elr-card-avoidance'].includes(animation.id));
+    let active = true;
+    const reveal = () => {
+      if (active && row.isConnected) row.setAttribute('data-space-ready', '');
+    };
+    if (moving.length && !reduceMotion()) Promise.allSettled(moving.map(a => a.finished)).then(reveal);
+    else reveal();
+    return () => {
+      active = false;
+      row.removeAttribute('data-space-ready');
+    };
+  }, [cardDrop?.split, cardDrop?.swap, cardDrop?.row, cardDrop?.slot, cardDrop?.anchor, dock]);
 
   React.useLayoutEffect(() => {
     if (!ghost || ghost.lifting) return;
@@ -4888,27 +5182,51 @@ function Reader(props) {
   }
 
   React.useLayoutEffect(() => {
-    const handoff = cardMaterialHandoff.current;
-    if (handoff && !ghost) {
-      cardMaterialHandoff.current = null;
-      const host = handoff.floating ? floatingHost : sideTopElRef.current;
-      const attribute = handoff.floating ? 'data-elr-floating-card' : 'data-elr-docked-card';
-      transferGlassMaterial(handoff.source, host?.querySelector('[' + attribute + '="' + handoff.key + '"]'));
-    }
     const pending = floatingSettleRef.current;
     if (!pending || ghost) return;
     floatingSettleRef.current = null;
-    const shellRect = pending.shell?.getBoundingClientRect();
-    pending.animation?.cancel();
-    pending.shell?.remove();
     const node = floatingHost.querySelector('[data-elr-floating-card="' + pending.key + '"]');
-    const from = shellRect ? { x: shellRect.left, y: shellRect.top, w: shellRect.width, h: shellRect.height, scale: 1 } : pending.from;
-    const timing = motionTiming('sm', pending.shell ? 'response' : 'settle');
-    if (pending.startedAt != null) timing.duration = Math.max(0, timing.duration - (performance.now() - pending.startedAt));
-    animateFloatingSettle(node, from, timing);
+    if (pending.reveal && node && !reduceMotion()) {
+      // Reveal the live portal at its final layout without stretching its text.
+      const box = node.getBoundingClientRect();
+      const start = dragShellBox(pending.from, pending.from.scale ?? 1);
+      const dx = start.left + start.width / 2 - box.left - box.width / 2;
+      const inset = Math.max(0, (box.width - start.width) / 2);
+      const bottom = Math.max(0, box.height - start.height);
+      const radius = getComputedStyle(node).borderTopLeftRadius;
+      const motion = node.animate([
+        { transform: 'translate3d(' + dx + 'px,' + (start.top - box.top) + 'px,0)',
+          clipPath: 'inset(0 ' + inset + 'px ' + bottom + 'px round ' + radius + ')' },
+        { transform: 'none', clipPath: 'inset(0 round ' + radius + ')' },
+      ], motionTiming('sm', 'response'));
+      motion.id = 'elr-card-settle';
+      floatingSettleAnimRef.current = motion;
+      motion.oncancel = motion.onfinish = () => {
+        if (floatingSettleAnimRef.current === motion) floatingSettleAnimRef.current = null;
+      };
+    } else animateFloatingSettle(node, pending.from, motionTiming('sm', 'settle'));
   }, [floatingCards, ghost, savedCardGroups]);
   // (v8 #3) Formula explanation card: { x, y, text, body, busy }.
-  const [formulaCard, setFormulaCard] = React.useState(null);
+  const [visualQueue] = React.useState(createVisualQueue);
+  const [visualJobs, setVisualJobs] = React.useState([]);
+  const [formulaCards, setFormulaCards] = React.useState([]);
+  const patchVisual = (id, patch) => setFormulaCards(cards => cards.map(card =>
+    card.id === id ? { ...card, ...patch } : card));
+  const closeVisual = id => setFormulaCards(cards => cards.filter(card => card.id !== id));
+  const enqueueVisual = (category, page, action) => {
+    const id = crypto.randomUUID();
+    const ref = category === 'formula' ? formulaRunRef : figureRunRef;
+    const task = {
+      category, page, id,
+      start: () => action(id),
+      cancel: () => {
+        if (ref.current?.id !== id) return;
+        if (category === 'formula') { cancelFormulaWork(); closeVisual(id); }
+        else { cancelFigureWork(); setFigureActivity(null); }
+      },
+    };
+    return visualQueue.add(task, setVisualJobs).catch(error => notify(String(error), 'error'));
+  };
   const formulaRunRef = React.useRef(null);
   const [figurePicking, setFigurePicking] = React.useState(false);
   const [figureActivity, setFigureActivity] = React.useState(null);
@@ -4917,6 +5235,7 @@ function Reader(props) {
   const [contentCategory, setContentCategory] = React.useState('visual');
   const [expandedContent, setExpandedContent] = React.useState({});
   const figureListRef = React.useRef(null);
+  const visualReturn = React.useRef(null);
   const revealFigureRef = React.useRef(null);
   const openFigureRef = React.useRef(null);
   const figureEntries = React.useMemo(() => figureArchive?.paper === paperId
@@ -4988,6 +5307,7 @@ function Reader(props) {
   const pdfReferenceSourceRef = React.useRef(null);
   const pdfTextJobRef = React.useRef(null);
   const figurePickingRef = React.useRef(false);
+  const parallelCapture = React.useRef(null);
   const figureRunRef = React.useRef(null);
   const summaryRunRef = React.useRef(null);
   React.useEffect(() => {
@@ -5184,7 +5504,9 @@ function Reader(props) {
     try {
       const selection = !route ? null : route.provider === 'local' ? { mode: 'local', model: route.model }
         : { mode: 'separate', provider: route.provider, model: route.model, effort: route.reasoningEffort };
-      setParallelConfig(await window.reader.saveParallelModel(selection));
+      const config = await window.reader.saveParallelModel(selection);
+      settingsData(window.reader).config.write(config);
+      setParallelConfig(config);
     } catch (error) {
       notify(error.message || '无法保存对照翻译模型。', 'error');
     } finally {
@@ -5251,6 +5573,7 @@ function Reader(props) {
 
   const setFigurePickMode = (on) => {
     figurePickingRef.current = on;
+    if (!on) parallelCapture.current = null;
     setFigurePicking(on);
     if (on) {
       setSelectionTools(null);
@@ -5278,6 +5601,7 @@ function Reader(props) {
     if (summaryRunRef.current) summaryRunRef.current.abort();
     refRunRef.current = null;
     summaryRunRef.current = null;
+    visualQueue.cancel(null, setVisualJobs);
     cancelFigureWork();
     cancelFormulaWork();
   };
@@ -5558,7 +5882,7 @@ function Reader(props) {
     }
     resetAnalysisTasks();
     clearFind();
-    setFindControl({ open: false, motion: false });
+    findControlRef.current?.reset();
     pdfReferenceSourceRef.current = null;
     disposeViewer();
     setPdfAnalysisReady(false);
@@ -5577,7 +5901,7 @@ function Reader(props) {
     resetSelection();
     setMenu(null);
     setNoteBubble(null);
-    setFormulaCard(null);
+    setFormulaCards([]);
     setPaperId('');
     notify('');
   };
@@ -5812,12 +6136,14 @@ function Reader(props) {
       ? post('/formula', textInput, 150000, signal) : result;
   }
 
-  const analyzeFigure = async (job, pageNumber, rotation, crop, asset) => {
-    cancelFigureWork();
+  const analyzeFigure = (job, pageNumber, rotation, crop, asset) =>
+    enqueueVisual('visual', pageNumber, id => runFigure(id, job, pageNumber, rotation, crop, asset));
+  const runFigure = async (id, job, pageNumber, rotation, crop, asset) => {
+    if (job !== pdfTextJobRef.current) return;
     showContentCategory('visual');
     const request = bodyRef.current();
     const selection = describeModelSelection(request);
-    const run = { controller: new AbortController(), task: null };
+    const run = { controller: new AbortController(), task: null, id };
     figureRunRef.current = run;
     const alive = () => figureRunRef.current === run && pdfTextJobRef.current === job
       && readShared().mode === 'pdf' && readShared().paperId === job.paper;
@@ -5863,13 +6189,11 @@ function Reader(props) {
       if (!response?.ok) {
         const errors = { 'figure-model': 'figure.modelRequired', 'figure-attachments': 'figure.attachmentsRequired', 'figure-image': 'figure.imageInvalid' };
         const error = errors[response?.code] ? t(errors[response.code]) : (response?.error || t('figure.failed'));
-        setFigureActivity({ paper: job.paper, category, error });
-        return;
+        throw new Error(error);
       }
       if (typeof response.text !== 'string' || !response.text.trim()) throw new Error(t('figure.failed'));
       const result = {
-        id: globalThis.crypto?.randomUUID?.() || Date.now() + '-' + Math.random().toString(36).slice(2),
-        kind,
+        id, kind,
         label: asset?.captionLabel || asset?.label,
         number: asset?.number,
         page: pageNumber,
@@ -5882,14 +6206,19 @@ function Reader(props) {
       const saved = saveContentAnalysis(job.paper, category, result);
       setFigureActivity(saved ? null : { paper: job.paper, category, error: t('figure.saveFailed') });
     } catch (error) {
-      if (alive()) setFigureActivity({ paper: job.paper, category, error: String(error?.message || t('figure.failed')) });
+      if (alive()) {
+        const message = String(error?.message || t('figure.failed'));
+        setFigureActivity({ paper: job.paper, category, error: message,
+          retry: () => analyzeFigure(job, pageNumber, rotation, crop, asset) });
+        notify(message, 'error');
+      }
     } finally {
       if (figureRunRef.current === run) figureRunRef.current = null;
     }
   };
 
   const toggleFigurePicker = () => {
-    if (!pdfTextJobRef.current || figureRunRef.current) return;
+    if (!pdfTextJobRef.current) return;
     if (figurePickingRef.current) {
       setFigurePickMode(false);
     } else {
@@ -5899,11 +6228,30 @@ function Reader(props) {
     }
   };
 
-  const confirmFigureBox = (page, crop) => {
+  const confirmFigureBox = async (page, crop) => {
+    const recapture = parallelCapture.current;
+    if (recapture && page !== recapture.page) { notify('请在当前图表所在页框选。', 'warn'); return; }
     const job = pdfTextJobRef.current;
     const viewport = pdfStateRef.current?.viewer.getPageView(page - 1)?.viewport;
     setFigurePickMode(false);
-    if (job && viewport && page >= 1 && page <= job.pdf.numPages) void analyzeFigure(job, page, viewport.rotation, crop);
+    if (!job || !viewport || page < 1 || page > job.pdf.numPages) return;
+    if (!recapture) {
+      void analyzeFigure(job, page, viewport.rotation, crop);
+      return;
+    }
+    if (recapture.job !== job) return;
+    const { width, height } = viewport;
+    const [x1, y1] = viewport.convertToPdfPoint(crop.x * width, crop.y * height);
+    const [x2, y2] = viewport.convertToPdfPoint((crop.x + crop.w) * width, (crop.y + crop.h) * height);
+    const bounds = [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)];
+    try {
+      const image = await pdfReading.getRecroppedMedia(page, recapture.block, bounds, new AbortController().signal);
+      if (pdfTextJobRef.current !== job) return;
+      if (!image) throw new Error(t('figure.renderFailed'));
+      recapture.save(bounds, image);
+    } catch (error) {
+      if (pdfTextJobRef.current === job) notify(error.message, 'error');
+    }
   };
 
   const openNativePreview = (file, reason) => {
@@ -5931,7 +6279,6 @@ function Reader(props) {
   // Hard ceiling on collected hits: a two-letter query in a long paper can
   // match thousands of times, and every hit is held in React state.
   const MAX_FIND_HITS = 600;
-  const normText = (value) => String(value == null ? '' : value).replace(/\s+/g, '');
   const paintPageHighlights = (wrapper, rect, hitRects, noteRects, underlineRects, previous, className = 'elr-hl-overlay') => {
     if (!hitRects.length && !noteRects.length && !underlineRects.length) { previous?.remove(); return null; }
     const canvas = previous || document.createElement('canvas');
@@ -6244,6 +6591,9 @@ function Reader(props) {
     const root = previous?.root || document.createElement('div');
     root.className = 'elr-saved-mark-layer';
     root.replaceChildren();
+    const actionEntry = selected.findLast((entry) => entry.groups.length);
+    const selectedHighlights = selected.filter(({ mark }) => markKind(mark) === 'hl');
+    let toolbar;
     const place = (node, { x, y, w, h }) => {
       Object.assign(node.style, { left: x * 100 + '%', top: y * 100 + '%', width: w * 100 + '%', height: h * 100 + '%' });
     };
@@ -6286,28 +6636,56 @@ function Reader(props) {
         });
         mapping.appendChild(knob);
       }
-      if (selected.length === 1 && group === groups.at(-1)) {
+      if (entry === actionEntry && group === groups.at(-1)) {
         const actions = document.createElement('div');
-        actions.className = 'elr-saved-mark-actions';
+        actions.className = 'elr-selection-tools elr-saved-mark-actions' + toneCls;
         actions.setAttribute('role', 'toolbar');
         actions.setAttribute('aria-label', t('mark.title'));
-        actions.style.left = Math.min(box.x, .52) * 100 + '%';
+        actions.style.setProperty('--elr-saved-mark-anchor', box.x * 100 + '%');
         actions.style.top = (box.y + box.h) * 100 + '%';
-        const action = (id, label) => {
+        const action = (id, label, icon) => {
           const button = document.createElement('button');
           button.type = 'button';
-          button.textContent = t(label);
-          button.addEventListener('click', () => markAction.current(id, mark.id));
+          button.dataset.markAction = id;
+          button.title = t(label);
+          button.setAttribute('aria-label', t(label));
+          if (icon) appendMarkActionIcon(button, icon);
+          button.addEventListener('click', (event) => markAction.current(id, mark.id, event, frame));
           actions.appendChild(button);
+          return button;
         };
-        action('copy', 'selection.copy');
-        action('delete', 'mark.delete');
+        if (selectedHighlights.length) {
+          for (const [color, palette] of Object.entries(HIGHLIGHT_COLORS)) {
+            const button = action(color, 'mark.color.' + color);
+            button.className = 'elr-selection-swatch';
+            button.dataset.markColor = color;
+            button.style.setProperty('--elr-swatch', palette.dot);
+            button.setAttribute('aria-pressed', String(selectedHighlights.every(({ mark }) => (mark.color || 'yellow') === color)));
+            const dot = document.createElement('span');
+            dot.setAttribute('aria-hidden', 'true');
+            button.appendChild(dot);
+          }
+          const divider = document.createElement('span');
+          divider.className = 'elr-selection-divider';
+          divider.setAttribute('aria-hidden', 'true');
+          actions.appendChild(divider);
+        }
+        if (selected.length === 1) {
+          const note = findNoteAtLocation(mark.text, highlightAnchors(mark));
+          action('note', note ? 'mark.editNote' : 'mark.addNote', note ? 'edit' : 'note');
+        }
+        action('copy', 'selection.copy', 'copy');
+        action('delete', 'mark.delete', 'trash').className = 'is-destructive';
+        actions.addEventListener('mousedown', (event) => event.preventDefault());
+        actions.addEventListener('keydown', focusSelectionTool);
         mapping.appendChild(actions);
+        toolbar = actions;
       }
       root.appendChild(mapping);
     }
     if (root.parentNode !== page) page.appendChild(root);
     savedMarkOverlays.current.set(page, { root, selection: selected, wrapper });
+    if (toolbar) document.dispatchEvent(new CustomEvent('reader-glass-sync', { detail: toolbar }));
   };
   const syncSavedMarks = () => {
     const pages = new Set(savedMarkOverlays.current.keys());
@@ -6469,6 +6847,7 @@ function Reader(props) {
   const previousPdfRenderer = React.useRef(pdfRenderer);
   const [pdfRendererReload, reloadPdfRenderer] = React.useReducer((revision) => revision + 1, 0);
   const disposeViewer = () => {
+    visualQueue.cancel(null, setVisualJobs);
     cancelFigureWork();
     pdfTextJobRef.current = null;
     const s = pdfStateRef.current;
@@ -6679,55 +7058,9 @@ function Reader(props) {
         scheduleAlignment();
       };
       document.addEventListener('reader-gesture-end', onGestureEnd);
-      let compareSnapTimer = null;
-      let comparePendingPage = 0;
-      let compareAutoScrollingUntil = 0;
-      const clearCompareSnap = () => {
-        if (compareSnapTimer) {
-          clearTimeout(compareSnapTimer);
-          compareSnapTimer = null;
-        }
-      };
-      const centerComparePage = (targetPage) => {
-        if (pdfReadingRef.current.mode !== 'compare') return;
-        const pageEl = viewer.getPageView(targetPage - 1)?.div;
-        if (!pageEl || !container.clientWidth || !container.clientHeight) return;
-        const pageRect = pageEl.getBoundingClientRect();
-        const boxRect = container.getBoundingClientRect();
-        if (!pageRect.width || !pageRect.height) return;
-        const targetLeft = Math.max(0, Math.round(
-          container.scrollLeft + (pageRect.left - boxRect.left) - (container.clientWidth - pageRect.width) / 2
-        ));
-        const verticalMargin = pageRect.height <= container.clientHeight
-          ? (container.clientHeight - pageRect.height) / 2
-          : 8;
-        const targetTop = Math.max(0, Math.round(
-          container.scrollTop + (pageRect.top - boxRect.top) - verticalMargin
-        ));
-        if (Math.abs(targetLeft - container.scrollLeft) <= 4 && Math.abs(targetTop - container.scrollTop) <= 4) return;
-        compareAutoScrollingUntil = performance.now() + 450;
-        container.scrollTo({
-          left: targetLeft,
-          top: targetTop,
-          behavior: reduceMotion() ? 'auto' : 'smooth',
-        });
-      };
-      const scheduleCompareSnap = (pageNumber) => {
-        comparePendingPage = pageNumber;
-        clearCompareSnap();
-        compareSnapTimer = setTimeout(() => {
-          compareSnapTimer = null;
-          const target = comparePendingPage;
-          comparePendingPage = 0;
-          if (target) centerComparePage(target);
-        }, 180);
-      };
       const onCompareScroll = () => {
         pdfActivity.current = performance.now();
         textLayers.noteMotion();
-        if (!comparePendingPage || pdfReadingRef.current.mode !== 'compare') return;
-        if (performance.now() < compareAutoScrollingUntil) return;
-        scheduleCompareSnap(comparePendingPage);
       };
       const onTextLayerWheel = (event) => {
         if (!event.ctrlKey && !event.metaKey && (event.deltaY || event.deltaX)) textLayers.noteMotion();
@@ -6738,7 +7071,6 @@ function Reader(props) {
         textLayers.dispose();
         cancelQueuedPdfScale(state);
         clearFindOverlays();
-        clearCompareSnap();
         clearTimeout(alignmentTimer);
         cancelAnimationFrame(resizeFrame);
         container.removeEventListener('scroll', onCompareScroll);
@@ -6749,9 +7081,7 @@ function Reader(props) {
         if (e?.pageNumber) {
           pdfReading.onOriginalPage(e.pageNumber);
           if (findHitsRef.current.length) scheduleDecorateRef.current();
-          if (pdfReadingRef.current.mode === 'compare' && e.previous && e.previous !== e.pageNumber) {
-            scheduleCompareSnap(e.pageNumber);
-          }
+
         }
       });
       // (v20 #3) Keep the toolbar percentage in sync with whatever changed the
@@ -7067,7 +7397,7 @@ function Reader(props) {
           return;
         }
       }
-      if (pageTarget && !textTarget && !hits.length && !tools && pdfTextJobRef.current && !figureRunRef.current) {
+      if (pageTarget && !textTarget && !hits.length && !tools && pdfTextJobRef.current) {
         e.preventDefault();
         e.stopPropagation();
         setMenu({ x: e.clientX, y: e.clientY, rect: pageTarget.getBoundingClientRect(), figure: true, page: Number(pageTarget.dataset.pageNumber) || pageNum });
@@ -7250,7 +7580,7 @@ function Reader(props) {
       drag.anchor = drag.focus = caret;
       drag.endSelection = startPdfSelectionGesture(source);
       drag.pageCache = new Map();
-      cachePdfSelectionPage(caret.node.parentElement?.closest('.page[data-page-number]'), drag.pageCache);
+      // Defer full-page indexing until a drag leaves the text or crosses pages.
     };
     const marqueeBounds = (drag, event) => {
       const x = Math.max(drag.bounds.left, Math.min(drag.bounds.right, event.clientX));
@@ -7264,6 +7594,7 @@ function Reader(props) {
     });
     const onDown = (event) => {
       if (event.isPrimary === false) return;
+      if (event.target?.closest?.('.elr-card-tile')) return;
       if (event.target?.closest?.('.elr-resizer, .elr-selection-tools, .elr-popup, .elr-note-bubble, .elr-selection-handle, .elr-saved-mark-actions, .elr-menu')) { cancel(); return; }
       if (isPdf && event.button === 2 && inside(event.target)) { cancel(); return; }
       if (gesture && !gesture.drawing) commit();
@@ -7343,6 +7674,21 @@ function Reader(props) {
         gesture.from = pdfGlyphAt(...gesture.start);
       }
     };
+    const paintDragRange = () => {
+      dragPaintRaf = 0;
+      const range = gesture?.range;
+      if (!range || range.collapsed) return clearSelectionOverlays();
+      const first = range.startContainer.parentElement?.closest('.page[data-page-number]');
+      if (first?.contains(range.endContainer)) {
+        const wrapperRect = highlightSurface(first).getBoundingClientRect();
+        const rects = Array.from(range.getClientRects(), (rect) => normalizedRect(rect, wrapperRect)).filter(Boolean);
+        if (rects.length) {
+          paintSelectionOverlays([{ page: Number(first.dataset.pageNumber), rects, wrapperRect }]);
+          return;
+        }
+      }
+      paintSelectionOverlays(captureCachedSelectionAnchors(range, gesture.pageCache, source));
+    };
     const onMove = (event) => {
       if (!gesture?.drawing || !gesture.customDrag || gesture.pointer !== event.pointerId) return;
       if (!gesture.moved && Math.hypot(event.clientX - gesture.start[0], event.clientY - gesture.start[1]) < 3) return;
@@ -7363,21 +7709,14 @@ function Reader(props) {
       gesture.moved = true;
       const hit = nearestPdfCaret(event.clientX, event.clientY, containerRef.current, { pageCache: gesture.pageCache });
       if (!hit || !hit.node?.isConnected || !gesture.anchor?.node?.isConnected) return;
+      if (gesture.focus?.node === hit.node && gesture.focus.offset === hit.offset) return;
       gesture.focus = hit;
-      const range = makeOrderedRange(gesture.anchor.node, gesture.anchor.offset, hit.node, hit.offset);
-      gesture.range = range;
-      if (!dragPaintRaf) {
-        dragPaintRaf = window.requestAnimationFrame(() => {
-          dragPaintRaf = 0;
-          const active = gesture?.range;
-          if (!active || active.collapsed) {
-            clearSelectionOverlays();
-            return;
-          }
-          const anchors = captureCachedSelectionAnchors(active, gesture.pageCache, containerRef.current);
-          if (anchors.length) paintSelectionOverlays(anchors);
-        });
-      }
+      gesture.range = makeOrderedRange(gesture.anchor.node, gesture.anchor.offset, hit.node, hit.offset);
+      if (gesture.range && !gesture.painted && !gesture.range.collapsed) {
+        gesture.painted = true;
+        cancelDragPaint();
+        paintDragRange();
+      } else if (!dragPaintRaf) dragPaintRaf = requestAnimationFrame(paintDragRange);
     };
     const onUp = (event) => {
       if (gesture?.pointer !== event.pointerId) return;
@@ -7491,8 +7830,14 @@ function Reader(props) {
       showBlankCursor(span.matches(':hover') && !pdfGlyphAt(x, y) ? span : undefined);
     });
     const onHover = (event) => {
-      if (event.buttons || panMode || figurePickingRef.current || source.hasAttribute('data-elr-pdf-selecting')) return;
+      if ((!event.movementX && !event.movementY) || event.buttons || panMode || figurePickingRef.current || source.hasAttribute('data-elr-pdf-selecting')) return;
       const span = event.target?.closest?.('.textLayer span:not(.markedContent)');
+      // A freshly scrolled page may already have pixels but still be waiting
+      // for its text layer. Only prioritize the page under a moving pointer.
+      if (!span && !event.target.closest?.('.textLayer')) {
+        const number = Number(event.target.closest?.('.page[data-page-number]')?.dataset.pageNumber);
+        if (number) pdfStateRef.current?.textLayers.prioritize(number)?.catch(() => {});
+      }
       if (span && /\s/u.test(span.textContent)) checkBlankCursor.push({ span, x: event.clientX, y: event.clientY });
       else {
         checkBlankCursor.cancel();
@@ -7857,19 +8202,21 @@ function Reader(props) {
   // (v8 #3) Explain a formula in the context of the current paper. The paper
   // text is forwarded so the Host can ground the symbols in what the authors
   // actually defined, instead of guessing from the expression alone.
-  const explainFormula = async (value, rect, region, anchors) => {
+  const explainFormula = (value, rect, region, anchors) =>
+    enqueueVisual('formula', region?.page ?? anchors?.[0]?.page ?? pageNum,
+      id => runFormula(id, value, rect, region, anchors));
+  const runFormula = async (id, value, rect, region, anchors) => {
     const formula = String(value || '').trim();
     if (!formula && !region) { notify(t('selection.empty'), 'error'); return; }
-    cancelFormulaWork();
     const paper = readShared().paperId;
     const job = pdfTextJobRef.current;
-    const run = { controller: new AbortController(), task: null };
+    const run = { controller: new AbortController(), task: null, id };
     const alive = () => formulaRunRef.current === run && readShared().paperId === paper;
     formulaRunRef.current = run;
     const request = bodyRef.current();
     const pos = rectForPopup(rect) || { x: 40, y: 120 };
     if (paper) showContentCategory('formula');
-    setFormulaCard({ x: pos.x, y: pos.y, formula, body: '', busy: true, paper });
+    setFormulaCards(cards => [...cards, { id, x: pos.x, y: pos.y, formula, body: '', busy: true, paper }]);
     try {
       let context = String(text || '').slice(0, 40000);
       let rendered;
@@ -7886,7 +8233,7 @@ function Reader(props) {
         const contents = readPdfPageText(job, pageNumber, page).catch(() => null);
         rendered = await renderFigureCrop(page, viewport, crop, run).catch(() => null);
         if (!alive()) return;
-        if (rendered?.image) setFormulaCard((previous) => previous && { ...previous, preview: rendered.image });
+        if (rendered?.image) patchVisual(id, { preview: rendered.image });
         context = nearbyFigureText(await contents, viewport, crop).context;
       }
       if (!alive()) return;
@@ -7898,9 +8245,9 @@ function Reader(props) {
       if (!body) throw new Error(t('formula.failed'));
       const restored = leadingLatex(body);
       const latex = restored?.latex || data.latex;
-      setFormulaCard((previous) => previous && { ...previous, latex, body: restored?.body ?? body, busy: false });
+      patchVisual(id, { latex, body: restored?.body ?? body, busy: false });
       const saved = !paper || saveContentAnalysis(paper, 'formula', {
-        id: globalThis.crypto?.randomUUID?.() || Date.now() + '-' + Math.random().toString(36).slice(2),
+        id,
         kind: 'formula', page: pageNumber, position, formula, latex, preview: rendered?.preview,
         number: region?.block?.number || equationNumber(formula),
         text: body, ...readGenerationMetadata(data, describeModelSelection(request)),
@@ -7909,7 +8256,8 @@ function Reader(props) {
     } catch (error) {
       if (!alive()) return;
       const msg = String(error && error.message ? error.message : error);
-      setFormulaCard((previous) => previous && { ...previous, body: msg, busy: false, error: msg });
+      patchVisual(id, { body: msg, busy: false, error: msg,
+        retry: () => { closeVisual(id); void explainFormula(value, rect, region, anchors); } });
       notify(msg, 'error');
     } finally {
       if (formulaRunRef.current === run) formulaRunRef.current = null;
@@ -8157,31 +8505,37 @@ function Reader(props) {
   const [findHits, setFindHits] = React.useState([]);
   const [findAt, setFindAt] = React.useState(-1);
   const [findBusy, setFindBusy] = React.useState(false);
-  const [findControl, setFindControl] = React.useState({ open: false, motion: false });
-  const findRegionId = React.useId();
+  const findControlRef = React.useRef(null);
   const outlineId = React.useId();
-  const findInputRef = React.useRef(null);
-  const findButtonRef = React.useRef(null);
-  const findBoxRef = React.useRef(null);
+  const outlineLayer = React.useRef(null);
   React.useLayoutEffect(() => {
-    if (findControl.open) findInputRef.current?.focus({ preventScroll: true });
-  }, [findControl.open]);
+    const space = readingSpaceRef.current;
+    const layer = outlineLayer.current;
+    if (!space || !layer || !pdfReading.outlineOpen) return;
+    const align = () => {
+      const { left, top, width, height } = space.getBoundingClientRect();
+      Object.assign(layer.style, { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px' });
+      layer.dataset.capsulePosition = space.dataset.capsulePosition || '';
+      layer.style.setProperty('--elr-capsule-space', getComputedStyle(space).getPropertyValue('--elr-capsule-space'));
+    };
+    align();
+    const size = new ResizeObserver(align);
+    size.observe(space);
+    const attrs = new MutationObserver(align);
+    attrs.observe(space, { attributes: true, attributeFilter: ['data-capsule-position', 'style'] });
+    window.addEventListener('resize', align);
+    return () => {
+      attrs.disconnect();
+      size.disconnect();
+      window.removeEventListener('resize', align);
+    };
+  }, [pdfReading.outlineOpen, pdfAnalysisReady, mode, dock, isFullscreen, paperId]);
   const findHitsRef = React.useRef([]);
   findHitsRef.current = findHits;
   const findAtRef = React.useRef(-1);
   findAtRef.current = findAt;
   const findQueryRef = React.useRef('');
   findQueryRef.current = findQuery;
-  React.useEffect(() => {
-    if (!findControl.open) return;
-    const dismissEmptyFind = (event) => {
-      if (findQueryRef.current.trim() || findBoxRef.current?.contains(event.target)) return;
-      setFindQuery('');
-      setFindControl({ open: false, motion: true });
-    };
-    document.addEventListener('pointerdown', dismissEmptyFind, true);
-    return () => document.removeEventListener('pointerdown', dismissEmptyFind, true);
-  }, [findControl.open]);
   // The needle the current `findHits` were produced from. Enter compares it
   // against what is typed now: an edited query must RE-SEARCH, an unchanged
   // one must step — otherwise typing a new word and pressing Enter would walk
@@ -8432,15 +8786,6 @@ function Reader(props) {
     findQueryRef.current = '';
     resetFindResults();
   };
-  const openFind = (motion) => {
-    if (findControl.open) findInputRef.current?.focus({ preventScroll: true });
-    else setFindControl({ open: true, motion });
-  };
-  const closeFind = (motion) => {
-    setFindControl({ open: false, motion });
-    clearFind();
-    findButtonRef.current?.focus({ preventScroll: true });
-  };
   // (v20 #3) Zoom percentage. `zoomPct` is the committed value and mirrors
   // `viewer.currentScale`; `zoomDraft` holds what is currently being typed, so
   // typing "1" on the way to "150" does not jump the page to 25 % first. The
@@ -8683,14 +9028,17 @@ function Reader(props) {
     selectSavedMarks([id]);
     notify(t('mark.underlineSaved'), 'ok');
   };
+  function findNoteAtLocation(value, anchors) {
+    return marksRef.current.find((mark) => markKind(mark) === 'note' && sameHighlightLocation(anchors, highlightAnchors(mark)))
+      || (!anchors.length ? findMarkByText(value, 'note') : null);
+  }
   // Annotation only. It never adds a highlight.
   const addNote = (source = selection, rect = null, tools = null, explicitAnchors) => {
     const value = String(source || '').trim();
     if (!value) { notify(t('selection.empty'), 'error'); return; }
     setMenu(null);
     const anchors = explicitAnchors ?? tools?.anchors ?? (selectedHighlightRef.current?.text === value ? selectedHighlightRef.current.anchors : []);
-    const existing = (marksRef.current || []).find((mark) => markKind(mark) === 'note' && sameHighlightLocation(anchors, highlightAnchors(mark)))
-      || (!anchors.length ? findMarkByText(value, 'note') : null);
+    const existing = findNoteAtLocation(value, anchors);
     if (tools && noteBubbleRef.current?.anchorRange === tools.range) {
       floatingHost.querySelector('.elr-note-bubble-textarea')?.focus({ preventScroll: true });
       return;
@@ -8758,11 +9106,31 @@ function Reader(props) {
     window.getSelection()?.removeAllRanges();
     writeMarks(list.filter((entry) => entry.id !== id && (kind === 'note' || !sameSavedInk(entry, kind, anchors))));
   };
-  markAction.current = (action, id) => {
-    const mark = marksRef.current.find((entry) => entry.id === id);
+  markAction.current = (action, id, event, frame) => {
+    const selected = savedMarkSelection.current.map(({ mark }) => mark);
+    const mark = selected.find((entry) => entry.id === id);
     if (!mark) return;
-    if (action === 'copy') copyText(mark.text);
-    else if (action === 'delete') removeMark(id);
+    const ids = new Set(selected.map((entry) => entry.id));
+    const list = marksRef.current;
+    if (Object.hasOwn(HIGHLIGHT_COLORS, action)) {
+      writeMarks(list.map((entry) => ids.has(entry.id) && markKind(entry) === 'hl' && (entry.color || 'yellow') !== action
+        ? { ...entry, color: action }
+        : entry));
+      if (!event.detail) {
+        containerRef.current?.querySelector(`.elr-saved-mark-actions [data-mark-color="${action}"]`)?.focus({ preventScroll: true });
+      }
+    } else if (action === 'note' && selected.length === 1) {
+      addNote(mark.text, frame.getBoundingClientRect(), null, highlightAnchors(mark));
+    } else if (action === 'copy') {
+      copyText(selected.map((entry) => entry.text).join('\n\n'));
+    } else if (action === 'delete') {
+      if (selected.length === 1) removeMark(id);
+      else {
+        dismissSelectionSurfaces();
+        window.getSelection()?.removeAllRanges();
+        writeMarks(list.filter((entry) => !ids.has(entry.id)));
+      }
+    }
   };
 
   // (v22) Jump the reading view to an annotation.
@@ -9100,13 +9468,34 @@ function Reader(props) {
     writeShared({ ...changes, ...cardOpenPatch(state, [key], true) });
   }
 
-  function mergeCard(key, anchor, detach) {
+  const pendingMerge = React.useRef(null);
+  React.useLayoutEffect(() => {
+    const pending = pendingMerge.current;
+    if (!pending || cardGroups[pending.anchor]?.active !== pending.key) return;
+    pendingMerge.current = null;
+    const { anchor, source } = pending;
+    const root = floatingHost.querySelector('[data-elr-floating-card="' + anchor + '"]')
+      || sideElRef.current?.querySelector('[data-elr-docked-card="' + anchor + '"]');
+    const stack = root?.querySelector('.elr-card-stack');
+    if (!stack || !source || reduceMotion()) return;
+    const box = stack.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    const w = Math.min(source.w, box.width);
+    const h = Math.min(source.h, box.height);
+    const left = Math.max(0, Math.min(box.width - w, source.x - box.left));
+    const top = Math.max(0, Math.min(box.height - h, source.y - box.top));
+    const inset = [top, box.width - w - left, box.height - h - top, left].join('px ');
+    stack.animate([{ clipPath: 'inset(' + inset + 'px round 15px)', opacity: .65 },
+      { clipPath: 'inset(0px round 15px)', opacity: 1 }], motionTiming('dock-column', 'move'));
+  }, [cardGroups, floatingHost]);
+  function mergeCard(key, anchor, detach, source) {
     const current = readShared();
     const split = detach ? splitCardGroup(current, key) : {};
     const state = { ...current, ...split };
     const groups = normalizeCardGroups(state.cardGroups, state.cards);
     const merged = mergeCardGroups(groups, key, anchor);
     if (!merged) return;
+    pendingMerge.current = { key, anchor, source };
     const { [key]: removed, ...floating } = state.floatingCards;
     writeShared({
       ...split, ...cardOpenPatch(state, [anchor, key], true),
@@ -9260,7 +9649,7 @@ function Reader(props) {
     const min = floatingCardMinimum(key);
     const w = Math.min(bounds.right - bounds.left, Math.max(min.w, size.w));
     const h = Math.max(min.h, size.h);
-    const gripCenter = CARD_CAPSULE_HEIGHT / 2 + (cardGroups[key] && !detach ? 0 : 1);
+    const gripCenter = CARD_CAPSULE_HEIGHT / 2 + 1;
     if (keepCollapsed) {
       const capsuleWidth = Math.min(CARD_CAPSULE_WIDTH, bounds.right - bounds.left);
       const capsule = fitPopupBox({ x: x - capsuleWidth / 2, y: y - gripCenter,
@@ -9318,6 +9707,10 @@ function Reader(props) {
     const card = handle.closest('.elr-sec');
     const capture = readerRef.current;
     if (!card || !capture) return;
+    // PDF.js listens on document and re-appends every text layer's end
+    // marker on pointerup. Keep both halves of this card gesture local.
+    event.stopPropagation();
+    event.preventDefault();
     const isFloating = card.hasAttribute('data-elr-floating-card');
     const floatingLift = isFloating && !detach;
     const dockedLift = !isFloating && !detach;
@@ -9350,7 +9743,8 @@ function Reader(props) {
     const moveThreshold = event.pointerType === 'touch' ? 8 : 4;
     let pairedSource = null;
     const style = getComputedStyle(card);
-    const cardRadius = style.borderRadius || 'var(--radius-lg, 15px)';
+    const cardRadius = style.borderTopLeftRadius || CAPSULE_RADIUS;
+    const liftRadius = floatingLift ? cardRadius : CAPSULE_RADIUS;
     const dragMaterial = { ...cardPreviewMaterial(card, style),
       '--elr-card-grip-accent': style.getPropertyValue('--dsw-alias-brand-primary').trim() };
     const sourceTitle = open && !detach ? cardTitlePosition(card, initial) : null;
@@ -9446,6 +9840,7 @@ function Reader(props) {
     let shrinkAnim = null;
     let shrinkTitleMotion = null;
     let shrinkLabel = null;
+    const liftOutlineFrames = (target) => floatingOutlineFrames(liftOrigin, target, cardRadius, liftRadius);
     let liftFrame = 0;
     let setupFrame = 0;
     let setupTimer = 0;
@@ -9520,7 +9915,7 @@ function Reader(props) {
         floatingLiftLayer.toggleAttribute('data-capsule-vertical', vertical);
       }
       if (shrinkAnim) {
-        shrinkAnim.effect.setKeyframes(cardOutlineFrames(liftOrigin, target));
+        shrinkAnim.effect.setKeyframes(liftOutlineFrames(target));
         shrinkTitleMotion.effect.setKeyframes(liftTitleFrames(target));
       }
     };
@@ -9540,31 +9935,27 @@ function Reader(props) {
       floatingLiftMotion.className = 'elr-floating-lift-motion';
       floatingLiftLayer.appendChild(floatingLiftMotion);
       floatingHost.appendChild(floatingLiftLayer);
-      shrinkShell = createCardDragShell(floatingLiftMotion, target, cardRadius, dragMaterial, dragTitle);
+      shrinkShell = createCardDragShell(floatingLiftMotion, target, liftRadius, dragMaterial, dragTitle);
       shrinkShell.classList.add('is-floating-lift');
+      styleFloatingOutline(shrinkShell, glassEnabled !== false);
       shrinkLabel = moveCardPreviewLabel(shrinkShell, dragMaterial.color);
       orientLift(previewVertical, target);
       if (glassEnabled !== false && !matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)').matches) {
         // Keep the lens outside the transformed motion wrapper so Chromium can sample behind it.
-        const hasLens = supportsGlassLens();
         for (const vertical of bottomDock ? [false, true] : [false]) {
           const box = dragShellBox(capsuleAtPointer(startX, startY, vertical), 1);
-          const shell = createCardDragShell(floatingLiftLayer, box, cardRadius, dragMaterial, '');
-          shell.classList.add('elr-drag-capsule-glass');
+          const shell = createCardDragShell(floatingLiftLayer, box, liftRadius, dragMaterial, '');
           shell.classList.toggle('is-vertical', vertical);
           shell.firstElementChild.remove();
-          shell.style.removeProperty('-webkit-backdrop-filter');
-          shell.style.backdropFilter = 'blur(1.5px) saturate(1.4) var(--elr-liquid-lens, blur(0px))';
-          const lens = hasLens ? createGlassLens(shell, .12) : null;
-          capsuleSurfaces.push({ shell, lens });
-          void lens?.update(true);
+          capsuleSurfaces.push({ shell, lens: attachCapsuleLens(shell) });
         }
         capsuleGlass = capsuleSurfaces[Number(previewVertical)].shell;
         floatingLiftLayer.toggleAttribute('data-capsule-vertical', previewVertical);
       }
-      const labelEnd = cardTitleFrame(target, { x: target.width / 2, y: target.height / 2 });
       const liftedFromHold = () => {
         if (!shrinkShell) return;
+        const landed = dragShellBox(capsuleAtPointer(startX, startY, previewVertical), 1);
+        const labelEnd = cardTitleFrame(landed, { x: landed.width / 2, y: landed.height / 2 });
         shrinkLabel.style.transform = labelEnd.transform;
         shrinkAnim?.cancel();
         shrinkTitleMotion?.cancel();
@@ -9580,7 +9971,7 @@ function Reader(props) {
         }
       };
       if (liftTiming && open) {
-        shrinkAnim = shrinkShell.animate(cardOutlineFrames(liftOrigin, target), liftTiming);
+        shrinkAnim = shrinkShell.animate(liftOutlineFrames(target), liftTiming);
         shrinkTitleMotion = shrinkLabel.animate(liftTitleFrames(target), liftTiming);
         for (const animation of [shrinkAnim, shrinkTitleMotion]) {
           animation.pause();
@@ -9645,10 +10036,11 @@ function Reader(props) {
       if (animateLift) {
         if (!detach) card.setAttribute('data-elr-lift-source', '');
         liftTarget = dragShellBox(location.box, location.scale);
-        shrinkShell = createCardDragShell(floatingHost, liftTarget, 'var(--radius-lg, 15px)', dragMaterial, dragTitle);
+        shrinkShell = createCardDragShell(floatingHost, liftTarget, CAPSULE_RADIUS, dragMaterial, dragTitle);
+        styleFloatingOutline(shrinkShell, glassEnabled !== false);
         shrinkLabel = moveCardPreviewLabel(shrinkShell, dragMaterial.color);
         orientLift(location.vertical, liftTarget);
-        shrinkAnim = shrinkShell.animate(cardOutlineFrames(liftOrigin, liftTarget), liftTiming);
+        shrinkAnim = shrinkShell.animate(liftOutlineFrames(liftTarget), liftTiming);
         shrinkTitleMotion = shrinkLabel.animate(liftTitleFrames(liftTarget), liftTiming);
         shrinkAnim.onfinish = handoffPreview;
       }
@@ -9704,7 +10096,7 @@ function Reader(props) {
             width: target.width + 'px', height: target.height + 'px',
           });
           orientLift(vertical, target);
-          shrinkAnim.effect.setKeyframes(cardOutlineFrames(liftOrigin, target));
+          shrinkAnim.effect.setKeyframes(liftOutlineFrames(target));
           shrinkTitleMotion.effect.setKeyframes(liftTitleFrames(target));
         }
         // Pointer translation is independent of the shell and title animations.
@@ -9776,6 +10168,7 @@ function Reader(props) {
             ?? (preview && cardTitlePosition(preview, startBox)) ?? { x: startBox.width / 2, y: startBox.height / 2 };
           const toTitle = cardTitlePosition(card, initial) ?? { x: initial.width / 2, y: CARD_CAPSULE_HEIGHT / 2 };
           const shell = createCardDragShell(floatingHost, initial, cardRadius, dragMaterial, dragTitle);
+          styleFloatingOutline(shell, glassEnabled !== false);
           shell.classList.add('is-hold-return');
           shell.classList.toggle('is-vertical', Boolean(bottomOrigin));
           const label = moveCardPreviewLabel(shell, dragMaterial.color);
@@ -9784,7 +10177,9 @@ function Reader(props) {
           card.setAttribute('data-elr-hold-return', '');
           const timing = { ...motionTiming('sm', 'settle'), fill: 'both' };
           const titleMotion = label.animate([cardTitleFrame(startBox, fromTitle), cardTitleFrame(initial, toTitle)], timing);
-          const animation = shell.animate(cardOutlineFrames(startBox, initial), timing);
+          const startRadius = shrinkShell
+            ? getComputedStyle(shrinkShell).getPropertyValue('--elr-outline-radius') : CAPSULE_RADIUS;
+          const animation = shell.animate(floatingOutlineFrames(startBox, initial, startRadius, cardRadius), timing);
           const finishReturn = () => {
             if (cardHoldReturns.current.get(card) !== finishReturn) return;
             cardHoldReturns.current.delete(card);
@@ -9797,19 +10192,7 @@ function Reader(props) {
           cardHoldReturns.current.set(card, finishReturn);
           void animation.finished.then(finishReturn, finishReturn);
         } else if (lifted && destinationFloating && settleSource && (placeCard || !detach)) {
-          let shell;
-          let animation;
-          let startedAt;
-          if (expansion && !document.hidden) {
-            const from = dragShellBox(settleSource, settleScale);
-            const to = dragShellBox(expansion, 1);
-            shell = createCardDragShell(floatingHost, to, cardRadius, dragMaterial, dragTitle);
-            shell.classList.add('is-drop-expanding');
-            const timing = motionTiming('sm', 'response');
-            animation = shell.animate(cardOutlineFrames(from, to), { ...timing, fill: 'both' });
-            startedAt = performance.now();
-          }
-          floatingSettleRef.current = { key, from: { ...settleSource, scale: settleScale }, shell, animation, startedAt };
+          floatingSettleRef.current = { key, from: { ...settleSource, scale: settleScale }, reveal: Boolean(expansion) };
         }
       }
       head.classList.remove('is-card-grip-active');
@@ -9830,6 +10213,7 @@ function Reader(props) {
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('keydown', onKey, true);
       capture.removeEventListener('lostpointercapture', cancel);
+      capture.removeEventListener('pointerup', finish);
       try { if (capture.hasPointerCapture?.(pointer)) capture.releasePointerCapture(pointer); } catch (_) {}
       const commitDrop = () => {
         if ((dockRepacked || lifted && (placeCard || !localLift)) && settleSource && (!isFloating || !destinationFloating)) {
@@ -9840,7 +10224,6 @@ function Reader(props) {
         }
         if (placeCard) {
           document.dispatchEvent(new Event('reader-card-drop'));
-          if (key === 'notes' && destinationFloating !== isFloating && !localLift) deferNoteBody();
           placeCard();
         }
         endCardGesture?.();
@@ -9849,30 +10232,7 @@ function Reader(props) {
         setSidePairPreview(false);
         setDockDragOver(false);
       };
-      if (started) {
-        const pending = floatingSettleRef.current;
-        if (pending?.shell && expansion) {
-          const paper = readShared().paperId;
-          if (cardGhostRef.current) cardGhostRef.current.style.visibility = 'hidden';
-          const settleDrop = () => {
-            cancelAnimationFrame(frame);
-            if (readShared().paperId !== paper || !floatingHost.isConnected) {
-              if (floatingSettleRef.current === pending) floatingSettleRef.current = null;
-              pending.animation.cancel();
-              pending.shell.remove();
-              endCardGesture?.();
-              setGhost(null);
-              return;
-            }
-            commitDrop();
-          };
-          const fallback = setTimeout(settleDrop, 70);
-          const frame = requestAnimationFrame(() => {
-            clearTimeout(fallback);
-            setTimeout(settleDrop, 0);
-          });
-        } else commitDrop();
-      }
+      if (started) commitDrop();
     };
     const move = (e) => {
       if (e.pointerId !== pointer) return;
@@ -9908,6 +10268,7 @@ function Reader(props) {
     };
     const finish = (e) => {
       if (e.pointerId !== pointer) return;
+      if (e.currentTarget === capture) e.stopPropagation();
       const { clientX: x, clientY: y } = e;
       const inside = x >= 0 && y >= 0 && x <= window.innerWidth && y <= window.innerHeight;
       let destinationFloating = isFloating;
@@ -9935,7 +10296,7 @@ function Reader(props) {
         const shouldExpand = !isFloating || detach;
         if (mergeTarget && mergeTarget.anchor === merge.ready && !mergeTarget.full) {
           destinationFloating = Boolean(readShared().floatingCards[mergeTarget.anchor]);
-          placeCard = () => mergeCard(key, mergeTarget.anchor, detach);
+          placeCard = () => mergeCard(key, mergeTarget.anchor, detach, location.box);
         } else if (mergeTarget?.full) {
           // A full stack is not a valid landing target.
         } else if (target && !dropInReader) {
@@ -9971,6 +10332,7 @@ function Reader(props) {
     window.addEventListener('blur', onBlur);
     window.addEventListener('keydown', onKey, true);
     // Capture on the stable reader because React may move the handle as cards reorder.
+    capture.addEventListener('pointerup', finish);
     capture.addEventListener('lostpointercapture', cancel);
     try { capture.setPointerCapture(pointer); } catch (_) {}
     if (localLift) prepareLocalLift();
@@ -10081,41 +10443,28 @@ function Reader(props) {
     const floating = state.floatingCards[key];
     const keys = dock === 'bottom' || floating ? [key] : linkedDockRowKeys(key);
     const patch = cardOpenPatch(state, keys, !currentlyOpen);
-    const prepared = pressedFloatingFold.current;
+    let prepared = pressedFloatingFold.current;
     pressedFloatingFold.current = null;
-    let floatingClose;
-    if (currentlyOpen && floating) {
-      const card = floatingHost.querySelector('[data-elr-floating-card="' + key + '"]');
-      if (card) {
-        const running = cardFoldAnimations.current.has(card);
-        const from = !running && prepared?.card === card && prepared.saved === floating
-          && performance.now() - prepared.at < 650 ? prepared.from : reduceMotion() ? null : measureCardFold(card);
-        const y = from && !running ? from.box.top : card.getBoundingClientRect().top;
-        const saved = { ...floating, y };
-        if (from && !running && !document.hidden) {
-          const capsule = floatingCapsuleBox(saved, from.box.width, floatingBounds);
-          const target = { left: capsule.x, top: capsule.y, width: capsule.w, height: capsule.h };
-          const finish = playCardFold(card, from, target, { x: capsule.w / 2, y: capsule.h / 2 }, from.radius);
-          // Start the lightweight shell before committing the workspace update.
-          requestAnimationFrame(() => {
-            setTimeout(() => {
-              const latest = readShared();
-              if (!card.isConnected || latest.paperId !== state.paperId || latest.floatingCards[key] !== floating) {
-                finish();
-                return;
-              }
-              const change = cardOpenPatch(latest, [key], false);
-              if (y !== floating.y) change.floatingCards = { ...latest.floatingCards, [key]: saved };
-              writeShared(change);
-            }, 0);
-          });
-          return;
-        }
-        floatingClose = { from, saved };
-        if (y !== floating.y) patch.floatingCards = { ...state.floatingCards, [key]: saved };
+    const card = floating ? floatingHost.querySelector('[data-elr-floating-card="' + key + '"]') : null;
+    if (!prepared?.from || prepared.card !== card || prepared.saved !== floating
+      || cardFoldAnimations.current.has(card) || performance.now() - prepared.at >= 650) prepared = null;
+    if (currentlyOpen && card) {
+      const y = prepared?.from.box.top ?? card.getBoundingClientRect().top;
+      if (y !== floating.y) patch.floatingCards = { ...state.floatingCards, [key]: { ...floating, y } };
+    }
+    // Start the known floating geometry before notifying reader subscribers.
+    if (currentlyOpen && card && !reduceMotion() && !document.hidden) {
+      const from = prepared?.from ?? measureCardFold(card);
+      if (from) {
+        const box = floatingCapsuleBox(patch.floatingCards?.[key] ?? floating, from.box.width, floatingBounds);
+        cancelCardFolds();
+        playCardFold(card, from, new DOMRect(box.x, box.y, box.w, box.h),
+          { x: box.w / 2, y: box.h / 2, hidden: false, vertical: false }, from.radius);
+        writeShared(patch);
+        return;
       }
     }
-    rememberCardFold(keys, floatingClose);
+    rememberCardFold(keys, card, prepared);
     writeShared(patch);
   };
 
@@ -10319,8 +10668,47 @@ function Reader(props) {
       setTimeout(finish, 220);
     }
   };
+  // Build the two fixed-size optical surfaces outside the pointer's hot path.
+  const menuSurfaces = React.useRef(new Map());
+  function menuSurface(vertical) {
+    const existing = menuSurfaces.current.get(vertical);
+    if (existing) return existing;
+    const source = sideElRef.current?.querySelector('[data-elr-docked-card]') || cardMenuRef.current;
+    const material = cardPreviewMaterial(source);
+    const box = { left: 0, top: 0, width: vertical ? CARD_CAPSULE_HEIGHT : CARD_CAPSULE_WIDTH,
+      height: vertical ? CARD_CAPSULE_WIDTH : CARD_CAPSULE_HEIGHT };
+    const shell = createCardDragShell(floatingHost, box, CAPSULE_RADIUS, material, '');
+    shell.classList.toggle('is-vertical', vertical);
+    shell.style.visibility = 'hidden';
+    const glass = glassEnabled !== false &&
+      !matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)').matches;
+    const lens = glass ? attachCapsuleLens(shell) : null;
+    menuSurfaces.current.set(vertical, { shell, lens });
+    return menuSurfaces.current.get(vertical);
+  }
+  React.useEffect(() => {
+    if (!cardMenuOpen || !hasPaper) return;
+    const surfaces = menuSurfaces.current;
+    const prepare = requestAnimationFrame(() => {
+      if (!cardMenuRef.current) return;
+      menuSurface(false);
+      if (dock === 'bottom') menuSurface(true);
+    });
+    return () => {
+      cancelAnimationFrame(prepare);
+      for (const { shell, lens } of surfaces.values()) {
+        lens?.clear();
+        shell.remove();
+      }
+      surfaces.clear();
+    };
+  }, [cardMenuOpen, hasPaper, dock, glassEnabled, toneCls, floatingHost]);
+
   const beginMenuCardDrag = (key) => (event) => {
     if (event.button !== 0 || event.isPrimary === false) return;
+    // Do not focus a tile or start a PDF.js text selection during lift.
+    event.preventDefault();
+    event.stopPropagation();
     const tile = event.currentTarget;
     const capture = readerRef.current || tile;
     const pointer = event.pointerId;
@@ -10335,6 +10723,7 @@ function Reader(props) {
     let dragging = false;
     let ended = false;
     let ghostEl = null;
+    let renderedAxis;
     let endCardGesture;
     let rafId = 0;
     let latestX = startX;
@@ -10353,40 +10742,36 @@ function Reader(props) {
         || clientY < menuRect.top - 8 || clientY > menuRect.bottom + 8;
     };
 
-    const ensureGhost = () => {
-      if (ghostEl) return;
-      const el = document.createElement('div');
-      el.className = 'elr-drag-ghost' + toneCls;
-      el.setAttribute('aria-hidden', 'true');
-      if (menu) {
-        for (const name of ['elrLiquid', 'elrLiquidInk']) {
-          if (menu.dataset[name]) el.dataset[name] = menu.dataset[name];
-        }
-        Object.assign(el.style, cardPreviewMaterial(menu));
-      }
-      el.style.backdropFilter = 'none';
-      el.style.webkitBackdropFilter = 'none';
-
-      const name = document.createElement('span');
-      name.className = 'elr-drag-ghost-label';
-      name.textContent = cardLabel(key);
-      el.appendChild(name);
-      (floatingHost || document.body).appendChild(el);
-      ghostEl = el;
-      paintGhost();
+    const hideGhost = () => {
+      if (!ghostEl) return;
+      ghostEl.style.visibility = 'hidden';
+      ghostEl.classList.remove('elr-menu-capsule');
+      ghostEl = null;
     };
-
+    const followPointer = () => {
+      if (!ghostEl || renderedAxis !== vertical) {
+        hideGhost();
+        ghostEl = menuSurface(vertical).shell;
+        ghostEl.firstElementChild.textContent = cardLabel(key);
+        ghostEl.classList.add('elr-menu-capsule');
+        ghostEl.style.visibility = 'visible';
+        renderedAxis = vertical;
+      }
+      const box = dragCapsuleBox(latestX, latestY, vertical, viewport);
+      ghostEl.style.transform = 'translate3d(' + box.x + 'px,' + box.y + 'px,0)';
+    };
     const paintGhost = () => {
       rafId = 0;
-      if (!ghostEl) return;
-      const layout = geometry.read();
-      vertical = dock === 'bottom' && isOverBottomDock(layout.panelRect, latestX, latestY, vertical);
-      const box = dragCapsuleBox(latestX, latestY, vertical, viewport);
-      ghostEl.classList.toggle('is-vertical', vertical);
-      ghostEl.style.width = box.w + 'px';
-      ghostEl.style.height = box.h + 'px';
-      ghostEl.style.translate = dragCapsuleTranslation(box);
+      if (!ghostEl || ended) return;
       const outsideMenu = isOutsideMenu(latestX, latestY);
+      const layout = outsideMenu || dock === 'bottom' ? geometry.read() : null;
+      vertical = dock === 'bottom' && isOverBottomDock(layout.panelRect, latestX, latestY, vertical);
+      followPointer();
+      if (!outsideMenu && !previewTarget && !pairPreview && !wasInDock) {
+        dockPair?.preview(null);
+        merge.update(null);
+        return;
+      }
       const candidate = outsideMenu ? drawerDockTarget(latestX, latestY, key, previewTarget, layout) : null;
       const target = dockPair ? dockPair.preview(candidate) : candidate;
       const inDock = outsideMenu && pointerOverDock(layout, latestX, latestY);
@@ -10425,7 +10810,9 @@ function Reader(props) {
         dragging = true;
         endCardGesture = startCardPointerGesture(floatingHost);
         try { capture.setPointerCapture(pointer); } catch (_) {}
-        ensureGhost();
+        followPointer();
+        // Let the browser present the capsule before measuring drop targets.
+        rafId = requestAnimationFrame(() => { rafId = requestAnimationFrame(paintGhost); });
         return;
       }
       if (!rafId) rafId = requestAnimationFrame(paintGhost);
@@ -10453,8 +10840,7 @@ function Reader(props) {
       const candidate = layout && drawerDockTarget(dropX, dropY, key, previewTarget, layout);
       const target = dockPair ? dockPair.drop(candidate) : candidate;
       dockPair?.clear();
-      ghostEl?.remove();
-      ghostEl = null;
+      hideGhost();
       if (!dragging) return;
       const mergeReady = merge.ready;
       merge.clear();
@@ -10473,7 +10859,7 @@ function Reader(props) {
       if (key === 'notes') deferNoteBody();
       setCardEnabled(key, true);
       if (canMerge) {
-        mergeCard(key, mergeTarget.anchor, detach);
+        mergeCard(key, mergeTarget.anchor, detach, dragCapsuleBox(dropX, dropY, vertical, viewport));
         closeCardMenu();
         return;
       }
@@ -10492,7 +10878,10 @@ function Reader(props) {
       closeCardMenu();
     };
 
-    const onUp = (ev) => finish(ev, false);
+    const onUp = (ev) => {
+      if (ev.pointerId === pointer && dragging) ev.stopPropagation();
+      finish(ev, false);
+    };
     const onCancel = (ev) => finish(ev, true);
     const onKey = (event) => {
       if (!dragging || event.key !== 'Escape') return;
@@ -11059,15 +11448,9 @@ function Reader(props) {
           )
         ))
       : null,
-    settingsRow('tone', t('tone.label'), h('select', {
-      className: 'elr-select',
-      value: uiTone,
-      onChange: (e) => setUiTone(e.target.value),
-    },
-      Object.entries(UI_TONES).map(([group, tones]) => h('optgroup', { key: group, label: t('tone.' + group) },
-        tones.map((tone) => h('option', { key: tone, value: tone }, t('tone.' + tone)))
-      ))
-    )),
+    settingsRow('tone', t('tone.label'), h(UiToneSelect, {
+      className: 'elr-select', value: uiTone, onChange: setUiTone, translate: t,
+    })),
     settingsRow('dock', t('dock.label'), settingsSeg('dock', [
       { value: 'right', label: t('dock.rightShort') },
       { value: 'bottom', label: t('dock.bottomShort') },
@@ -11203,6 +11586,13 @@ function Reader(props) {
     loadBlocks: pdfReading.loadBlocks, getChapter: pdfReading.getChapter, getAssets: pdfReading.getAssets,
     getModel: getParallelModel, onRead: pdfReading.followTranslation, onUserInput: pdfReading.useTranslation,
     onOriginal: pdfReading.locateSource, onPage: (page) => pdfReading.jump({ page }), onExplainMedia: explainTranslatedMedia,
+    onRecaptureMedia: (page, block, save) => {
+      const job = pdfTextJobRef.current;
+      if (!job || !block.bounds || figurePickingRef.current) return;
+      pdfReading.locateSource({ page, x: block.x, y: block.y, right: block.right, bottom: block.bottom, index: block.index });
+      parallelCapture.current = { page, block, save, job };
+      setFigurePickMode(true);
+    },
   };
   const compareHandlers = React.useMemo(() => Object.fromEntries(Object.keys(compareCallbacks.current)
     .map((name) => [name, (...args) => compareCallbacks.current[name](...args)])), []);
@@ -11225,8 +11615,16 @@ function Reader(props) {
     compareLayout.current.end?.();
   };
   React.useEffect(() => {
+    const frame = containerRef.current;
     window.addEventListener('resize', cancelCompareMotion);
-    return () => { window.removeEventListener('resize', cancelCompareMotion); cancelCompareMotion(); };
+    frame?.addEventListener('wheel', cancelCompareMotion, { passive: true });
+    frame?.addEventListener('pointerdown', cancelCompareMotion);
+    return () => {
+      window.removeEventListener('resize', cancelCompareMotion);
+      frame?.removeEventListener('wheel', cancelCompareMotion);
+      frame?.removeEventListener('pointerdown', cancelCompareMotion);
+      cancelCompareMotion();
+    };
   }, [paperId, dock]);
   React.useLayoutEffect(() => {
     const intent = compareIntent.current;
@@ -11245,13 +11643,26 @@ function Reader(props) {
     const outgoing = compareMotion.current?.copy;
     const style = outgoing?.isConnected ? getComputedStyle(outgoing) : null;
     const frame = style ? { opacity: style.opacity, transform: style.transform } : null;
+    const state = pdfStateRef.current;
+    const source = state?.viewer.getPageView(pageNum - 1)?.div;
+    const first = source?.getBoundingClientRect();
     cancelCompareMotion();
     const keyboard = !event.detail;
-    compareLayout.current.duration = motionTiming('md', next === 'compare' ? 'enter' : 'exit', keyboard).duration;
+    const timing = compareTiming(keyboard, next !== 'compare');
+    compareLayout.current.duration = timing.duration;
     if (compareLayout.current.duration) {
       gestureStart(false);
       document.body.setAttribute('data-elr-compare-motion', '');
+      let animations = [];
+      compareLayout.current.prepare = () => {
+        if (state?.viewer && state.V) applySpread(state.viewer, state.V);
+      };
+      compareLayout.current.play = () => {
+        animations = animateCompareSource(containerRef.current, source, first, timing);
+      };
       compareLayout.current.end = () => {
+        for (const animation of animations) animation.cancel();
+        compareLayout.current.prepare = compareLayout.current.play = null;
         compareLayout.current.end = null;
         compareLayout.current.duration = 0;
         document.body.removeAttribute('data-elr-compare-motion');
@@ -11372,7 +11783,7 @@ function Reader(props) {
           'aria-pressed': comparison,
           onClick: (event) => switchPdfMode(comparison ? 'pdf' : 'compare', event) }, comparison ? '原文阅读' : '对照翻译') : null,
         h('button', { type: 'button', className: 'elr-btn elr-reader-control elr-reader-symbol elr-reader-capture',
-          disabled: !pdfAnalysisReady || !showOriginalPdf || Boolean(figureActivity?.busy),
+          disabled: !pdfAnalysisReady || !showOriginalPdf,
           title: t('figure.screenshot'), 'aria-label': t('figure.screenshot'), 'aria-pressed': figurePicking,
           onClick: toggleFigurePicker }, capsuleGlyph('capture')),
         h('button', { ref: pdfOptionsButton, type: 'button', className: 'elr-btn elr-reader-control elr-reader-more', popoverTarget: pdfOptionsId,
@@ -11509,13 +11920,14 @@ function Reader(props) {
       }) : null,
       pdfAnalysisReady && pdfReading.mode === 'compare' ? h(PdfSplitHandle, {
         stage: readingSpaceRef, ratio: pdfReading.ratio, onChange: pdfReading.setRatio, onInteraction: cancelCompareMotion,
-        previewHost: floatingHost, tone: toneCls, onResizeStart: gestureStart, onResizeEnd: gestureEnd,
+        previewHost: floatingHost, tone: toneCls, onResizeStart: beginPaneGesture, onResizeEnd: gestureEnd,
       }) : null,
       showPdfStart ? h(PaperLibrary, {
         onOpen: openRecent,
         onNoteSource: openNoteSource,
         onOpenFile: openPdfPicker, onSettings: openModelSettings,
         version: props.version, availableUpdate: props.availableUpdate, updateState: props.updateState, onOpenUpdate: props.onOpenUpdate, readerError: pdfError, tone: toneCls,
+        sunlitAura: uiTone === 'prism-light',
       }) : null,
       hasPdf && pdfError ? h('div', { className: 'elr-retry-bar' },
         h('span', null, t('pdf.failed') + ' ' + pdfError),
@@ -11549,70 +11961,8 @@ function Reader(props) {
       'aria-expanded': pdfReading.outlineOpen, 'aria-controls': outlineId,
       onClick: () => pdfReading.setOutlineOpen((previous) => !previous),
     }, readerIcon('outline')) : null,
-    pdfAnalysisReady ? h('div', {
-      ref: findBoxRef,
-      className: 'elr-find' + (findControl.open ? ' is-open' : '') + (findControl.motion ? ' use-motion' : ''),
-      onKeyDown: (event) => {
-        if (!findControl.open || event.key !== 'Escape' || event.nativeEvent?.isComposing) return;
-        event.preventDefault();
-        closeFind(false);
-      },
-    },
-      h('button', {
-        type: 'button', ref: findButtonRef, className: 'elr-find-toggle',
-        title: t('find.placeholder'), 'aria-label': t('find.placeholder'),
-        'aria-expanded': findControl.open, 'aria-controls': findRegionId,
-        onClick: (event) => findControl.open ? closeFind(event.detail > 0) : openFind(event.detail > 0),
-      }, readerIcon('search')),
-      h('div', { id: findRegionId, className: 'elr-find-content', inert: !findControl.open, 'aria-hidden': !findControl.open || undefined,
-        role: 'search', 'aria-label': t('find.placeholder') },
-          h('input', {
-            ref: findInputRef,
-            className: 'elr-find-input',
-            type: 'search',
-            value: findQuery,
-            disabled: !pdfAnalysisReady,
-            placeholder: t('find.placeholder'),
-            'aria-label': t('find.placeholder'),
-            title: t('find.hint'),
-            spellCheck: false,
-            onChange: (event) => {
-              const next = event.target.value;
-              const changed = normText(next) !== normText(findQueryRef.current);
-              findQueryRef.current = next;
-              setFindQuery(next);
-              if (changed) resetFindResults();
-            },
-            onKeyDown: (event) => {
-              if (event.key !== 'Enter' || event.nativeEvent?.isComposing) return;
-              event.preventDefault();
-              stepFind(event.shiftKey ? -1 : 1);
-            },
-          }),
-          findQuery ? h('span', { className: 'elr-find-actions' },
-            h('output', {
-              className: 'elr-find-count',
-              role: 'status',
-              'aria-label': findBusy ? t('find.searching') : undefined,
-            }, findBusy ? '…' : (findSearchedRef.current ? (findAt + 1) + '/' + findHits.length : '')),
-            h('button', {
-              type: 'button', className: 'elr-find-btn is-prev', disabled: !canStepFind,
-              title: t('find.prev'), 'aria-label': t('find.prev'),
-              onClick: () => stepFind(-1),
-            }),
-            h('button', {
-              type: 'button', className: 'elr-find-btn is-next', disabled: !canStepFind,
-              title: t('find.next'), 'aria-label': t('find.next'),
-              onClick: () => stepFind(1),
-            }),
-            h('button', {
-              type: 'button', className: 'elr-find-btn',
-              title: t('find.clear'), 'aria-label': t('find.clear'),
-              onClick: () => { clearFind(); findInputRef.current?.focus({ preventScroll: true }); },
-            }, '×')
-          ) : null
-      )
-    ) : null,
+    pdfAnalysisReady ? h(ReaderSearch, { ref: findControlRef, t, findQuery, findQueryRef,
+      findBusy, findSearchedRef, findAt, findHits, canStepFind, setFindQuery, resetFindResults, stepFind, clearFind }) : null,
     h('button', {
       type: 'button', className: 'elr-reading-round', title: '模型、账号与显示设置', 'aria-label': '设置', onClick: openModelSettings,
     }, readerIcon('settings')),
@@ -11629,11 +11979,13 @@ function Reader(props) {
       mainContent,
       readingCapsule,
       readingTools,
-      pdfAnalysisReady ? h(PdfOutline, {
+      pdfAnalysisReady ? createPortal(h('div', {
+        ref: outlineLayer, className: 'elr-outline-layer' + toneCls, 'data-tools-side': isLeftSide ? 'right' : 'left',
+      }, h(PdfOutline, {
         key: paperId, id: outlineId, open: pdfReading.outlineOpen,
         nodes: pdfReading.outline.nodes, current: pdfReading.current, status: pdfReading.outline.status,
         onJump: jumpOutline, onRetry: retryOutline,
-      }) : null,
+      })), floatingHost) : null,
     ) : mainContent
   );
 
@@ -11863,12 +12215,15 @@ function Reader(props) {
   const coverageLabel = () => {
     if (!summaryCoverage || !summary) return '';
     const ranges = (summaryCoverage.pages || []).map(([from, to]) => from === to ? from : from + '–' + to).join(', ');
-    const label = ranges
+    const label = ranges && summaryCoverage.totalPages != null
       ? t('summary.coveragePages', { pages: ranges, total: summaryCoverage.totalPages })
-      : t('summary.coverageText', { count: summaryCoverage.analyzedChars, total: summaryCoverage.sourceChars });
+      : summaryCoverage.analyzedChars != null && summaryCoverage.sourceChars != null
+        ? t('summary.coverageText', { count: summaryCoverage.analyzedChars, total: summaryCoverage.sourceChars })
+        : summaryCoverage.completed != null && summaryCoverage.total != null
+          ? t('summary.coverageChunks', { count: summaryCoverage.completed, total: summaryCoverage.total }) : '';
     const method = summaryDetail?.mode;
     return [label,
-      method === 'direct' && t('summary.fullPass'), method === 'map-reduce' && t('summary.sectionPass'),
+      method === 'direct' && t('summary.fullPass'), ['map-reduce', 'chunked'].includes(method) && t('summary.sectionPass'),
       summaryCoverage.failedChunks > 0 && t('summary.coverageFailed', { count: summaryCoverage.failedChunks }),
       summaryCoverage.notes && t('summary.notesOnly')].filter(Boolean).join(' · ');
   };
@@ -11945,34 +12300,128 @@ function Reader(props) {
   );
 
   const currentFigure = figureActivity?.paper === paperId && figureActivity.category === contentCategory ? figureActivity : null;
-  const activeFigureId = expandedFigure ?? figureEntries[0]?.id;
+  const [wideFigures, setWideFigures] = React.useState(false);
+  const measureFigures = React.useCallback(node => {
+    if (!node) return;
+    const observer = new ResizeObserver(([entry]) => setWideFigures(entry.contentRect.width >= 520));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  // A default detail shown by the split view becomes the current record, too.
+  const selectedFigure = figureEntries.find(entry => entry.id === expandedFigure);
+  const activeFigureId = selectedFigure?.id ?? (wideFigures ? figureEntries[0]?.id : null);
+  React.useLayoutEffect(() => {
+    if (!wideFigures || !activeFigureId || expandedFigure === activeFigureId) return;
+    setExpandedContent(previous => ({ ...previous, [contentCategory]: activeFigureId }));
+  }, [wideFigures, activeFigureId, expandedFigure, contentCategory]);
+  function detachVisual(event, entry, title) {
+    if (event.button !== 0) return;
+    event.stopPropagation();
+    event.preventDefault();
+    const handle = event.currentTarget;
+    const pointer = event.pointerId;
+    handle.setPointerCapture(pointer);
+    const start = { x: event.clientX, y: event.clientY };
+    const label = document.createElement('div');
+    label.className = 'elr-visual-drag';
+    label.textContent = title;
+    const move = e => {
+      if (e.pointerId !== pointer) return;
+      if (!label.isConnected) {
+        if (Math.hypot(e.clientX - start.x, e.clientY - start.y) < 4) return;
+        floatingHost.appendChild(label);
+      }
+      label.style.translate = e.clientX + 'px ' + e.clientY + 'px';
+    };
+    const end = e => {
+      if (e.type !== 'blur' && e.pointerId !== pointer) return;
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', end);
+      window.removeEventListener('pointercancel', end);
+      window.removeEventListener('blur', end);
+      handle.removeEventListener('lostpointercapture', end);
+      const dragged = label.isConnected;
+      label.remove();
+      if (!dragged || e.type !== 'pointerup' || !handle.isConnected) return;
+      const card = { ...entry, paper: paperId, title, x: e.clientX - 210, y: e.clientY - 18,
+        body: entry.kind === 'formula' && entry.latex ? leadingLatex(entry.text)?.body ?? entry.text : entry.text };
+      setFormulaCards(cards => [...cards.filter(item => item.id !== entry.id), card]);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', end);
+    window.addEventListener('pointercancel', end);
+    window.addEventListener('blur', end);
+    handle.addEventListener('lostpointercapture', end);
+  }
   const removeFigureAnalysis = (id) => {
     if (!paperId) return;
     const entries = loadFigureHistory(paperId).filter((entry) => entry.id !== id);
+    closeVisual(id);
     if (id === activeFigureId) {
       const index = figureEntries.findIndex((entry) => entry.id === id);
-      setExpandedFigure(figureEntries[index + 1]?.id ?? figureEntries[index - 1]?.id ?? '');
+      setExpandedFigure(wideFigures ? figureEntries[index + 1]?.id ?? figureEntries[index - 1]?.id ?? '' : '');
     }
     const saved = persistFigureHistory(paperId, entries);
     setFigureArchive({ paper: paperId, entries });
     if (!saved) notify(t('content.removeSaveFailed'), 'warn');
   };
-  const currentFormula = formulaCard?.paper === paperId ? formulaCard : null;
-  const currentAnalysis = currentFigure ?? (contentCategory === 'formula' ? currentFormula : null);
+  const currentFormula = formulaCards.find(card => card.paper === paperId && card.busy);
+  const currentAnalysis = currentFormula && contentCategory === 'formula' ? currentFormula : currentFigure;
   const figureStatus = figurePicking && contentCategory === 'visual' ? t('figure.selectHint')
     : currentAnalysis?.busy ? t(contentCategory === 'formula' ? 'formula.working' : 'figure.working') : currentAnalysis?.error;
-  const openedFigure = cardBodyVisible('figure', analysisOpen.figure) ? figureEntries.find((entry) => entry.id === activeFigureId) : null;
+  const openedFigure = cardBodyVisible('figure', analysisOpen.figure)
+    ? selectedFigure ?? (wideFigures ? figureEntries[0] : null) : null;
+  React.useLayoutEffect(() => {
+    const saved = visualReturn.current;
+    if (!saved) return;
+    if (wideFigures || saved.paper !== paperId || saved.category !== contentCategory) {
+      visualReturn.current = null;
+    } else if (!activeFigureId && figureListRef.current) {
+      figureListRef.current.scrollTop = saved.top;
+      visualReturn.current = null;
+    }
+  }, [activeFigureId, wideFigures, contentCategory, paperId]);
   const figureContent = React.useMemo(() => {
     if (!openedFigure) return null;
     const entry = openedFigure;
     return h('div', { className: 'elr-figure-entry-body elr-markdown' },
       entry.kind === 'formula' ? renderFormulaHeader(entry) : entry.preview
         ? h('img', { className: 'elr-analysis-preview-image', src: entry.preview, alt: entry.kind === 'table' ? '原 PDF 表格' : '原 PDF 插图' }) : null,
-      entry.kind !== 'formula' && entry.caption ? h('blockquote', null, String(entry.caption).replace(/s+/g, ' ').trim()) : null,
+      entry.kind !== 'formula' && entry.caption ? h('blockquote', null, String(entry.caption).replace(/\s+/g, ' ').trim()) : null,
       renderFigureMarkdown(entry.kind === 'formula' && entry.latex ? leadingLatex(entry.text)?.body ?? entry.text : entry.text)
     );
   }, [openedFigure]);
-  const figurePanel = h('div', { className: 'elr-col' },
+  const visualLabel = entry => {
+    const caption = visualCaptionLabel(entry.label) || visualCaptionLabel(entry.caption);
+    const number = entry.number || equationNumber(entry.formula);
+    return entry.kind === 'formula'
+      ? (number ? t('content.numberedFormula', { number }) : t('content.formulaEntry'))
+      : caption ? (caption.kind === 'table' ? 'Table ' : 'Figure ') + caption.number
+        : t(entry.kind === 'table' ? 'content.tableEntry' : 'figure.entry');
+  };
+  const visualActions = (entry, label) => h(React.Fragment, null,
+    entry.page ? h('button', {
+      type: 'button', className: 'elr-card-control elr-figure-entry-page', disabled: !pdfAnalysisReady,
+      'aria-label': t('figure.page', { page: entry.page }), title: t('figure.page', { page: entry.page }),
+      onClick: () => {
+        const viewer = pdfStateRef.current?.viewer;
+        if (viewer) {
+          pdfReading.showSource();
+          viewer.currentPageNumber = entry.page;
+        }
+      },
+    }, entry.page) : null,
+    h('button', {
+      type: 'button', className: 'elr-card-control elr-figure-entry-remove elr-remove-control',
+      'aria-label': t('content.removeEntry') + ' · ' + label, title: t('content.removeEntry'),
+      onClick: () => removeFigureAnalysis(entry.id),
+    }, h('span', { className: 'elr-trash-icon', 'aria-hidden': true }))
+  );
+  const visualGrip = (entry, label) => h('span', {
+    className: 'elr-visual-grip', title: '拖出独立查看',
+    onPointerDown: event => detachVisual(event, entry, label),
+  }, '⠿');
+  const visualIndex = h('div', { className: 'elr-visual-index', inert: !wideFigures && Boolean(openedFigure) },
     h('div', { className: 'elr-content-tools' },
       h('div', { className: 'elr-content-tabs', role: 'group', 'aria-label': t('figure.title') },
         ['visual', 'formula'].map((category) => h('button', {
@@ -11996,6 +12445,42 @@ function Reader(props) {
         }, FIGURE_SORT_ORDERS.map((order) => h('option', { key: order, value: order }, t('figure.sort.' + order))))
       ) : null
     ),
+    h('div', { ref: figureListRef, className: 'elr-figure-out', hidden: !figureEntries.length },
+      figureEntries.map(entry => {
+        const label = visualLabel(entry);
+        const open = entry.id === activeFigureId;
+        return h('article', { key: entry.id, ref: open ? openFigureRef : null,
+          className: 'elr-figure-entry elr-figure-entry-head', 'data-kind': entry.kind || 'figure' },
+          visualGrip(entry, label),
+          h('button', { type: 'button', className: 'elr-figure-entry-toggle', 'aria-current': open || undefined,
+            onClick: () => {
+              if (!wideFigures) visualReturn.current = {
+                paper: paperId, category: contentCategory, top: figureListRef.current.scrollTop,
+              };
+              setExpandedFigure(entry.id);
+            },
+          }, h('span', { title: label }, label)),
+          !wideFigures && visualActions(entry, label)
+        );
+      })
+    )
+  );
+  const visualDetail = openedFigure && h('section', { className: 'elr-visual-detail', key: openedFigure.id },
+    h('div', { className: 'elr-visual-heading elr-figure-entry-head' },
+      !wideFigures && h('button', { type: 'button', className: 'elr-card-control',
+        onClick: () => setExpandedFigure('') }, '‹ 列表'),
+      visualGrip(openedFigure, visualLabel(openedFigure)),
+      h('strong', null, visualLabel(openedFigure)),
+      visualActions(openedFigure, visualLabel(openedFigure))
+    ),
+    h('div', { className: 'elr-out elr-visual-body' },
+      renderGenerationMetadata(openedFigure, modelSelection, t), figureContent)
+  );
+  const figurePanel = h('div', { className: 'elr-col elr-visual-panel', ref: measureFigures },
+    visualJobs.length > 1 && h('div', { className: 'elr-visual-queue' },
+      visualJobs.slice(1).map((task, i) => h('button', {
+        key: task.id, title: '取消排队', onClick: () => visualQueue.cancel(task.id, setVisualJobs),
+      }, '排队 ' + (i + 1) + ' · ' + (task.category === 'formula' ? '公式' : '图表') + ' P' + task.page + ' ×'))),
     figureStatus ? h('div', { className: 'elr-card-center-status' },
       h('div', {
         className: 'elr-card-center-box' + (currentAnalysis?.error && !currentAnalysis?.busy ? ' is-error' : ''),
@@ -12005,63 +12490,23 @@ function Reader(props) {
         currentAnalysis?.busy ? h('div', { className: 'elr-card-center-actions' },
           h('button', {
             type: 'button', className: 'elr-btn', onClick: () => {
-              if (contentCategory === 'formula' && currentAnalysis !== currentFigure) {
-                cancelFormulaWork();
-                setFormulaCard(null);
-              } else {
-                cancelFigureWork();
-                setFigureActivity(null);
-              }
+              const id = currentAnalysis.id || figureRunRef.current?.id;
+              if (id) visualQueue.cancel(id, setVisualJobs);
             },
           }, t('figure.cancel'))
-        ) : null
+        ) : currentAnalysis?.retry ? h('button', { type: 'button', className: 'elr-btn',
+          onClick: currentAnalysis.retry }, '重试') : null
       )
     ) : null,
-    h('div', { ref: figureListRef, className: 'elr-out elr-figure-out' + (figureEntries.length ? '' : ' elr-out-empty') },
-      figureEntries.length ? figureEntries.map((entry) => {
-        const open = entry.id === activeFigureId;
-        const caption = visualCaptionLabel(entry.label) || visualCaptionLabel(entry.caption);
-        const number = entry.number || equationNumber(entry.formula);
-        const label = entry.kind === 'formula'
-          ? (number ? t('content.numberedFormula', { number }) : t('content.formulaEntry'))
-          : caption ? (caption.kind === 'table' ? 'Table ' : 'Figure ') + caption.number
-            : t(entry.kind === 'table' ? 'content.tableEntry' : 'figure.entry');
-        return h('article', { key: entry.id, ref: open ? openFigureRef : null,
-          className: 'elr-figure-entry', 'data-kind': entry.kind || 'figure',
-        },
-          h('div', { className: 'elr-figure-entry-head' },
-            h('button', {
-              type: 'button', className: 'elr-figure-entry-toggle', 'aria-expanded': open,
-              onClick: () => setExpandedFigure(open ? '' : entry.id),
-            }, h('span', { title: label }, label)),
-            entry.page ? h('button', {
-              type: 'button', className: 'elr-card-control elr-figure-entry-page', disabled: !pdfAnalysisReady,
-              'aria-label': t('figure.page', { page: entry.page }), title: t('figure.page', { page: entry.page }),
-              onClick: () => {
-                const viewer = pdfStateRef.current?.viewer;
-                if (viewer) {
-                  pdfReading.showSource();
-                  viewer.currentPageNumber = entry.page;
-                }
-              },
-            }, entry.page) : null,
-            h('button', {
-              type: 'button', className: 'elr-card-control elr-figure-entry-remove elr-remove-control',
-              'aria-label': t('content.removeEntry') + ' · ' + label, title: t('content.removeEntry'),
-              onClick: () => removeFigureAnalysis(entry.id),
-            }, h('span', { className: 'elr-trash-icon', 'aria-hidden': true }))
-          ),
-          open ? h(React.Fragment, null,
-            renderGenerationMetadata(entry, modelSelection, t),
-            figureContent
-          ) : null
-        );
-      }) : (!figureStatus ? h(EmptyState, {
-        size: 'card',
-        icon: 'image',
+    h('div', { className: 'elr-visual-workspace' + (wideFigures ? ' is-wide' : '') },
+      visualIndex,
+      visualDetail,
+      !figureEntries.length && h('div', { className: 'elr-visual-empty elr-out elr-out-empty' }, !figureStatus && h(EmptyState, {
+        size: 'card', icon: 'image',
         title: contentCategory === 'formula' ? '还没有公式解释' : '还没有图解记录',
         primaryAction: contentCategory === 'visual' ? { label: '框选插图', onClick: () => setFigurePickMode(true) } : undefined,
-      }) : null))
+      }))
+    )
   );
 
   const referencesActions = h('div', { className: 'elr-analysis-actions' },
@@ -12479,7 +12924,8 @@ function Reader(props) {
       } });
       return true;
     };
-    if (reduceMotion() || !card?.animate) { advance(); return; }
+    const face = card?.querySelector(':scope > .elr-card-stack');
+    if (reduceMotion() || !face?.animate) { advance(); return; }
     const current = stackFlips.current.get(key);
     if (current) { current.queued += 1; return; }
     const flip = { queued: 1, animation: null };
@@ -12487,9 +12933,9 @@ function Reader(props) {
     const run = async () => {
       while (flip.queued && card.isConnected) {
         flip.queued -= 1;
-        const turn = (start, end, easing) => card.animate([
-          { transform: 'perspective(1000px) rotateY(' + start + 'deg)' },
-          { transform: 'perspective(1000px) rotateY(' + end + 'deg)' },
+        const turn = (start, end, easing) => face.animate([
+          { transform: 'perspective(1000px) rotateY(' + start + 'deg)', opacity: start ? 0 : 1 },
+          { transform: 'perspective(1000px) rotateY(' + end + 'deg)', opacity: end ? 0 : 1 },
         ], { duration: 140, easing, fill: 'both' });
         const outgoing = flip.animation = turn(0, 90, motionEasing('exit'));
         await outgoing.finished;
@@ -12513,7 +12959,7 @@ function Reader(props) {
     const open = openCards[key];
     const current = group.active;
     const next = group.members[(group.members.indexOf(current) + 1) % group.members.length];
-    return h('div', { className: 'elr-card-stack' },
+    return h('div', { className: 'elr-card-stack', 'data-active-card': current },
       !open ? cardCapsuleHeader(key, cardLabel(current), {
         'aria-keyshortcuts': 'Alt+Enter Shift+F10',
         onKeyDown: (event) => {
@@ -12809,15 +13255,15 @@ function Reader(props) {
         h('div', { className: 'elr-theme-menu-group' },
           h('div', { className: 'elr-theme-menu-label' }, t('tone.label')),
           Object.entries(UI_TONES).map(([group, tones]) => h(React.Fragment, { key: group },
-            h('div', { className: 'elr-theme-menu-sublabel' }, t('tone.' + group)),
-            h('div', { className: 'elr-theme-chip-grid' },
+            group !== 'system' && h('div', { className: 'elr-theme-menu-sublabel' }, t('tone.' + group)),
+            h('div', { className: 'elr-theme-chip-grid elr-tone-grid' },
               tones.map((tone) => h('button', {
                 key: tone,
                 type: 'button',
                 className: 'elr-theme-chip',
                 'aria-pressed': uiTone === tone,
                 onClick: () => setUiTone(tone),
-              }, h('span', { className: 'elr-theme-swatch', 'aria-hidden': true, style: { '--elr-swatch': UI_TONE_SWATCHES[tone] } }), t('tone.' + tone)))
+              }, h('span', { 'data-tone-preview': tone, 'aria-hidden': true }), uiToneName(tone, t)))
             )
           ))
         ),
@@ -13397,15 +13843,7 @@ function Reader(props) {
       className: 'elr-selection-tools' + toneCls, role: 'toolbar', 'aria-label': t('selection.tools'),
       style: { left: position.x, top: position.y, width: position.w },
       onMouseDown: (event) => event.preventDefault(),
-      onKeyDown: (event) => {
-        const step = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity }[event.key];
-        if (step === undefined) return;
-        const buttons = Array.from(event.currentTarget.querySelectorAll('button:enabled'));
-        const index = buttons.indexOf(event.target);
-        const next = buttons[clampPopup(index + step, 0, buttons.length - 1)];
-        event.preventDefault();
-        next?.focus();
-      },
+      onKeyDown: focusSelectionTool,
     },
       ...Object.entries(HIGHLIGHT_COLORS).map(([color, palette]) => h('button', {
         key: color, type: 'button', className: 'elr-selection-swatch',
@@ -13583,17 +14021,16 @@ function Reader(props) {
       resizeHandles(
         (patch) => {
           const current = inlinePopupRef.current;
-          const tools = selectionToolsRef.current;
           if (!current) return;
           const next = { ...current, ...patch, manualSize: true };
-          if (current.followsSelection && tools) {
-            const { box, position } = selectionTranslationLayout(tools.rect, next, popupMinimum.h);
-            setPopup({ ...next, ...box });
-            setSelectionTools((previous) => previous?.range === tools.range ? { ...previous, position } : previous);
-          } else setPopup(next);
+          // Preserve the toolbar-facing edge even if the new size would
+          // have chosen the other side on initial placement.
+          setPopup(next);
         },
         popupMinimum.w, popupMinimum.h, popupViewport, {
-          edges: popup.followsSelection ? ['e', 's', 'se'] : RESIZE_EDGES, cancelRef: popupDragCancelRef,
+          edges: !popup.followsSelection ? RESIZE_EDGES
+            : popup.y < selectionTools?.position?.y ? ['n', 'e', 'ne'] : ['e', 's', 'se'],
+          cancelRef: popupDragCancelRef,
         },
       )
     ),
@@ -13601,9 +14038,11 @@ function Reader(props) {
   ) : null;
 
   // The formula card floats beside the PDF and can be dragged by its title bar.
-  const formulaNode = formulaCard ? createPortal(
+  const formulaNode = formulaCards.filter(card => card.paper === paperId).map(formulaCard => createPortal(
     h('div', {
       className: 'elr-formula-card elr-resizable' + toneCls,
+      onPointerDownCapture: () => setFormulaCards(cards => cards.at(-1)?.id === formulaCard.id ? cards
+        : [...cards.filter(card => card.id !== formulaCard.id), formulaCard]),
       // (v18 #3) Same edge-resize treatment as the popup card: width/height are
       // state, patched by the eight `.elr-rz-*` strips.
       style: {
@@ -13620,7 +14059,7 @@ function Reader(props) {
           if (e.button !== 0) return;
           if (e.target && e.target.closest && e.target.closest('button')) return;
           const startX = e.clientX, startY = e.clientY;
-          const origin = { x: formulaCard.x || 0, y: formulaCard.y || 0 };
+          const origin = e.currentTarget.parentElement.getBoundingClientRect();
           // (v34 #2) Same frame-coalesced drag as the popup: the card is moved
           // through its own DOM style, state is written once on release.
           const cardEl = e.currentTarget && e.currentTarget.parentElement;
@@ -13645,7 +14084,7 @@ function Reader(props) {
             window.removeEventListener('pointercancel', up);
             painter.cancel();
             gestureEnd();
-            setFormulaCard((prev) => (prev ? Object.assign({}, prev, { x: pending.x, y: pending.y }) : prev));
+            patchVisual(formulaCard.id, pending);
           };
           gestureStart();
           window.addEventListener('pointermove', move);
@@ -13654,17 +14093,21 @@ function Reader(props) {
           e.preventDefault();
         },
       },
-        h('span', null, t('formula.title')),
+        h('span', null, formulaCard.title || t('formula.title')),
         h('span', { className: 'elr-spacer', style: { flex: 1 } }),
-        h('button', { className: 'elr-icon-btn', onClick: () => { cancelFormulaWork(); setFormulaCard(null); } }, t('close'))
+        formulaCard.retry && h('button', { className: 'elr-btn', onClick: formulaCard.retry }, '重试'),
+        h('button', { className: 'elr-icon-btn', onClick: () => { if (formulaCard.busy) visualQueue.cancel(formulaCard.id, setVisualJobs); closeVisual(formulaCard.id); } }, t('close'))
       ),
-      renderFormulaHeader(formulaCard),
+      formulaCard.kind && formulaCard.kind !== 'formula'
+        ? formulaCard.preview && h('div', { className: 'elr-formula-preview' },
+          h('img', { className: 'elr-analysis-preview-image', src: formulaCard.preview, alt: formulaCard.title }))
+        : renderFormulaHeader(formulaCard),
       h('div', { className: 'elr-formula-body elr-markdown' + (formulaCard.body ? '' : ' elr-out-empty') },
-        formulaCard.busy ? t('formula.working') : (formulaCard.body ? renderMarkdown(formulaCard.body) : t('formula.empty'))),
-      resizeHandles((patch) => setFormulaCard((prev) => (prev ? Object.assign({}, prev, patch) : prev)), 260, 160)
+        formulaCard.busy ? t('formula.working') : (formulaCard.body ? renderFigureMarkdown(formulaCard.body) : t('formula.empty'))),
+      resizeHandles(patch => patchVisual(formulaCard.id, patch), 260, 160)
     ),
-    floatingHost
-  ) : null;
+    floatingHost, formulaCard.id
+  ));
 
   // (v23 #1) The context menu offers highlight actions and annotation actions
   // as two SEPARATE groups, each keyed by its own record (`menu.markId` for the
@@ -13894,6 +14337,8 @@ function Reader(props) {
     ref: readerRef,
     className: 'elr-view' + (showPdfStart ? ' elr-library-view' : '') + (panMode ? ' elr-pan-on' : '') + toneCls
       + (uiTone === 'prism-dark' ? ' polar-night' : ''),
+    'data-elr-scene': !showPdfStart && isSceneTone(uiTone) ? uiTone : undefined,
+    'data-elr-glass-overlay': glassEnabled !== false && floatingCardNodes?.length ? '' : undefined,
     onDragOver,
     onDragLeave,
     onDrop,
@@ -13901,7 +14346,7 @@ function Reader(props) {
       if (!pdfAnalysisReady || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'f'
         || event.nativeEvent?.isComposing || event.target.closest?.('[popover]')) return;
       event.preventDefault();
-      openFind(false);
+      findControlRef.current?.open(false);
     },
     onPointerDownCapture: hasPaper ? () => selectCardWindowHost(floatingHost) : undefined,
     onFocusCapture: hasPaper ? () => selectCardWindowHost(floatingHost) : undefined,
@@ -14025,6 +14470,7 @@ const dictionaries = {
     'figure.attachmentsRequired': 'This Harness profile does not provide image attachments.',
     'figure.failed': 'Could not analyze this figure.',
     'summary.coveragePages': 'Pages examined {pages} of {total}',
+    'summary.coverageChunks': 'Examined {count} of {total} excerpts',
     'summary.coverageText': 'Examined {count} of {total} characters',
     'summary.failed': 'Could not analyze the paper.',
     'summary.hostUnavailable': 'The paper analysis service is unavailable. Quit and reopen Harness to load the current plugin.',
@@ -14096,13 +14542,18 @@ const dictionaries = {
     'theme.ivory': 'Soft ivory', 'theme.mist': 'Mist blue', 'theme.sage': 'Pale sage', 'theme.linen': 'Fine linen',
     'theme.dark-slate': 'Slate night', 'theme.dark-midnight': 'Midnight ink',
     'theme.dark-sepia': 'Warm charcoal', 'theme.dark-forest': 'Deep forest', 'theme.dark-oled': 'Pitch black',
-    'tone.label': 'Interface tone', 'tone.system': 'System', 'tone.default': 'Follow system', 'tone.slate': 'Slate Night',
-    'tone.light': 'Light themes', 'tone.dark': 'Dark themes', 'tone.duo': 'Two-tone themes',
+    'tone.label': 'Interface tone', 'tone.default': 'Follow system',
+    'tone.lightSolid': 'Light solids', 'tone.darkSolid': 'Dark solids', 'tone.lightPattern': 'Light scenes', 'tone.darkPattern': 'Dark scenes', 'tone.motion': 'Motion',
+    'tone.blue': 'Sky Blue', 'tone.green': 'Pine Green', 'tone.amber': 'Wheat Gold', 'tone.pink': 'Rose Pink',
     'tone.duo-blue': 'White & Blue', 'tone.duo-orange': 'Grey & Orange', 'tone.duo-green': 'Oat & Green', 'tone.duo-purple': 'Mist & Purple',
-    'tone.blue': 'Rainwashed Blue', 'tone.green': 'Pine Mist', 'tone.amber': 'Autumn Wheat', 'tone.pink': 'Rose Haze', 'tone.prism-light': 'Sunlit Prism',
-    'tone.navy': 'Midnight Sea', 'tone.ink': 'Ink in the Rain', 'tone.forest': 'Nightfall Pines',
-    'tone.plum': 'Violet Dusk', 'tone.ember': 'Fireside Stories', 'tone.prism-dark': 'Northern Aurora',
-    'mark.editNote': 'Edit note', 'mark.removeHl': 'Remove highlight',
+    'tone.slate': 'Graphite', 'tone.navy': 'Navy', 'tone.ink': 'Ink Black', 'tone.forest': 'Fir Green',
+    'tone.plum': 'Grape', 'tone.ember': 'Chestnut',
+    'tone.scene-ivory': 'Ivory Window Light', 'tone.scene-blue': 'Rainwashed Blue', 'tone.scene-green': 'Pine Mist', 'tone.scene-amber': 'Autumn Wheat',
+    'tone.scene-pink': 'Rose Haze', 'tone.scene-duo-blue': 'Blue Porcelain', 'tone.scene-duo-orange': 'Citrus Grove', 'tone.scene-duo-green': 'Oat Meadow',
+    'tone.scene-duo-purple': 'Violet Hills', 'tone.scene-prism': 'Sunlit Crystal', 'tone.scene-slate': 'Slate Night', 'tone.scene-navy': 'Midnight Sea',
+    'tone.scene-ink': 'Ink in the Rain', 'tone.scene-forest': 'Nightfall Pines', 'tone.scene-plum': 'Violet Dusk', 'tone.scene-ember': 'Fireside Stories',
+    'tone.prism-light': 'Sunlit Prism', 'tone.prism-dark': 'Northern Aurora',
+    'mark.addNote': 'Add annotation', 'mark.editNote': 'Edit note', 'mark.removeHl': 'Remove highlight',
     'recent.open': 'Open', 'recent.missing': 'This PDF must be re-opened — pick the file again.',
     'formula.explain': 'Explain formula', 'formula.title': 'Formula explanation',
     // (v35 #1) 术语解释 card.
@@ -14215,6 +14666,7 @@ const dictionaries = {
     'figure.attachmentsRequired': '当前 Harness 配置未提供图片附件服务。',
     'figure.failed': '无法解析所选插图。',
     'summary.coveragePages': '已分析第 {pages} 页，共 {total} 页',
+    'summary.coverageChunks': '已分析 {count} / {total} 个片段',
     'summary.coverageText': '已分析 {count} / {total} 字符',
     'summary.failed': '论文分析失败。',
     'summary.hostUnavailable': '论文分析服务未就绪。请完全退出并重新打开 Harness，以加载当前插件。',
@@ -14284,13 +14736,18 @@ const dictionaries = {
     'theme.ivory': '柔白', 'theme.mist': '雾蓝', 'theme.sage': '浅青绿', 'theme.linen': '细麻纹',
     'theme.dark-slate': '玄夜深灰', 'theme.dark-midnight': '深夜靛蓝',
     'theme.dark-sepia': '暖墨褐纸', 'theme.dark-forest': '墨绿夜读', 'theme.dark-oled': '极夜纯黑',
-    'tone.label': '界面配色', 'tone.system': '系统', 'tone.default': '跟随系统', 'tone.slate': '玄灰夜幕',
-    'tone.light': '浅色主题', 'tone.dark': '深色主题', 'tone.duo': '双拼主题',
+    'tone.label': '界面配色', 'tone.default': '跟随系统',
+    'tone.lightSolid': '浅色纯色', 'tone.darkSolid': '深色纯色', 'tone.lightPattern': '浅色图案', 'tone.darkPattern': '深色图案', 'tone.motion': '动态流光',
+    'tone.blue': '天青', 'tone.green': '松绿', 'tone.amber': '麦金', 'tone.pink': '蔷薇粉',
     'tone.duo-blue': '白蓝', 'tone.duo-orange': '灰橘', 'tone.duo-green': '米绿', 'tone.duo-purple': '雾紫',
-    'tone.blue': '雨后天青', 'tone.green': '山间松雾', 'tone.amber': '秋日麦穗', 'tone.pink': '蔷薇薄雾', 'tone.prism-light': '晴光流彩',
-    'tone.navy': '深海子夜', 'tone.ink': '墨池听雨', 'tone.forest': '松林入夜',
-    'tone.plum': '暮紫星河', 'tone.ember': '炉边夜话', 'tone.prism-dark': '北境极光',
-    'mark.editNote': '编辑批注', 'mark.removeHl': '取消高亮',
+    'tone.slate': '石墨灰', 'tone.navy': '海军蓝', 'tone.ink': '墨黑', 'tone.forest': '杉绿',
+    'tone.plum': '葡萄紫', 'tone.ember': '栗棕',
+    'tone.scene-ivory': '米白窗光', 'tone.scene-blue': '雨后天青', 'tone.scene-green': '山间松雾', 'tone.scene-amber': '秋日麦穗',
+    'tone.scene-pink': '蔷薇薄雾', 'tone.scene-duo-blue': '青瓷静物', 'tone.scene-duo-orange': '橘林暖阳', 'tone.scene-duo-green': '燕麦草坡',
+    'tone.scene-duo-purple': '紫雾丘陵', 'tone.scene-prism': '晴光棱镜', 'tone.scene-slate': '玄灰夜幕', 'tone.scene-navy': '深海子夜',
+    'tone.scene-ink': '墨池听雨', 'tone.scene-forest': '松林入夜', 'tone.scene-plum': '暮紫星河', 'tone.scene-ember': '炉边夜话',
+    'tone.prism-light': '晴光流彩', 'tone.prism-dark': '北境极光',
+    'mark.addNote': '添加批注', 'mark.editNote': '编辑批注', 'mark.removeHl': '取消高亮',
     'recent.open': '打开', 'recent.missing': '该 PDF 需要重新选择文件才能打开。',
     'formula.explain': '解释公式', 'formula.title': '公式详解',
     // (v35 #1) 术语解释卡片。

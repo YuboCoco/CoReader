@@ -139,7 +139,7 @@ impl Validator {
         if let Some(content) = value.get("content") {
             let allowed: &[&str] = match kind {
                 "doc" | "listItem" => BLOCKS,
-                "paragraph" | "heading" => &["text", "hardBreak"],
+                "paragraph" | "heading" => &["text", "hardBreak", "noteImage"],
                 "codeBlock" => &["text"],
                 "bulletList" | "orderedList" => &["listItem"],
                 _ => return Err(INVALID),
@@ -234,6 +234,9 @@ impl Validator {
             let alt = if source["alt"].is_null() { "" } else { source["alt"].as_str().ok_or(INVALID)? };
             attrs.insert("id".into(), id.into());
             attrs.insert("alt".into(), clip(alt, 200).into());
+            if !source["width"].is_null() {
+                attrs.insert("width".into(), int_attr(&source["width"], 320, 32, 4096)?.into());
+            }
         }
         if matches!(kind, "paragraph" | "heading") {
             if kind == "heading" {
@@ -275,6 +278,20 @@ impl Validator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_inline_image_width_and_text() {
+        let mut doc = json!({"type":"doc","content":[{"type":"paragraph","content":[
+            {"type":"text","text":"前"},
+            {"type":"noteImage","attrs":{"id":format!("{}.png", "a".repeat(64)),"alt":"图","width":210}},
+            {"type":"text","text":"后"}
+        ]}]});
+        let (clean, preview) = validate(&doc).unwrap();
+        assert_eq!(clean["content"][0]["content"][1]["attrs"]["width"], 210);
+        assert_eq!(preview, "前 图 后");
+        doc["content"][0]["content"][1]["attrs"]["width"] = json!(4097);
+        assert!(validate(&doc).is_err());
+    }
 
     #[test]
     fn validates_existing_attributes_and_rejects_unsupported_content() {

@@ -207,10 +207,14 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"] .pl-sidebar {
   grid-column: 1 / -1;
   padding-inline-start: calc(var(--pl-chevron-size) + 2px);
 }
-.pl-home .pl-expand {
+html:root .pl-home .pl-folders button.pl-expand {
   display: grid; place-items: center; padding: 0;
-  border-color: transparent; background: transparent; color: var(--dsw-alias-label-secondary);
+  appearance: none; border: none; background: transparent; box-shadow: none;
+  color: var(--dsw-alias-label-secondary);
 }
+html:root .pl-home .pl-folders button.pl-expand:not(:focus-visible) { outline: none; }
+html:root .pl-home .pl-folders button.pl-expand:focus-visible { outline: 1px solid var(--dsw-alias-brand-primary); }
+html:root .pl-home .pl-folders button.pl-expand:hover { color: var(--dsw-alias-brand-primary); }
 .pl-home .pl-expand:not(:disabled):hover { border-color: transparent; color: var(--dsw-alias-brand-primary); }
 .pl-expand::before {
   content: ''; width: 6px; height: 6px;
@@ -552,4 +556,43 @@ html:root dialog.pl-dialog[open]:not(.is-details) { overflow: hidden; }
   .pl-paper-information { gap: 18px; }
   .pl-dialog.is-details .pl-publication-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .pl-dialog.is-details .pl-publication-fields > label:first-child { grid-column: 1 / -1; }
+}
+
+@media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
+  html:root .pl-home {
+    --pl-tool-fill: light-dark(rgb(255 255 255 / .46), rgb(22 29 41 / .34));
+    --pl-tool-hover: light-dark(rgb(255 255 255 / .66), rgb(255 255 255 / .15));
+    --pl-tool-edge: light-dark(rgb(65 99 127 / .32), rgb(255 255 255 / .19));
+    --pl-tool-rim: inset 0 1px 0 light-dark(rgb(255 255 255 / .75), rgb(255 255 255 / .23)),
+      inset 0 -1px 0 light-dark(rgb(39 63 84 / .12), rgb(0 0 0 / .23));
+    --pl-tool-sheen: linear-gradient(155deg, light-dark(rgb(255 255 255 / .35), rgb(255 255 255 / .12)), transparent 65%);
+  }
+  html:root .pl-home :is(.pl-controls select, .pl-views, .pl-controls > button, .pl-head-actions > button, .pl-selection > button) {
+    background: var(--pl-tool-sheen), var(--pl-tool-fill);
+    border-color: var(--pl-tool-edge);
+    box-shadow: var(--pl-tool-rim);
+  }
+  html:root .pl-home :is(.pl-controls select, .pl-controls > button, .pl-head-actions > button, .pl-selection > button):hover,
+  html:root .pl-home .pl-view-button:is(:hover, [aria-pressed="true"]) {
+    background: var(--pl-tool-sheen), var(--pl-tool-hover);
+    border-color: var(--pl-tool-edge);
+    box-shadow: var(--pl-tool-rim);
+  }
+  html:root .pl-home .pl-search {
+    background: light-dark(rgb(62 88 114 / .08), rgb(7 13 22 / .32));
+    border-color: light-dark(rgb(57 83 105 / .26), rgb(214 229 250 / .18));
+    box-shadow: inset 0 2px 4px light-dark(rgb(33 59 80 / .15), rgb(0 0 0 / .38)),
+      inset 0 -1px 0 light-dark(rgb(255 255 255 / .65), rgb(235 246 255 / .14));
+  }
+  html:root .pl-home .pl-search:focus-within {
+    border-color: var(--dsw-alias-brand-primary);
+  }
+  @supports (appearance: base-select) {
+    html:root .pl-home .pl-controls select::picker(select) {
+      background: var(--pl-tool-sheen), light-dark(rgb(244 250 255 / .89), rgb(25 34 47 / .88));
+      border-color: var(--pl-tool-edge);
+      box-shadow: var(--pl-tool-rim), 0 8px 22px rgb(11 21 32 / .22);
+      backdrop-filter: blur(12px) saturate(1.35);
+    }
+  }
 }

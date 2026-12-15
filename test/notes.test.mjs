@@ -6,6 +6,38 @@ import test from 'node:test';
 import { openLibrary } from '../src/library.mjs';
 import { emptyNote, validateNoteContent } from '../src/note-content.mjs';
 import { noteMarkdown } from '../src/renderer/note-markdown.mjs';
+import { createVisualQueue } from '../src/renderer/visual-queue.mjs';
+
+test('visual requests are serialized and survive a failed or cancelled predecessor', async () => {
+  const queue = createVisualQueue();
+  const events = [];
+  const changed = () => {};
+  const add = id => queue.add({ id, cancel: () => events.push(-id), async start() {
+    events.push(id);
+    await Promise.resolve();
+    events.push(id * 10);
+    if (id === 1) throw Error('model unavailable');
+  } }, changed);
+  const first = assert.rejects(add(1), /unavailable/);
+  add(2);
+  const third = add(3);
+  queue.cancel(2, changed);
+  await Promise.all([first, third]);
+  assert.deepEqual(events, [-2, 1, 10, 3, 30]);
+});
+
+test('inline image keeps its width and exports between surrounding words', () => {
+  const id = 'a'.repeat(64) + '.png';
+  const image = { type: 'noteImage', attrs: { id, alt: '图', width: 210 } };
+  const doc = { type: 'doc', content: [{ type: 'paragraph', content: [
+    { type: 'text', text: '前' }, image, { type: 'text', text: '后' },
+  ] }] };
+  const { body } = validateNoteContent(doc);
+  assert.equal(body.content[0].content[1].attrs.width, 210);
+  assert.ok(noteMarkdown({ title: '', body }).includes('前![图](note-assets/' + id + ')后'));
+  image.attrs.width = -1;
+  assert.throws(() => validateNoteContent(doc));
+});
 
 test('Markdown export preserves structure, escapes literal syntax and includes the paper and page', () => {
   const text = (value, ...marks) => ({ type: 'text', text: value, marks: marks.map((type) => ({ type })) });

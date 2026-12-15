@@ -1,6 +1,9 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { uiToneClass } from './ui-themes.mjs';
+import { UiToneSelect } from './ui-tone-select.jsx';
 import { connectionNames } from '../model-capabilities.mjs';
-import { AccountConnections } from './account-connections.jsx';
+import { AccountConnections, prepareAccountFaces, preloadAccountIcons } from './account-connections.jsx';
+import { settingsData } from './settings-data.mjs';
 import { ModelSettings } from './settings.jsx';
 import { glassTintPreference, primeGlassSurface } from './liquid-glass.mjs';
 import {
@@ -9,6 +12,7 @@ import {
   isBingFavorited,
   loadBingSaveDir,
   openBingSaveDir,
+  prepareWallpaperGallery,
   refreshBingWallpapers,
   subscribeBingWallpaper,
   toggleBingFavorite,
@@ -23,31 +27,51 @@ import {
   normalizeAlbumOrder,
   normalizeAlbumTransition,
   readReaderSettings,
+  translate,
   writeReaderSettings,
 } from './reader-view.js';
 import { reduceMotion } from './surface-motion.js';
-import { notifyOfflineModelsChanged, useOfflineModels } from './offline-models.js';
+import { useOfflineModels } from './offline-models.js';
 import { StableLabel } from './stable-label.jsx';
 
+function knownConnections(entries = []) {
+  const byProvider = new Map(entries.map((item) => [item.provider, item]));
+  return Object.fromEntries(Object.keys(connectionNames).filter((key) => byProvider.has(key))
+    .map((key) => [key, byProvider.get(key)]));
+}
+
+export function prepareSettings(api) {
+  const data = settingsData(api);
+  const icons = preloadAccountIcons();
+  if (window.requestIdleCallback) {
+    Promise.all(icons).then(() => window.requestIdleCallback(() => prepareAccountFaces(data.connections.peek()))).catch(() => {});
+  }
+  prepareWallpaperGallery();
+  void loadBingSaveDir().catch(() => {});
+  for (const resource of [data.config, data.connections, data.account]) {
+    if (!resource.peek()) void resource.read().catch(() => {});
+  }
+}
+
 export function ModelCenter({ api = window.reader, version, availableUpdate, initialTab = 'models', initialSection = '', navigationKey = 0, onUpdateFound, onOpenUpdate, onClose, onSave, onConnectionsChange, onReplayTour }) {
+  const data = settingsData(api);
   const dialog = useRef(null);
   const mounted = useRef(false);
   const connectionUpdates = useRef({});
-  const [value, setValue] = useState(null);
+  const [value, setValue] = useState(data.config.peek);
   const [problem, setProblem] = useState('');
-  const [connections, setConnections] = useState({});
-  const [account, setAccount] = useState(null);
+  const [connections, setConnections] = useState(() => knownConnections(data.connections.peek()));
+  const [account, setAccount] = useState(data.account.peek);
   const [accountPending, setAccountPending] = useState('');
   const [accountProblem, setAccountProblem] = useState(null);
   const [updating, setUpdating] = useState(0);
   const [tab, setTab] = useState(() => (['models', 'display', 'reading'].includes(initialTab) ? initialTab : 'models'));
-  const [surfaceReady, setSurfaceReady] = useState(false);
   const [visitedTabs, setVisitedTabs] = useState([]);
   const [highlightedSection, setHighlightedSection] = useState('');
   const [display, setDisplay] = useState(() => readReaderSettings());
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMessage, setUpdateMessage] = useState('');
-  const tabMounted = (id) => surfaceReady && (tab === id || visitedTabs.includes(id));
+  const tabMounted = (id) => tab === id || visitedTabs.includes(id);
   const modelsMounted = tabMounted('models');
   const offline = useOfflineModels(modelsMounted ? api?.offlineModels : null);
 
@@ -73,6 +97,8 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
   }
 
   function applyConnection(connection) {
+    const entries = data.connections.peek();
+    if (entries) data.connections.write([...entries.filter((item) => item.provider !== connection.provider), connection]);
     if (mounted.current) setConnections((previous) => ({ ...previous, [connection.provider]: connection }));
   }
 
@@ -81,40 +107,41 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
     mounted.current = true;
     node.showModal();
     primeGlassSurface(node);
-    let timer;
-    const frame = requestAnimationFrame(() => { timer = setTimeout(() => setSurfaceReady(true), 0); });
     return () => {
       mounted.current = false;
-      cancelAnimationFrame(frame);
-      clearTimeout(timer);
       if (node.open) node.close();
     };
   }, []);
 
   useEffect(() => {
-    if (surfaceReady) setVisitedTabs((previous) => previous.includes(tab) ? previous : [...previous, tab]);
-  }, [surfaceReady, tab]);
+    setVisitedTabs((previous) => previous.includes(tab) ? previous : [...previous, tab]);
+  }, [tab]);
 
   useEffect(() => {
     if (!modelsMounted) return;
-    api.getModel().then((config) => {
-      if (mounted.current) setValue(config);
+    data.config.read().then((config) => {
+      if (mounted.current) setValue((previous) => JSON.stringify(previous) === JSON.stringify(config) ? previous : config);
     }).catch((error) => {
       if (mounted.current) setProblem(error.message);
     });
-    api.chatgptStatus().then((info) => {
+    data.account.read().then((info) => {
       if (mounted.current) setAccount(info);
     }).catch((error) => {
       if (mounted.current) setAccountProblem({ error: true, text: error.message });
     });
-    for (const provider of Object.keys(connectionNames)) {
-      api.getModelConnection(provider).then((connection) => {
-        if (!connectionUpdates.current[provider]) applyConnection(connection);
-      }).catch((error) => {
-        if (!connectionUpdates.current[provider]) applyConnection({ provider, models: [], problem: error.message });
+    data.connections.read().then((entries) => {
+      if (!mounted.current) return;
+      const next = knownConnections(entries);
+      setConnections((previous) => {
+        for (const key of Object.keys(connectionUpdates.current)) {
+          if (previous[key]) next[key] = previous[key];
+        }
+        return JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
       });
-    }
-  }, [api, modelsMounted]);
+    }).catch((error) => {
+      if (mounted.current) setProblem(error.message);
+    });
+  }, [data, modelsMounted]);
 
   useEffect(() => {
     const nextTab = ['models', 'display', 'reading'].includes(initialTab) ? initialTab : 'models';
@@ -122,7 +149,7 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
   }, [initialTab, navigationKey]);
 
   useEffect(() => {
-    if (!initialSection || !surfaceReady) {
+    if (!initialSection) {
       setHighlightedSection('');
       return undefined;
     }
@@ -141,7 +168,7 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
       window.cancelAnimationFrame(raf);
       if (timer) window.clearTimeout(timer);
     };
-  }, [initialTab, initialSection, navigationKey, surfaceReady]);
+  }, [initialTab, initialSection, navigationKey]);
 
   async function refresh(provider, force = true) {
     connectionUpdates.current[provider] = true;
@@ -172,6 +199,7 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
     setAccountProblem(null);
     try {
       const info = await action();
+      data.account.write(info);
       if (!mounted.current) {
         onConnectionsChange();
         return;
@@ -212,7 +240,7 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
     event.currentTarget.parentElement?.children[next]?.focus();
   }
 
-  const tone = display.uiTone === 'default' || !display.uiTone ? '' : ' elr-tone-' + display.uiTone;
+  const tone = uiToneClass(display.uiTone);
   return <dialog className={'settings model-center' + tone} ref={dialog} aria-labelledby="model-center-title"
     data-settings-glass={display.glassEnabled !== false ? '' : undefined}
     onCancel={(event) => { event.preventDefault(); close(); }}>
@@ -255,7 +283,8 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
           onCancel: () => api.chatgptCancel().catch(() => {}),
           onSelect: (id) => useAccount(() => api.chatgptSelect(id), 'select'),
           onSignOut: () => useAccount(() => api.chatgptLogout(), 'logout') }} />
-      {value ? <ModelSettings api={api} value={value} connections={connections} offlineModels={api?.offlineModels ? offline.data?.models ?? [] : undefined} updating={Boolean(updating || accountPending)} onSave={onSave} />
+      {value ? <ModelSettings api={api} value={value} connections={connections} offlineModels={api?.offlineModels ? offline.data?.models ?? [] : undefined}
+        updating={Boolean(updating || accountPending)} onSave={(config) => { data.config.write(config); onSave(config); }} />
         : !problem && <div className="model-center-loading" role="status" aria-label="正在读取模型配置">
           {[0, 1, 2].map((row) => <div key={row} aria-hidden="true"><span /><span /><span /></div>)}
         </div>}
@@ -284,7 +313,6 @@ function OfflineModelDownloads({ service, offline }) {
       if (message !== 'CANCELED') setProblem(message);
     } finally {
       await refresh();
-      notifyOfflineModelsChanged();
       setPending('');
     }
   }
@@ -367,21 +395,12 @@ function DisplaySettings({ api = window.reader, value, onChange, highlightedSect
     }
   };
 
-  const tones = {
-    light: [['blue', '雨后天青'], ['green', '山间松雾'], ['amber', '秋日麦穗'], ['pink', '蔷薇薄雾'], ['prism-light', '晴光流彩']],
-    dark: [['slate', '玄灰夜幕'], ['navy', '深海子夜'], ['ink', '墨池听雨'], ['forest', '松林入夜'], ['plum', '暮紫星河'], ['ember', '炉边夜话'], ['prism-dark', '北境极光']],
-    duo: [['duo-blue', '白蓝'], ['duo-orange', '灰橘'], ['duo-green', '米绿'], ['duo-purple', '雾紫']],
-  };
   return <div className="display-settings">
     <div className="display-setting-group">
       <h3>界面主题</h3>
       <label>主题
-        <select aria-label="界面主题" value={value.uiTone || 'default'} onChange={(event) => onChange({ uiTone: event.target.value })}>
-          <option value="default">跟随系统</option>
-          <optgroup label="浅色主题">{tones.light.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</optgroup>
-          <optgroup label="深色主题">{tones.dark.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</optgroup>
-          <optgroup label="双拼主题">{tones.duo.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</optgroup>
-        </select>
+        <UiToneSelect aria-label="界面主题" value={value.uiTone || 'default'} translate={translate}
+          onChange={(uiTone) => onChange({ uiTone })} />
       </label>
       <label>PDF 页面配色
         <select value={value.theme || 'default'} onChange={(event) => onChange({ theme: event.target.value })}>
@@ -532,11 +551,12 @@ function BingWallpaperSettings({ value, onChange, highlighted = false }) {
   const [wallpaper, setWallpaper] = useState(() => getBingWallpaperState());
   const [galleryMode, setGalleryMode] = useState('recent');
   const [savingFav, setSavingFav] = useState(false);
+  const [manualRefresh, setManualRefresh] = useState(false);
   const [favStatus, setFavStatus] = useState('');
   const galleryRef = useRef(null);
   useEffect(() => {
     const unsub = subscribeBingWallpaper(setWallpaper);
-    loadBingSaveDir().catch(() => {});
+    if (!getBingWallpaperState().saveDir) void loadBingSaveDir().catch(() => {});
     return unsub;
   }, []);
 
@@ -655,8 +675,11 @@ function BingWallpaperSettings({ value, onChange, highlighted = false }) {
             {selectedDate && (
               <button type="button" onClick={() => onChange({ bingWallpaperDate: '' })}>跟随今日</button>
             )}
-            <button type="button" disabled={wallpaper.loading} onClick={() => refreshBingWallpapers(true)}>
-              {wallpaper.loading ? '刷新中…' : '刷新'}
+            <button type="button" disabled={wallpaper.loading} onClick={async () => {
+              setManualRefresh(true);
+              try { await refreshBingWallpapers(true); } finally { setManualRefresh(false); }
+            }}>
+              {manualRefresh ? '刷新中…' : '刷新'}
             </button>
           </div>
         </div>

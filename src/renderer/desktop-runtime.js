@@ -4,6 +4,7 @@ import 'pdfjs-dist/legacy/web/pdf_viewer.css';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import { connectionNames } from '../model-capabilities.mjs';
+import { settingsData } from './settings-data.mjs';
 import { extractPaperMetadata } from './pdf-metadata.mjs';
 import { electronReaderDesktop, paperId } from './platform/reader-desktop.mjs';
 
@@ -189,7 +190,8 @@ export function markPagesRead(id, pages) {
 }
 
 async function modelCatalog() {
-  const [current, connections] = await Promise.all([api.getModel(), api.modelConnections()]);
+  const data = settingsData(api);
+  const [current, connections] = await Promise.all([data.config.read(), data.connections.read()]);
   const providers = connections.filter((entry) => entry.models.length > 0).map(({ provider, models }) => ({
     id: provider, name: connectionNames[provider], models: models.map((item) => ({ ...item, name: item.label })),
   }));
@@ -205,7 +207,7 @@ export async function fetchReader(path, options = {}) {
   const endpoint = new URL(path, 'https://reader.invalid');
   let result;
   if (endpoint.pathname === '/reader/meta') {
-    const current = await api.getModel();
+    const current = await settingsData(api).config.read();
     result = { ...current, reasoningEffort: current.effort === 'default' ? '' : current.effort,
       summaryFormat: formats.summary, ok: true };
   } else if (endpoint.pathname === '/reader/models') {

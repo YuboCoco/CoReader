@@ -7,6 +7,11 @@ function inline(nodes, heading = false) {
   const children = [];
   let open = [];
   for (const node of nodes) {
+    if (node.type === 'noteImage') {
+      children.push(...block(node).children);
+      open = [];
+      continue;
+    }
     if (node.type === 'hardBreak') {
       children.push(heading ? text(' ') : { type: 'break' });
       open = [];

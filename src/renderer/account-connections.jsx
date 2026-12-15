@@ -2,7 +2,8 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { animateSharedDialog } from './surface-motion.js';
 import { primeGlassSurface } from './liquid-glass.mjs';
 import { connectionNames } from '../model-capabilities.mjs';
-import { AccountCardRing } from './card-ring.jsx';
+import { AccountCardRing, prepareAccountRing } from './card-ring.jsx';
+import { preloadRingIcons } from './card-ring-engine.mjs';
 import chatgptIcon from '../../assets/providers/chatgpt.png';
 import deepseekIcon from '../../assets/providers/deepseek.ico';
 import kimiIcon from '../../assets/providers/kimi.png';
@@ -14,6 +15,7 @@ import arkIcon from '../../assets/providers/volcengine-ark.svg';
 const providers = Object.keys(connectionNames).filter((provider) => provider !== 'kimi-code');
 const icons = { chatgpt: chatgptIcon, deepseek: deepseekIcon, kimi: kimiIcon, glm: glmIcon, claude: claudeIcon, workbuddy: workbuddyIcon, doubao: arkIcon };
 const usageProviders = ['deepseek', 'kimi', 'claude'];
+export const preloadAccountIcons = () => preloadRingIcons(Object.values(icons));
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const chatgptUsageUrl = 'https://chatgpt.com/settings/usage';
 const claudeKeysUrl = 'https://platform.claude.com/settings/keys';
@@ -419,12 +421,8 @@ function ActiveAccountDetails({ provider, connection, codeConnection, chatgpt, o
     chatgpt={chatgpt} origin={origin} onRefresh={onRefresh} onUpdate={onUpdate} onClose={onClose} api={api} glassEnabled={glassEnabled} tone={tone} />;
 }
 
-export function AccountConnections({ connections, chatgpt, onUpdate, onRefresh, api = window.reader, glassEnabled, tone = '' }) {
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [details, setDetails] = useState('');
-  const ringRef = useRef(null);
-
-  const ringItems = useMemo(() => providers.map((provider) => {
+function accountFaces(connections) {
+  return providers.map((provider) => {
     const connection = connections[provider];
     const codeConnection = provider === 'kimi' ? connections['kimi-code'] : undefined;
     const count = (connection?.models?.length || 0) + (codeConnection?.models?.length || 0);
@@ -441,7 +439,20 @@ export function AccountConnections({ connections, chatgpt, onUpdate, onRefresh, 
       badge,
       subtitle,
     };
-  }), [connections]);
+  });
+}
+
+export function prepareAccountFaces(entries) {
+  const connections = Object.fromEntries((entries || []).map(entry => [entry.provider, entry]));
+  prepareAccountRing(accountFaces(connections));
+}
+
+export function AccountConnections({ connections, chatgpt, onUpdate, onRefresh, api = window.reader, glassEnabled, tone = '' }) {
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [details, setDetails] = useState('');
+  const ringRef = useRef(null);
+
+  const ringItems = useMemo(() => accountFaces(connections), [connections]);
 
   const activeProvider = providers[activeIndex] || providers[0];
 

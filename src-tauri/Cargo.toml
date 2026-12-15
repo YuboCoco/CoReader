@@ -1,6 +1,6 @@
 [package]
 name = "coreader-tauri-preview"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 publish = false
 build = "build.rs"
@@ -10,6 +10,7 @@ default = ["desktop"]
 desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "tauri/custom-protocol"]
 
 [dependencies]
+dom_query = "0.30"
 tauri = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -25,6 +26,7 @@ regex = "1"
 semver = "1"
 libloading = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Networking_WinHttp", "Win32_System_Memory", "Win32_UI_Shell"] }
@@ -37,6 +39,12 @@ reqwest = { version = "0.13.5", default-features = false, features = ["blocking"
 
 [build-dependencies]
 tauri-build = { version = "2", default-features = false, features = ["config-json"] }
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2
 
 [[bin]]
 name = "coreader-tauri-preview"

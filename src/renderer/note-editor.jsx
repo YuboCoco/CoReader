@@ -239,12 +239,20 @@ const extensions = [
   TextStyle, NoteColor, NoteBackgroundColor, FontSize, NoteBlockStyle, Subscript, Superscript,
 ];
 
-function NoteImageView({ node, extension }) {
-  const id = node.attrs.id;
-  return <NoteImageContent key={extension.options.noteId + ':' + id} id={id} alt={node.attrs.alt} options={extension.options} />;
+function inlineNoteImages(node) {
+  if (!node?.content) return node;
+  const block = ['doc', 'listItem'].includes(node.type);
+  return { ...node, content: node.content.map(child => block && child.type === 'noteImage'
+    ? { type: 'paragraph', content: [child] } : inlineNoteImages(child)) };
 }
 
-function NoteImageContent({ id, alt, options }) {
+function NoteImageView({ node, extension, updateAttributes, selected, editor }) {
+  const id = node.attrs.id;
+  return <NoteImageContent key={extension.options.noteId + ':' + id} id={id} alt={node.attrs.alt} options={extension.options}
+    width={node.attrs.width} update={updateAttributes} selected={selected} editor={editor} />;
+}
+
+function NoteImageContent({ id, alt, options, width, update, selected, editor }) {
   const key = options.noteId + ':' + id;
   const [source, setSource] = useState(() => noteImages.get(key));
   const [state, setState] = useState('loading');
@@ -263,17 +271,43 @@ function NoteImageContent({ id, alt, options }) {
   useLayoutEffect(() => {
     if (image.current?.complete && image.current.naturalWidth > 0) setState('loaded');
   }, [source]);
-  return <NodeViewWrapper as="figure" className="elr-note-image" contentEditable={false}>
+  function resize(event) {
+    if (event.button !== 0 || !image.current || !editor.isEditable) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const handle = event.currentTarget;
+    const frame = handle.parentElement;
+    const start = event.clientX;
+    const initial = image.current.getBoundingClientRect().width;
+    const previous = frame.style.width;
+    const limit = Math.min(4096, editor.view.dom.clientWidth);
+    let next = null;
+    handle.setPointerCapture(event.pointerId);
+    handle.onpointermove = e => {
+      next = Math.round(Math.max(32, Math.min(limit, initial + e.clientX - start)));
+      frame.style.width = next + 'px';
+    };
+    const finish = e => {
+      handle.onpointermove = handle.onpointerup = handle.onlostpointercapture = handle.onpointercancel = null;
+      frame.style.width = previous;
+      if (e.type === 'pointerup' && next !== null) update({ width: next });
+    };
+    handle.onpointerup = handle.onlostpointercapture = handle.onpointercancel = finish;
+  }
+  return <NodeViewWrapper as="span" className="elr-note-image" contentEditable={false}
+    style={{ width: width || undefined }} data-selected={selected || undefined}>
     {source && state !== 'failed' ? <img ref={image} src={source} alt={alt || '笔记图片'}
       data-loaded={state === 'loaded' ? '' : undefined} onLoad={() => setState('loaded')} onError={() => setState('failed')} />
       : <span role="status">{state === 'failed' ? '图片无法加载' : '正在加载图片…'}</span>}
+    {state === 'loaded' && <span className="elr-note-size" title="拖动调整图片大小"
+      onPointerDown={resize} onDragStart={event => event.preventDefault()} />}
   </NodeViewWrapper>;
 }
 
 const NoteImage = Node.create({
-  name: 'noteImage', group: 'block', atom: true, draggable: true,
-  addAttributes() { return { id: { default: null }, alt: { default: '' } }; },
-  renderHTML() { return ['figure', { 'data-note-image': '' }]; },
+  name: 'noteImage', group: 'inline', inline: true, atom: true, draggable: true,
+  addAttributes() { return { id: { default: null }, alt: { default: '' }, width: { default: null } }; },
+  renderHTML() { return ['span', { 'data-note-image': '' }]; },
   addNodeView() { return ReactNodeViewRenderer(NoteImageView); },
 });
 
@@ -527,7 +561,10 @@ function Toolbar({ editor, onImage, onLink }) {
 
 export default function NoteEditor({ notes, record, page, canLocate, onSource, global, onMembership, onDelete, onBack,
   resumeRef, initialEditing = false, focusTitle, onTitleFocus }) {
-  const [initial] = useState(() => restoreNote(record));
+  const [initial] = useState(() => {
+    const restored = restoreNote(record);
+    return { ...restored, body: inlineNoteImages(restored.body) };
+  });
   const bodyRef = useRef(initial.body);
   const [title, setTitle] = useState(initial.title);
   const [linkedPage, setLinkedPage] = useState(initial.page);
@@ -572,11 +609,9 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
         if (!view.editable) return false;
         const { selection } = view.state;
         if (!(selection instanceof NodeSelection) || selection.node.type.name !== 'noteImage') return false;
-        const paragraph = view.state.schema.nodes.paragraph?.create(null, text ? view.state.schema.text(text) : null);
-        if (!paragraph) return false;
         const insertAt = selection.to;
-        const tr = view.state.tr.insert(insertAt, paragraph);
-        tr.setSelection(TextSelection.create(tr.doc, insertAt + 1 + text.length));
+        const tr = view.state.tr.insertText(text, insertAt, insertAt);
+        tr.setSelection(TextSelection.create(tr.doc, insertAt + text.length));
         view.dispatch(tr.scrollIntoView());
         return true;
       },
@@ -585,12 +620,10 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
         const { selection } = view.state;
         if (!(selection instanceof NodeSelection) || selection.node.type.name !== 'noteImage') return false;
         if (event.key !== 'Enter') return false;
-        const paragraph = view.state.schema.nodes.paragraph?.create();
-        if (!paragraph) return false;
         event.preventDefault();
         const insertAt = event.shiftKey ? selection.from : selection.to;
-        const tr = view.state.tr.insert(insertAt, paragraph);
-        tr.setSelection(TextSelection.create(tr.doc, insertAt + 1));
+        const tr = view.state.tr.split(insertAt);
+        tr.setSelection(TextSelection.create(tr.doc, insertAt + 2));
         view.dispatch(tr.scrollIntoView());
         return true;
       },
@@ -674,10 +707,7 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
     const id = await notes.addImage(record.id, encoded);
     noteImages.put(record.id + ':' + id, 'data:' + file.type + ';base64,' + encoded);
     if (!editor.isDestroyed && editor.isEditable) {
-      editor.chain().focus().insertContent([
-        { type: 'noteImage', attrs: { id, alt: file.name || '粘贴的图片' } },
-        { type: 'paragraph' },
-      ]).run();
+      editor.chain().focus().insertContent({ type: 'noteImage', attrs: { id, alt: file.name || '粘贴的图片' } }).run();
     }
   }
   function insertImages(files) {
@@ -783,7 +813,7 @@ export default function NoteEditor({ notes, record, page, canLocate, onSource, g
       const chain = editor.chain().focus();
       if (editor.isActive('link')) chain.extendMarkRange('link').setLink({ href }).run();
       else if (selection instanceof NodeSelection) {
-        chain.insertContentAt(selection.to, { type: 'paragraph', content: [link] }).run();
+        chain.insertContentAt(selection.to, selection.node.isInline ? link : { type: 'paragraph', content: [link] }).run();
       } else if (!selection.empty) chain.setLink({ href }).run();
       else chain.insertContent(link).run();
       setIssue('');

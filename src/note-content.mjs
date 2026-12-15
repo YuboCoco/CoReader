@@ -1,8 +1,8 @@
 const blocks = ['paragraph', 'heading', 'horizontalRule', 'codeBlock', 'bulletList', 'orderedList', 'noteImage'];
 const children = {
   doc: blocks,
-  paragraph: ['text', 'hardBreak'],
-  heading: ['text', 'hardBreak'],
+  paragraph: ['text', 'hardBreak', 'noteImage'],
+  heading: ['text', 'hardBreak', 'noteImage'],
   codeBlock: ['text'],
   bulletList: ['listItem'],
   orderedList: ['listItem'],
@@ -79,6 +79,11 @@ export function validateNoteContent(document) {
       const { id, alt } = node.attrs ?? {};
       if (typeof id !== 'string' || !noteImageId.test(id) || (alt != null && typeof alt !== 'string')) invalid();
       clean.attrs = { id, alt: (alt || '').slice(0, 200) };
+      const width = node.attrs.width;
+      if (width != null) {
+        if (!Number.isInteger(width) || width < 32 || width > 4096) invalid();
+        clean.attrs.width = width;
+      }
       preview.push(' ' + (clean.attrs.alt || '图片') + ' ');
     }
     if (node.type === 'paragraph' || node.type === 'heading') {
