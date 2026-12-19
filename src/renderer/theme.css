@@ -735,7 +735,10 @@ html[data-elr-bing-wallpaper="on"][data-elr-bing-dynamic="on"]
     .elr-parallel-actions, .elr-parallel-actions button,
     .settings .model-center-header .quiet, .settings .connection-arrow,
     .connection-pagination span, .pl-selected-tags button, .pl-progress-track,
-    .pl-tags button, .elr-launcher-dot
+    .pl-tags button, .elr-launcher-dot,
+    .pl-resume-cta, .pl-activity-range select, .pl-calendar-navigation,
+    .pl-calendar-month button, .pl-state, .pl-update-badge,
+    .pl-activity-day, .pl-activity-legend i
   ) {
     corner-shape: round;
   }

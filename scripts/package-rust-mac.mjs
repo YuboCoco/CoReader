@@ -1,7 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { writeMacIcon } from './desktop-bundle.mjs';
+
+function writeMacIcon(destination) {
+  const png = readFileSync('assets/coreader-cr.png');
+  if (png.readUInt32BE(16) !== 1024 || png.readUInt32BE(20) !== 1024) throw new Error('Expected a 1024 × 1024 app icon.');
+  const header = Buffer.alloc(16);
+  header.write('icns', 0);
+  header.writeUInt32BE(png.length + 16, 4);
+  header.write('ic10', 8);
+  header.writeUInt32BE(png.length + 8, 12);
+  writeFileSync(destination, Buffer.concat([header, png]));
+}
 
 const arch = process.arch;
 if (process.platform !== 'darwin' || !['arm64', 'x64'].includes(arch)) {

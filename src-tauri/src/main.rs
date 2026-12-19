@@ -2,6 +2,7 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use coreader_tauri_preview::{
+    calendar_memos::{CalendarMemo, CalendarMemoRevision, NewCalendarMemo, UpdateCalendarMemo},
     library::{Library, Paper},
     local_inference::{display_directory, LocalInference, OfflineModelSource},
     marks::MarkInput,
@@ -11,6 +12,7 @@ use coreader_tauri_preview::{
     notes::{export_name, write_markdown, Note, NoteInput, Summary},
     parallel::{Edit, Edits, Translation},
     pdfium::{Bounds, Pdfium},
+    reading_activity::{Activity, ActivityDetails, ReadingClock, ReadingTick},
     tasks::TaskManager,
     updates::{app_version, ProgressThrottle, UpdateManager},
 };
@@ -18,12 +20,13 @@ use serde_json::{json, Value};
 use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use tauri::{
     ipc::Response, AppHandle, DragDropEvent, Emitter, Manager, RunEvent, State, WebviewEvent,
-    WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_dialog::DialogExt;
 
 struct Reader {
     library: Library,
+    reading_clock: Mutex<ReadingClock>,
     transition_ready: Option<PathBuf>,
     verify_pdf_startup: bool,
     pdfium: Pdfium,
@@ -158,6 +161,68 @@ async fn reader_offline_model_delete(reader: State<'_, Arc<Reader>>, id: String)
         let active = reader.downloading_model.try_lock().map_err(|_| "离线模型正在操作，请稍候。")?;
         if active.is_some() { return Err("请等待当前模型下载完成或取消下载。".into()); }
         reader.local.delete_model(&id)
+    }).await
+}
+
+#[tauri::command]
+async fn reader_calendar_memos(reader: State<'_, Arc<Reader>>, first: String, end: String) -> Result<Vec<CalendarMemo>, String> {
+    let reader = reader.inner().clone();
+    background(move || reader.library.calendar_memos(&first, &end)).await
+}
+
+#[tauri::command]
+async fn reader_calendar_memo_create(reader: State<'_, Arc<Reader>>, input: NewCalendarMemo) -> Result<CalendarMemo, String> {
+    let reader = reader.inner().clone();
+    background(move || reader.library.create_calendar_memo(input)).await
+}
+
+#[tauri::command]
+async fn reader_calendar_memo_update(reader: State<'_, Arc<Reader>>, input: UpdateCalendarMemo) -> Result<CalendarMemo, String> {
+    let reader = reader.inner().clone();
+    background(move || reader.library.update_calendar_memo(input)).await
+}
+
+#[tauri::command]
+async fn reader_calendar_memo_delete(reader: State<'_, Arc<Reader>>, input: CalendarMemoRevision) -> Result<(), String> {
+    let reader = reader.inner().clone();
+    background(move || reader.library.delete_calendar_memo(input)).await
+}
+
+#[tauri::command]
+async fn reader_activity_tick(
+    window: WebviewWindow, reader: State<'_, Arc<Reader>>, input: ReadingTick,
+) -> Result<bool, String> {
+    let reader = reader.inner().clone();
+    let owner = window.label().to_owned();
+    // The initiating webview tracks document focus. A native blur also closes
+    // its clock, while the window state prevents a hidden/minimized start.
+    let visible = window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
+    background(move || reader.reading_clock.lock().map_err(|_| "阅读计时不可用。".to_owned())?
+        .tick(&reader.library, &owner, visible, input)).await
+}
+
+#[tauri::command]
+async fn reader_activity_days(
+    reader: State<'_, Arc<Reader>>, first: String, last: String,
+) -> Result<Activity, String> {
+    let reader = reader.inner().clone();
+    background(move || reader.library.reading_activity(&first, &last)).await
+}
+
+#[tauri::command]
+async fn reader_activity_details(
+    reader: State<'_, Arc<Reader>>, first: String, last: String,
+) -> Result<ActivityDetails, String> {
+    let reader = reader.inner().clone();
+    background(move || reader.library.reading_activity_details(&first, &last)).await
+}
+
+#[tauri::command]
+async fn reader_paper_library_page(reader: State<'_, Arc<Reader>>, offset: u32) -> Result<Response, String> {
+    let reader = reader.inner().clone();
+    background(move || {
+        let page = reader.library.paper_library_page(offset)?;
+        serde_json::to_vec(&page).map(Response::new).map_err(|_| "无法传输论文列表。".into())
     }).await
 }
 
@@ -805,6 +870,11 @@ fn dispatch_phase1_rust(reader: &Reader, action: &str, data: &Value) -> Option<R
             let refresh = data.get("refresh").and_then(Value::as_bool).unwrap_or(false);
             Some(reader.models.model_connection(provider, refresh))
         }
+        "model-efforts" => {
+            let provider = data.get("provider").and_then(Value::as_str).unwrap_or("");
+            let model = data.get("model").and_then(Value::as_str).unwrap_or("");
+            Some(reader.models.model_efforts(provider, model))
+        }
         "model-connection-update" => {
             let provider = data.get("provider").and_then(Value::as_str).unwrap_or("");
             let input = data.get("input").unwrap_or(&Value::Null);
@@ -1185,6 +1255,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(Reader {
             library,
+            reading_clock: Mutex::new(ReadingClock::default()),
             transition_ready,
             verify_pdf_startup,
             pdfium: Pdfium::default(),
@@ -1223,6 +1294,22 @@ fn main() {
             }
             let window = builder.build()?;
             let target = window.clone();
+            let reader = app.state::<Arc<Reader>>().inner().clone();
+            let owner = window.label().to_owned();
+            window.on_window_event(move |event| {
+                if !matches!(event, WindowEvent::Focused(false) | WindowEvent::Destroyed) {
+                    return;
+                }
+                let reader = reader.clone();
+                let owner = owner.clone();
+                let boundary = std::time::Instant::now();
+                let wall = coreader_tauri_preview::library_ext::now_ms();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Ok(mut clock) = reader.reading_clock.lock() {
+                        let _ = clock.suspend(&reader.library, &owner, boundary, wall);
+                    }
+                });
+            });
             window.on_webview_event(move |event| {
                 if let WebviewEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event {
                     let scale = target.scale_factor().unwrap_or(1.0);
@@ -1237,6 +1324,14 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             reader_library,
+            reader_calendar_memos,
+            reader_calendar_memo_create,
+            reader_calendar_memo_update,
+            reader_calendar_memo_delete,
+            reader_activity_tick,
+            reader_activity_days,
+            reader_activity_details,
+            reader_paper_library_page,
             reader_window_ready,
             reader_open,
             reader_position,

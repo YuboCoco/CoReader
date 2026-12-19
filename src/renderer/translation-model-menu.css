@@ -72,6 +72,8 @@
 }
 
 .elr-translation-model-effort select {
+.elr-translation-model-effort-failed { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.elr-translation-model-effort-failed .elr-btn { padding: 1px 7px; min-height: 0; font-size: 11px; }
   max-width: 68%;
   padding: 3px 5px;
   border: 1px solid var(--dsw-alias-border-l1);

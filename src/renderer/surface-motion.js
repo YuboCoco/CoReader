@@ -41,14 +41,13 @@ function bezierProgress(progress, [x1, y1, x2, y2]) {
   return coordinate((low + high) / 2, y1, y2);
 }
 
-export function scrollWithMotion(container, { top, left }) {
+export function scrollWithMotion(container, { top, left, duration = motionDuration('md') }) {
   scrollMotions.get(container)?.();
   const startLeft = container.scrollLeft;
   const startTop = container.scrollTop;
   const targetLeft = Math.max(0, Math.min(left, container.scrollWidth - container.clientWidth));
   const targetTop = Math.max(0, Math.min(top, container.scrollHeight - container.clientHeight));
   const write = (x, y) => container.scrollTo({ left: x, top: y, behavior: 'instant' });
-  const duration = motionDuration('md');
   if (reduceMotion() || !duration) {
     write(targetLeft, targetTop);
     return;

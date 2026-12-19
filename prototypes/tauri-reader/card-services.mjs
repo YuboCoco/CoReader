@@ -41,7 +41,7 @@ export function createCardServices(api) {
         if (state.progress && last !== update) {
           last = update;
           progress?.(state.progress);
-          if (route === 'agent') for (const listener of listeners) listener({ request: id, ...state.progress });
+          if (route === 'agent') for (const listener of listeners) listener({ ...state.progress, request: id });
         }
         if (state.error) throw new Error(state.error);
         if (state.done) return state.result;

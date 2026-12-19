@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { blockForAnchor, bodyStyleOfLines, chapterRange, embeddedOutline, flattenOutline, headingOutline,
-  captionOfLine, equationNumber, outlineAt, paragraphBlocks, paragraphTermContext, readingLines,
-  translationPageIndex, sourceScrollOffset, termContextWindow, visualCaptionLabel } from '../src/renderer/pdf-reading.mjs';
+  captionOfLine, equationNumber, invalidateTranslationGeometry, outlineAt, paragraphBlocks, paragraphTermContext, readingLines,
+  translationPageIndex, sourceScrollOffset, termContextWindow, translationTargetDecision, visualCaptionLabel } from '../src/renderer/pdf-reading.mjs';
 import { composeMedia, formulaTextInBounds, textOutsideMedia } from '../src/renderer/pdf-layout.mjs';
 import { extractPaperMetadata } from '../src/renderer/pdf-metadata.mjs';
 import { blockAtPoint, bookmarkWithNumber, insertMedia, isDisplayMath, lineInsideMedia, mediaCrop, pdfGraphics, pdfMedia, protectMath, textInsideClips, translationSource } from '../src/renderer/pdf-media.mjs';
@@ -875,4 +875,60 @@ test('translation page follows majority with hysteresis in both directions', () 
   assert.equal(pick(0, 1800), 2);
   assert.equal(pick(2, 2900), 3);
   assert.equal(pick(3, 0), 0);
+});
+
+test('translation sync deduplicates same-paragraph scroll frames but applies boundaries, navigation and reflow', () => {
+  const applied = translationTargetDecision(null, { key: '2:3::0:1:1', top: 1200 });
+  assert.deepEqual(applied, {
+    apply: true, write: true, stale: false, key: '2:3::0:1:1', top: 1200, navigation: null,
+  });
+  const previous = { key: applied.key, top: applied.top, navigation: applied.navigation };
+  assert.deepEqual(translationTargetDecision(previous, { key: '2:3::0:1:1', top: 1200 }), {
+    apply: false, write: false, stale: false, key: '2:3::0:1:1', top: 1200, navigation: null,
+  });
+  // Sub-pixel jitter in the same paragraph does not write again.
+  assert.equal(translationTargetDecision(previous, { key: '2:3::0:1:1', top: 1200.4 }).write, false);
+  // Crossing a page or paragraph boundary writes the new target.
+  assert.equal(translationTargetDecision(previous, { key: '2:4::0:1:1', top: 1410 }).write, true);
+  assert.equal(translationTargetDecision(previous, { key: '3:0::0:1:1', top: 2700 }).write, true);
+  // Unparsed page falls back to the sheet, then data arrival re-applies the row.
+  const pageOnly = { key: '2:::0:0:0', top: 1180 };
+  const ready = { key: '2:3::0:1:1', top: 1200 };
+  assert.equal(translationTargetDecision(pageOnly, ready).write, true);
+  // Explicit navigation re-clicks apply even when top is unchanged.
+  const navigated = { key: '2:3:5:0:1:1', top: 1200, navigation: 5 };
+  assert.equal(translationTargetDecision(previous, navigated).write, true);
+  // A late older navigation callback is ignored.
+  const newer = { key: '2:3:6:0:1:1', top: 1200, navigation: 6 };
+  const stale = translationTargetDecision(newer, navigated);
+  assert.equal(stale.apply, false);
+  assert.equal(stale.write, false);
+  assert.equal(stale.stale, true);
+  // Font or column reflow changes the computed top for the same paragraph.
+  assert.equal(translationTargetDecision(previous, { key: '2:3::0:1:1', top: 1260 }).write, true);
+  // A cleared pending target (active side switch) does not write.
+  assert.deepEqual(translationTargetDecision(previous, null), {
+    apply: false, write: false, stale: false, key: '', top: null, navigation: null,
+  });
+});
+
+test('translation geometry invalidation keeps page-relative rows and drops later page starts', () => {
+  const geometry = {
+    rows: new Map([[1, { bottoms: [100] }], [2, { bottoms: [200] }], [3, { bottoms: [300] }]]),
+    pages: new Map([[0, 0], [1, 500], [2, 1100], [3, 1700]]),
+    extentStale: false,
+  };
+  const result = invalidateTranslationGeometry(geometry, 2);
+  assert.equal(result, geometry);
+  assert.equal(geometry.rows.has(2), false);
+  assert.equal(geometry.rows.has(1), true);
+  assert.equal(geometry.rows.has(3), true);
+  assert.equal(geometry.pages.has(0), true);
+  assert.equal(geometry.pages.has(1), true);
+  assert.equal(geometry.pages.has(2), false);
+  assert.equal(geometry.pages.has(3), false);
+  assert.equal(geometry.extentStale, true);
+  // Width, font size and hidden-paragraph changes reset all cached geometry.
+  assert.equal(invalidateTranslationGeometry(geometry), null);
+  assert.equal(invalidateTranslationGeometry(null, 2), null);
 });

@@ -109,6 +109,18 @@ impl Library {
             CREATE INDEX IF NOT EXISTS parallel_merges_batch ON parallel_merges(paper, batch);
             CREATE TABLE IF NOT EXISTS paper_categories (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent TEXT REFERENCES paper_categories(id) ON DELETE CASCADE, tags TEXT NOT NULL DEFAULT '[]');
             CREATE TABLE IF NOT EXISTS paper_catalog (paper TEXT PRIMARY KEY REFERENCES documents(id), category TEXT REFERENCES paper_categories(id) ON DELETE SET NULL, metadata TEXT NOT NULL DEFAULT '{}');
+            CREATE TABLE IF NOT EXISTS calendar_memos (
+                id TEXT PRIMARY KEY, local_day TEXT NOT NULL, body TEXT NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1, CHECK (done IN (0,1) AND revision > 0));
+            CREATE INDEX IF NOT EXISTS calendar_memos_day ON calendar_memos(local_day,done,created_ms,id);
+            CREATE TABLE IF NOT EXISTS reading_activity (
+                event TEXT PRIMARY KEY, paper TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                local_date TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, millis INTEGER NOT NULL,
+                CHECK (end_ms > start_ms AND millis > 0 AND millis <= end_ms - start_ms));
+            CREATE INDEX IF NOT EXISTS reading_activity_date ON reading_activity(local_date, paper);
+            CREATE INDEX IF NOT EXISTS reading_activity_paper ON reading_activity(paper);
+            CREATE INDEX IF NOT EXISTS reading_activity_end ON reading_activity(end_ms);
             CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, paper TEXT REFERENCES documents(id), paper_title TEXT NOT NULL, page INTEGER, in_global INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, preview TEXT NOT NULL, format_version INTEGER NOT NULL DEFAULT 1, revision INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, updated INTEGER NOT NULL, CHECK (in_global IN (0, 1) AND (paper IS NOT NULL OR in_global = 1)));",
         )
         .map_err(|e| format!("无法初始化数据库结构：{e}"))?;
@@ -193,6 +205,14 @@ impl Library {
     }
 
     pub fn paper_library(&self) -> Result<Value, String> {
+        self.paper_library_slice(-1, 0)
+    }
+
+    pub fn paper_library_page(&self, offset: u32) -> Result<Value, String> {
+        self.paper_library_slice(128, i64::from(offset))
+    }
+
+    fn paper_library_slice(&self, limit: i64, offset: i64) -> Result<Value, String> {
         let db = self.connection()?;
         let mut cat_stmt = db
             .prepare("SELECT id, name, parent FROM paper_categories WHERE tags = '[]' ORDER BY name COLLATE NOCASE, id")
@@ -216,11 +236,11 @@ impl Library {
                 FROM documents d
                 LEFT JOIN paper_catalog c ON c.paper=d.id
                 LEFT JOIN (SELECT paper, COUNT(*) AS total FROM notes WHERE paper IS NOT NULL GROUP BY paper) n ON n.paper=d.id
-                ORDER BY d.touched DESC, d.id",
+                ORDER BY d.touched DESC, d.id LIMIT ?1 OFFSET ?2",
             )
             .map_err(|_| "无法读取论文库。")?;
         let papers: Vec<Value> = paper_stmt
-            .query_map([], |row| {
+            .query_map(params![limit, offset], |row| {
                 let id: String = row.get(0)?;
                 let name: String = row.get(1)?;
                 let page: i64 = row.get(2)?;
@@ -278,11 +298,16 @@ impl Library {
             .collect::<Result<_, _>>()
             .map_err(|_| "标签数据无效。")?;
 
-        Ok(json!({
+        let next = (limit > 0 && papers.len() == limit as usize).then_some(offset + limit);
+        let mut result = json!({
             "categories": categories,
             "papers": papers,
             "tags": tags,
-        }))
+        });
+        if limit > 0 {
+            result["next"] = json!(next);
+        }
+        Ok(result)
     }
 
     pub fn import_file(&self, file_path: &str, category_id: Option<&str>, mark_opened: bool) -> Result<Value, String> {

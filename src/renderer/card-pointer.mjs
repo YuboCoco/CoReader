@@ -116,3 +116,72 @@ export function cardMergeHit(cards, x, y, dragged, ownStack) {
   }
   return null;
 }
+
+// Edge auto-scroll while a floating capsule is dragged back into the side dock.
+// These helpers stay DOM-free: the drag painter supplies the visible rect,
+// pointer coordinates and scroll offsets, and owns the single scroll write.
+export const EDGE_SCROLL_MAX_ZONE = 56;
+export const EDGE_SCROLL_ZONE_RATIO = .2;
+export const EDGE_SCROLL_SPEED = 150;
+export const EDGE_SCROLL_HOLD_MS = 100;
+export const EDGE_SCROLL_MAX_DT_MS = 32;
+
+export function edgeScrollZone(rect) {
+  return Math.min(EDGE_SCROLL_MAX_ZONE, Math.max(0, rect.bottom - rect.top) * EDGE_SCROLL_ZONE_RATIO);
+}
+
+export function edgeScrollSpeed(rect, x, y, scrollTop, maxScroll) {
+  const zone = edgeScrollZone(rect);
+  if (!(zone > 0) || !(maxScroll > 0) || !Number.isFinite(scrollTop) || !Number.isFinite(x) || !Number.isFinite(y)
+    || x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return 0;
+  const fromTop = y - rect.top;
+  const fromBottom = rect.bottom - y;
+  const direction = fromTop <= fromBottom ? -1 : 1;
+  const distance = Math.min(fromTop, fromBottom);
+  const p = Math.max(0, Math.min(1, 1 - distance / zone));
+  if (!(p > 0)) return 0;
+  if (direction < 0 ? scrollTop <= 0 : scrollTop >= maxScroll - .5) return 0;
+  return direction * EDGE_SCROLL_SPEED * p * (2 - p);
+}
+
+export function edgeScrollDelta(speed, dtMs, remainder = 0) {
+  const dt = Math.max(0, Math.min(Number.isFinite(dtMs) ? dtMs : 0, EDGE_SCROLL_MAX_DT_MS));
+  return speed * dt / 1000 + remainder;
+}
+
+export function edgeScrollRemainder(requested, applied) {
+  const rest = requested - applied;
+  if (!Number.isFinite(rest) || Math.abs(rest) < 1e-3) return 0;
+  // The browser rounds or clamps the write. Carry only the sub-pixel part so
+  // a stalled main thread can never accumulate a long catch-up scroll.
+  return Math.max(-1, Math.min(1, rest));
+}
+
+export function createEdgeAutoScroll({ holdMs = EDGE_SCROLL_HOLD_MS } = {}) {
+  let direction = 0;
+  let enteredAt = 0;
+  let lastAt = 0;
+  let remainder = 0;
+  const reset = () => { direction = 0; enteredAt = 0; lastAt = 0; remainder = 0; };
+  return {
+    get direction() { return direction; },
+    frame({ rect, x, y, scrollTop, maxScroll, now }) {
+      const speed = edgeScrollSpeed(rect, x, y, scrollTop, maxScroll);
+      const next = Math.sign(speed);
+      if (!next) { reset(); lastAt = now; return 0; }
+      if (next !== direction) {
+        direction = next;
+        enteredAt = now;
+        lastAt = now;
+        remainder = 0;
+        return 0;
+      }
+      if (now - enteredAt < holdMs) { lastAt = now; return 0; }
+      const delta = edgeScrollDelta(speed, now - lastAt, remainder);
+      lastAt = now;
+      return delta;
+    },
+    settle(requested, applied) { remainder = edgeScrollRemainder(requested, applied); },
+    reset,
+  };
+}

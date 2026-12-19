@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,6 +18,19 @@ import { runHeadlessWindow } from './headless-bridge.mjs';
 if (process.platform !== 'win32') throw new Error('This UI check uses the Windows WebView2 debugger');
 const documentInputs = process.argv.flatMap((arg, index, args) => arg === '--pdf' && args[index + 1] ? [args[index + 1]] : []);
 const profile = await prepareProfile('verify-' + randomUUID(), documentInputs);
+const bingCache = join(profile, 'bing-wallpapers');
+for (const kind of ['thumbs', 'full']) await mkdir(join(bingCache, kind), { recursive: true });
+const bingDay = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10).replaceAll('-', '');
+for (const market of ['zh-CN', 'en-US']) {
+  await writeFile(join(bingCache, 'catalog-' + market + '.json'), JSON.stringify({
+    updatedDay: bingDay,
+    items: [{ date: bingDay, title: 'Local verification image', copyright: '', urlbase: '/fixture' }],
+  }));
+  for (const kind of ['thumbs', 'full']) {
+    await copyFile(join(project, 'assets/reading-patterns/orange-grove.jpg'),
+      join(bingCache, kind, market + '-' + bingDay + '.jpg'));
+  }
+}
 const dbPath = join(profile, 'library.sqlite');
 const worker = join(project, 'crates/coreader-pdf/target/release/coreader-pdf-worker.exe');
 const dll = join(project, 'node_modules/.coreader-pdfium-tools/bin/pdfium.dll');

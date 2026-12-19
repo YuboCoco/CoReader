@@ -43,13 +43,16 @@ fn locate_codebuddy() -> Option<(PathBuf, Option<PathBuf>)> {
     let node = paths.iter().map(|path| path.join("node.exe")).find(|file| file.is_file())?;
     let npm = env::var_os("APPDATA").map(PathBuf::from).filter(|path| path.is_absolute()).map(|path| path.join("npm"));
     npm.iter().chain(&paths).find_map(|prefix| {
-        let root = prefix.join("node_modules/@tencent-ai/codebuddy-code").canonicalize().ok()?;
+        let package = prefix.join("node_modules/@tencent-ai/codebuddy-code");
+        let root = package.canonicalize().ok()?;
         let manifest: Value = serde_json::from_slice(&fs::read(root.join("package.json")).ok()?).ok()?;
         if manifest["name"].as_str()? != "@tencent-ai/codebuddy-code" { return None; }
         let entry = Path::new(manifest["bin"]["codebuddy"].as_str()?);
         if entry.is_absolute() { return None; }
-        let script = root.join(entry).canonicalize().ok()?;
-        (script.starts_with(&root) && script.is_file()).then(|| (node.clone(), Some(script)))
+        let script = package.join(entry);
+        let verified = script.canonicalize().ok()?;
+        // Node's main-module resolver expects a normal drive path on Windows.
+        (verified.starts_with(&root) && verified.is_file()).then(|| (node.clone(), Some(script)))
     })
 }
 
@@ -78,7 +81,7 @@ fn command(work: &Path) -> Result<Command, String> {
     Ok(cmd)
 }
 
-struct Cli(Child);
+pub(super) struct Cli(Child);
 impl Drop for Cli {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -86,7 +89,7 @@ impl Drop for Cli {
     }
 }
 
-fn spawn(cmd: &mut Command) -> Result<Cli, String> {
+pub(super) fn spawn(cmd: &mut Command) -> Result<Cli, String> {
     cmd.spawn().map(Cli).map_err(|_| "无法启动 CodeBuddy CLI。请检查官方 CLI 的安装。".into())
 }
 
@@ -142,6 +145,66 @@ fn options(value: &Value) -> impl Iterator<Item = &Value> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct EffortProbe {
+    pub(super) status: &'static str,
+    pub(super) efforts: Vec<String>,
+    pub(super) default_effort: Option<String>,
+    pub(super) toggle_only: bool,
+}
+
+fn effort_toggle_like(value: &str, label: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    let label = label.trim().to_ascii_lowercase();
+    value == "enabled" || value == "on" || value == "off"
+        || label == "on" || label == "off" || label.starts_with("on (") || label.starts_with("off (")
+}
+
+fn parse_effort_option(effort: &Value) -> EffortProbe {
+    let allowed = super::effort_ids("workbuddy");
+    let mut valid = HashSet::new();
+    let mut toggle_only = false;
+    let mut unrecognized = false;
+    for option in options(effort) {
+        if option["disabled"] == true || option["hidden"] == true { continue; }
+        let raw = str_at(option, &["value", "id"]).unwrap_or_default();
+        let label = str_at(option, &["name", "label", "displayName"]).unwrap_or_default();
+        if raw.is_empty() { continue; }
+        if raw.eq_ignore_ascii_case("default") { continue; }
+        if effort_toggle_like(&raw, &label) { toggle_only = true; continue; }
+        if allowed.contains(&raw.as_str()) {
+            valid.insert(raw);
+        } else {
+            unrecognized = true;
+        }
+    }
+    let efforts: Vec<String> = allowed.iter().filter(|level| valid.contains(**level))
+        .map(|level| (*level).to_string()).collect();
+    if !efforts.is_empty() {
+        let current = effort["currentValue"].as_str()
+            .filter(|value| efforts.iter().any(|level| level == value)).map(str::to_string);
+        return EffortProbe { status: "ok", efforts, default_effort: current, toggle_only: false };
+    }
+    if unrecognized {
+        return EffortProbe { status: "unrecognized", efforts: Vec::new(), default_effort: None, toggle_only };
+    }
+    EffortProbe { status: "none", efforts: Vec::new(), default_effort: None, toggle_only }
+}
+
+fn extract_probe(model: &str, result: &Value) -> Result<EffortProbe, String> {
+    let configs = || result["configOptions"].as_array().into_iter().flatten();
+    let selected = configs().find(|item| item["category"] == "model" || item["id"] == "model")
+        .and_then(|item| item["currentValue"].as_str())
+        .or_else(|| result["models"]["currentModelId"].as_str());
+    if selected != Some(model) {
+        return Err(format!("CodeBuddy CLI 未选中目标模型（请求 {}，实际 {}）。", model, selected.unwrap_or("未知")));
+    }
+    match configs().find(|item| item["category"] == "thought_level" || item["id"] == "effort") {
+        Some(effort) => Ok(parse_effort_option(effort)),
+        None => Ok(EffortProbe { status: "none", efforts: Vec::new(), default_effort: None, toggle_only: false }),
+    }
+}
+
 fn parse_directory(result: &Value) -> Directory {
     let configs = || result["configOptions"].as_array().into_iter().flatten();
     let picker = configs().find(|item| item["category"] == "model" || item["id"] == "model");
@@ -166,12 +229,11 @@ fn parse_directory(result: &Value) -> Directory {
         let is_default = Some(id.as_str()) == current;
         let mut model = json!({"id": id, "label": label, "isDefault": is_default});
         if let Some(effort) = effort.filter(|_| is_default) {
-            let levels: Vec<_> = options(effort).filter(|option| option["disabled"] != true)
-                .filter_map(|option| option["value"].as_str()).collect();
-            model["efforts"] = json!(levels);
-            if let Some(default) = effort["currentValue"].as_str().filter(|level| levels.contains(level)) {
-                model["defaultEffort"] = json!(default);
-            }
+            let parsed = parse_effort_option(effort);
+            model["efforts"] = json!(parsed.efforts);
+            if let Some(default) = parsed.default_effort { model["defaultEffort"] = json!(default); }
+            if parsed.status == "unrecognized" { model["unrecognizedEfforts"] = json!(true); }
+            if parsed.toggle_only { model["toggleOnly"] = json!(true); }
         }
         Some(model)
     }).take(1000).collect();
@@ -186,9 +248,11 @@ fn auth_required(detail: &str) -> bool {
         .iter().any(|marker| detail.contains(marker))
 }
 
-pub(super) fn discover(work: &Path) -> Result<Directory, String> {
+fn acp_session(work: &Path, model: Option<&str>) -> Result<Value, String> {
     let mut cmd = command(work)?;
-    let mut cli = spawn(cmd.args(["--acp", "--no-session-persistence"]).args(SAFE_OPTIONS).stderr(Stdio::null()))?;
+    cmd.args(["--acp", "--no-session-persistence"]);
+    if let Some(id) = model { cmd.arg(format!("--model={id}")); }
+    let mut cli = spawn(cmd.args(SAFE_OPTIONS).stderr(Stdio::null()))?;
     let output = frames(cli.0.stdout.take().unwrap(), 2 * 1024 * 1024);
     let mut input = cli.0.stdin.take().unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -208,14 +272,23 @@ pub(super) fn discover(work: &Path) -> Result<Directory, String> {
             }
             let result = &response["result"];
             if id == 1 && result["protocolVersion"] == 1 { break; }
-            if id == 2 && result["sessionId"].is_string() {
-                let directory = parse_directory(result);
-                if !directory.models.is_empty() { return Ok(directory); }
-            }
+            if id == 2 && result["sessionId"].is_string() { return Ok(result.clone()); }
             return Err(NO_DIRECTORY.into());
         }
     }
     Err(NO_DIRECTORY.into())
+}
+
+pub(super) fn discover(work: &Path) -> Result<Directory, String> {
+    let result = acp_session(work, None)?;
+    let directory = parse_directory(&result);
+    if directory.models.is_empty() { return Err(NO_DIRECTORY.into()); }
+    Ok(directory)
+}
+
+pub(super) fn probe_efforts(work: &Path, model: &str) -> Result<EffortProbe, String> {
+    let result = acp_session(work, Some(model))?;
+    extract_probe(model, &result)
 }
 
 fn input_message(user: &Value, image: Option<&str>) -> Result<Value, String> {
@@ -230,7 +303,18 @@ fn input_message(user: &Value, image: Option<&str>) -> Result<Value, String> {
     Ok(json!({"type": "user", "message": {"role": "user", "content": content}}))
 }
 
-pub(super) fn complete(work: &Path, sel: &ModelSelection, system: &str, user: &Value, image: Option<&str>, cancel: Option<&AtomicBool>) -> Result<CompletionResult, String> {
+fn selection_args(sel: &ModelSelection) -> Vec<String> {
+    let mut args = Vec::new();
+    if sel.model != "default" { args.push(format!("--model={}", sel.model)); }
+    if !sel.effort.is_empty() && sel.effort != "default" && super::effort_ids("workbuddy").contains(&sel.effort.as_str()) {
+        args.push(format!("--effort={}", sel.effort));
+    }
+    args
+}
+
+pub(super) fn complete(work: &Path, sel: &ModelSelection, system: &str, user: &Value, image: Option<&str>, cancel: Option<&AtomicBool>,
+    spawn_checked: impl FnOnce(&mut Command) -> Result<Cli, String>,
+) -> Result<CompletionResult, String> {
     let deadline = Instant::now() + Duration::from_secs(300);
     let timeout = "CodeBuddy 生成超时。";
     check(deadline, cancel, timeout)?;
@@ -238,9 +322,8 @@ pub(super) fn complete(work: &Path, sel: &ModelSelection, system: &str, user: &V
     let mut cmd = command(work)?;
     cmd.args(["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--no-session-persistence", "--max-turns", "1"]).args(SAFE_OPTIONS).args(["--system-prompt", system]);
-    if sel.model != "default" { cmd.arg(format!("--model={}", sel.model)); }
-    if !sel.effort.is_empty() && sel.effort != "default" { cmd.arg(format!("--effort={}", sel.effort)); }
-    let mut cli = spawn(&mut cmd)?;
+    cmd.args(selection_args(sel));
+    let mut cli = spawn_checked(&mut cmd)?;
     let output = frames(cli.0.stdout.take().unwrap(), 12 * 1024 * 1024);
     let mut stdin = cli.0.stdin.take().unwrap();
     thread::spawn(move || { let _ = writeln!(stdin, "{payload}"); });
@@ -330,6 +413,122 @@ mod tests {
         assert_eq!(connection["models"][0]["id"], "hy");
         drop(center);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn probe_result(_model: &str, selected: &str, effort: Value) -> Value {
+        json!({
+            "configOptions": [
+                {"category": "model", "currentValue": selected, "options": [{"value": selected}]},
+                effort,
+            ]
+        })
+    }
+
+    #[test]
+    fn per_model_probes_parse_table_models_without_copying_default_efforts() {
+        let table = [
+            ("deepseek-v4.1-flash", vec!["low", "high", "max"], "high"),
+            ("glm-5.4", vec!["low", "high", "max"], "high"),
+            ("kimi-k3.1-pro", vec!["low", "high", "max"], "high"),
+            ("deepseek-v4-pro", vec!["minimal", "low", "medium", "high", "xhigh", "max"], "high"),
+        ];
+        for (model, levels, current) in table {
+            let values: Vec<Value> = levels.iter().map(|level| json!({"value": level})).collect();
+            let result = probe_result(model, model, json!({"category": "thought_level", "currentValue": current, "options": values}));
+            let probe = extract_probe(model, &result).unwrap();
+            assert_eq!(probe.status, "ok");
+            assert_eq!(probe.efforts, levels.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+            assert_eq!(probe.default_effort.as_deref(), Some(current));
+        }
+        let hy = probe_result("hy4std", "hy4std", json!({"id": "effort", "currentValue": "high", "options": [
+            {"value": "high"}, {"value": "enabled", "name": "On (default)"}, {"value": "max", "disabled": true},
+            {"value": "low", "hidden": true}, {"value": "high"}, {"value": ""}, {"value": "default"},
+        ]}));
+        let parsed = extract_probe("hy4std", &hy).unwrap();
+        assert_eq!(parsed.efforts, vec!["high"]);
+        assert_eq!(parsed.default_effort.as_deref(), Some("high"));
+        assert!(!parsed.toggle_only);
+
+        let grouped = probe_result("deepseek-v4-pro", "deepseek-v4-pro", json!({"category": "thought_level", "options": [
+            {"label": "group", "options": [{"value": "max"}, {"value": "minimal"}, {"value": "xhigh"}, {"value": "high"}, {"value": "medium"}, {"value": "low"}]}
+        ]}));
+        assert_eq!(extract_probe("deepseek-v4-pro", &grouped).unwrap().efforts,
+            vec!["minimal", "low", "medium", "high", "xhigh", "max"]);
+        assert!(extract_probe("glm-5.4", &grouped).unwrap_err().contains("未选中目标模型"));
+    }
+
+    #[test]
+    fn per_model_probes_classify_toggle_only_empty_and_unrecognized() {
+        let toggle = probe_result("toggle-model", "toggle-model", json!({"category": "thought_level", "currentValue": "enabled", "options": [
+            {"value": "enabled", "name": "On (default)"},
+        ]}));
+        let parsed = extract_probe("toggle-model", &toggle).unwrap();
+        assert_eq!((parsed.status, parsed.efforts.len(), parsed.toggle_only), ("none", 0, true));
+
+        let empty = probe_result("empty-model", "empty-model", json!({"id": "effort", "options": []}));
+        let parsed = extract_probe("empty-model", &empty).unwrap();
+        assert_eq!((parsed.status, parsed.efforts.len(), parsed.toggle_only), ("none", 0, false));
+
+        let missing = json!({"configOptions": [{"category": "model", "currentValue": "plain"}]});
+        assert_eq!(extract_probe("plain", &missing).unwrap().status, "none");
+
+        let unknown = probe_result("vendor-model", "vendor-model", json!({"category": "thought_level", "options": [
+            {"value": "ultra-plus"}, {"value": "vendor-custom"},
+        ]}));
+        let parsed = extract_probe("vendor-model", &unknown).unwrap();
+        assert_eq!((parsed.status, parsed.efforts.len()), ("unrecognized", 0));
+    }
+
+    #[test]
+    fn acp_wait_times_out_and_rejects_bad_selected_model() {
+        let (_tx, rx) = mpsc::sync_channel::<Result<Option<Value>, String>>(1);
+        let deadline = Instant::now() + Duration::from_millis(60);
+        assert_eq!(frame(&rx, deadline, None, "读取超时。").unwrap_err(), "读取超时。");
+        let mismatch = probe_result("glm-5.4", "deepseek-v4-pro", json!({"id": "effort", "options": [{"value": "high"}]}));
+        assert!(extract_probe("glm-5.4", &mismatch).is_err());
+    }
+
+    #[test]
+    fn selection_args_send_low_and_xhigh_and_skip_default_or_enabled() {
+        let selection = |model: &str, effort: &str| ModelSelection {
+            effort_generation: None,
+            provider: "workbuddy".into(), endpoint: String::new(), model: model.into(), label: String::new(),
+            effort: effort.into(), context_window: 16384, images: "auto".into(),
+        };
+        assert_eq!(selection_args(&selection("glm-5.4", "low")), vec!["--model=glm-5.4", "--effort=low"]);
+        assert_eq!(selection_args(&selection("deepseek-v4-pro", "xhigh")), vec!["--model=deepseek-v4-pro", "--effort=xhigh"]);
+        assert_eq!(selection_args(&selection("default", "default")), Vec::<String>::new());
+        assert_eq!(selection_args(&selection("hy4std", "enabled")), vec!["--model=hy4std"]);
+        assert_eq!(selection_args(&selection("hy4std", "high")), vec!["--model=hy4std", "--effort=high"]);
+    }
+
+    #[test]
+    fn simulated_cli_captures_low_and_xhigh_and_rejects_default_or_enabled() {
+        let script = "console.log(JSON.stringify(process.argv.slice(1)))";
+        let capture = |model: &str, effort: &str| -> Result<Vec<String>, String> {
+            let sel = ModelSelection {
+                effort_generation: None,
+                provider: "workbuddy".into(), endpoint: String::new(), model: model.into(), label: String::new(),
+                effort: effort.into(), context_window: 16384, images: "auto".into(),
+            };
+            let output = std::process::Command::new("node").args(["-e", script, "--"])
+                .args(selection_args(&sel)).output().map_err(|error| error.to_string())?;
+            serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())
+        };
+        let low = capture("glm-5.4", "low").expect("node is available for the simulated CLI");
+        assert!(low.contains(&"--model=glm-5.4".to_string()));
+        assert!(low.contains(&"--effort=low".to_string()));
+        let xhigh = capture("deepseek-v4-pro", "xhigh").expect("node is available for the simulated CLI");
+        assert!(xhigh.contains(&"--model=deepseek-v4-pro".to_string()));
+        assert!(xhigh.contains(&"--effort=xhigh".to_string()));
+        let default = capture("default", "default").expect("node is available for the simulated CLI");
+        let enabled = capture("hy4std", "enabled").expect("node is available for the simulated CLI");
+        for args in [&low, &xhigh, &default, &enabled] {
+            assert!(!args.contains(&"--effort=default".to_string()));
+            assert!(!args.contains(&"--effort=enabled".to_string()));
+        }
+        assert!(default.is_empty());
+        assert_eq!(enabled, vec!["--model=hy4std"]);
     }
 
     #[test]

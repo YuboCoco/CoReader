@@ -27,7 +27,7 @@ export function signalMessage(signal, failure) {
 
 /**
  * Shared model-center, OAuth, CLI connection, usage, and credential service
- * used by both Electron main and the Tauri Node task service.
+ * used by the Tauri Node task service.
  */
 export function createModelCenterService({
   library,

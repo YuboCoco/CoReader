@@ -24,25 +24,45 @@ function createCardEdgeLens(card) {
     return { element, lens: createGlassLens(element, .12, { rimSize: 14, edge: side }) };
   });
   card.append(...edges.map(({ element }) => element));
-  const canShow = () => !card.matches(cardWithoutEdgeLens) && !card.querySelector('.elr-clock-card.is-chrome-hidden');
+  const canShow = () => card.isConnected && !card.matches(cardWithoutEdgeLens)
+    && !card.querySelector('.elr-clock-card.is-chrome-hidden');
+  const hasFilter = ({ element }) => element.style.getPropertyValue('--elr-liquid-lens') !== '';
   let preparing = false;
+  let disposed = false;
   let size;
+  let requestedSize;
+  const markReady = (ready) => card.toggleAttribute('data-elr-card-edge-ready', ready);
+
+  function prepare() {
+    if (disposed || preparing || !requestedSize || !canShow()) return;
+    if (size === requestedSize && edges.every(hasFilter)) {
+      markReady(true);
+      return;
+    }
+    const preparingSize = requestedSize;
+    preparing = true;
+    for (const edge of edges) if (!hasFilter(edge)) edge.lens.clear();
+    void Promise.all(edges.map(({ lens }) => lens.update(true))).finally(() => {
+      preparing = false;
+      if (disposed || !card.isConnected) return;
+      const ready = canShow() && requestedSize === preparingSize && edges.every(hasFilter);
+      size = ready ? preparingSize : undefined;
+      markReady(ready);
+      if (requestedSize !== preparingSize) prepare();
+    });
+  }
+
   return {
     update(rect) {
       const orientation = card.hasAttribute('data-elr-docked-card') && card.closest('.elr-body.dock-bottom');
-      const nextSize = [Math.round(rect.width), Math.round(rect.height), Boolean(orientation)].join('/');
-      if (preparing || !canShow() || nextSize === size) return;
-      preparing = true;
-      void Promise.all(edges.map(({ lens }) => lens.update(true))).finally(() => {
-        preparing = false;
-        if (!edges[0].element.isConnected) return;
-        const ready = canShow() && edges.every(({ element }) => element.style.getPropertyValue('--elr-liquid-lens'));
-        size = ready ? nextSize : undefined;
-        card.toggleAttribute('data-elr-card-edge-ready', ready);
-      });
+      requestedSize = rect.width && rect.height && canShow()
+        ? [Math.round(rect.width), Math.round(rect.height), Boolean(orientation)].join('/') : undefined;
+      if (!requestedSize) markReady(false);
+      prepare();
     },
     clear() {
-      card.removeAttribute('data-elr-card-edge-ready');
+      disposed = true;
+      markReady(false);
       for (const { element, lens } of edges) {
         lens.clear();
         element.remove();
@@ -56,7 +76,7 @@ const materialProperties = ['density', 'brightness', 'saturation', 'protection']
 const sceneSelector = '.elr-view, .elr-reading-space, .elr-pdf-container, .elr-pdf-wrap, .pl-home, .pdfViewer .page';
 const inkKey = 'coreader:liquid-glass-ink';
 const paperSelector = '.pdfViewer .page[data-page-number]';
-const originalPdfSelector = '.elr-reading-space[data-reading-mode="pdf"] .elr-pdf-container';
+const originalPdfSelector = '.elr-reading-space:is([data-reading-mode="pdf"], [data-reading-mode="compare"]) .elr-pdf-container, .elr-parallel-scroll';
 const originalPdfChromeSelector = '.elr-reading-space[data-reading-mode="pdf"] :is(.elr-reader-capsule, .elr-reading-round, .elr-find)';
 const glassSampleGrid = Array.from({ length: 15 }, (_, index) => index);
 // In the fixed PDF controls, use a staggered grid across the same backdrop.
@@ -446,7 +466,8 @@ export function installLiquidGlass(readSettings, subscribe) {
     const [name, split] = Object.entries(surfaces).find(([selector]) => surface.matches(selector));
     const key = name.split(', ').find((selector) => surface.matches(selector));
     const state = { key, lens: split && lensSupported ? createGlassLens(surface, split) : null,
-      edgeLens: lensSupported && surface.matches(cardSelector + ', .elr-pdf-outline') ? createCardEdgeLens(surface) : null };
+      edgeLens: lensSupported && surface.matches('.elr-sec[data-elr-docked-card], .elr-pdf-outline')
+        ? createCardEdgeLens(surface) : null };
     active.set(surface, state);
     resize.observe(surface);
     return state;

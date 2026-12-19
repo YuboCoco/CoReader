@@ -4,14 +4,16 @@ import { createVisualQueue } from './visual-queue.mjs';
 import React from 'react';
 import { isDarkUiTone, isSceneTone, UI_TONES, uiToneClass, uiToneName, validUiTone } from './ui-themes.mjs';
 import { UiToneSelect } from './ui-tone-select.jsx';
-import { leadingLatex, renderFigureMarkdown, renderFormulaHeader, renderInline, renderMarkdown } from './reader-markdown.mjs';
+import { leadingLatex, renderFigureMarkdown, renderFormulaHeader, renderInline, renderMarkdown, renderReportMarkdown } from './reader-markdown.mjs';
+import { SummaryReport } from './summary-report.jsx';
+import { useWideReaderCard } from './reader-card-width.mjs';
 import { createPortal, flushSync } from 'react-dom';
 import { NotesPanel } from './notes-panel.jsx';
 import { CardPreview } from './card-preview.jsx';
 import { CARD_CAPSULE_WIDTH, CARD_CAPSULE_HEIGHT, CARD_HOLD_DELAY, CARD_MERGE_DELAY, detachCardGroup, isOverBottomDock, mergeCardGroups, normalizeDockRows, placeInDock, normalizeCardGroups,
   planDockedSplit, planFloatingSplit, trackDockPair } from './card-workspace.mjs';
 import './card-workspace.css';
-import { cardMergeHit, rectContains } from './card-pointer.mjs';
+import { cardMergeHit, createEdgeAutoScroll, rectContains } from './card-pointer.mjs';
 import { ANALYSIS_CARD_KEYS, CARD_KEYS, CARD_LAYOUT_FIELDS, CARD_OPEN_FIELDS } from './card-registry.mjs';
 import { CardFrame } from './card-frame.jsx';
 import { getBingWallpaperState, isBingFavorited, subscribeBingWallpaper, toggleBingFavorite } from './bing-wallpaper.mjs';
@@ -67,6 +69,7 @@ import { installNotePreview } from './note-preview.mjs';
 import './card-beam.css';
 import { FigurePicker } from './figure-picker.jsx';
 import { LayoutIcon } from './layout-icons.jsx';
+import { FORMAL_DOCK_SELECTORS, handleDockWheel } from '../../prototypes/tauri-reader/dock-wheel.mjs';
 import { animateCompareSource, compareTiming, animateComparePane, animateSelectionSurface, comparePaneCopy,
   motionDuration, motionEasing, motionTiming, reduceMotion, scrollWithMotion } from './surface-motion.js';
 import { OriginalPdfMediaAction, PdfOutline, PdfSplitHandle, PdfTranslations,
@@ -74,6 +77,7 @@ import { OriginalPdfMediaAction, PdfOutline, PdfSplitHandle, PdfTranslations,
 import { blockForAnchor, equationNumber, paragraphBlocks, paragraphTermContext, readingLines, termContextWindow,
   visualCaptionLabel, visualCaptionPattern as FIGURE_LABEL_RE } from './pdf-reading.mjs';
 import { blockAtPoint, mediaCrop, viewportBounds } from './pdf-media.mjs';
+import { findPreview, setScrollMarkers } from './scroll-area.mjs';
 import { readPdfPageText, referenceReadingOrder } from './pdf-page-text.mjs';
 import { TermsPanel } from './terms-panel.jsx';
 import { generationTime } from './generation-time.mjs';
@@ -81,9 +85,10 @@ import { cachePdfSelectionPage, captureCachedSelectionAnchors, captureHighlightA
   highlightAnchors, highlightSurface, markAnchorGroups, markFrame, mergeSelectionLineRects, normalizedRect,
   overlapsPdfRect, pdfMarkKind as markKind, UNDERLINE_COLOR } from './pdf-mark-geometry.mjs';
 import { readingAgentLimits } from '../reading-agent.mjs';
-import { availableEfforts, effortLabels, localTranslationModels } from '../model-capabilities.mjs';
+import { resolveEffort, effortLabels, localTranslationModels } from '../model-capabilities.mjs';
 import { useOfflineModels } from './offline-models.js';
-import { floatingViewport, watchFloatingSurface } from './floating-surface.js';
+import { effectiveEffortEntry, modelEffortsStore, prepareModelRequest } from './model-efforts.mjs';
+import { floatingCardViewport, floatingViewport, watchFloatingSurface } from './floating-surface.js';
 import { StableLabel } from './stable-label.jsx';
 
 const h = React.createElement;
@@ -180,6 +185,7 @@ const RECENT_MAX = 8;
 const RECENT_TEXT_CAP = 60000;
 const STORE_PREFIX = 'elr.';
 const MODEL_KEY = 'model';
+const AGENT_EFFORT_KEY = 'agent-model-efforts';
 // (v12) Set when the user actually picks a model in the dropdown. Auto-filled
 // defaults must not count as an explicit choice, otherwise a slow profile
 // default would keep breaking full-text translation.
@@ -1000,6 +1006,7 @@ const CSS = [
   '.elr-side-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 9px; padding: 0 10px 10px; overflow: auto; overscroll-behavior: contain; }',
   '.elr-side-body { scrollbar-width: thin; scrollbar-color: transparent transparent; }',
   '.elr-side-body.elr-scrolling { scrollbar-color: var(--dsw-alias-label-secondary) transparent; }',
+  '.elr-side-body [data-elr-docked-card] :is(.elr-selection-content, .elr-out, .elr-sel-text, .elr-sel-edit, .elr-agent-feed, .elr-agent-quotes, .elr-recent-list, .elr-marks-list, .elr-detail-content, .elr-notes-list, .elr-notes-content, .elr-ambient-grid, .elr-ambient-presets, .elr-terms-rail, .elr-terms-text, .elr-terms-empty, .elr-analysis-card-body) { overscroll-behavior-y: contain; }',
   // A fixed-width track with a grip that grows along the track.
   '.elr-divider { box-sizing: border-box; flex: 0 0 ' + PANE_DIVIDER_SIZE + 'px; position: relative; display: grid; place-items: center; cursor: col-resize; touch-action: none; user-select: none; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 78%, transparent); border-inline: 1px solid var(--dsw-alias-border-l1); transition: background var(--duration-feedback) var(--ease-out), border-color var(--duration-feedback) var(--ease-out); }',
   '.elr-divider::before { content: ""; position: absolute; inset: 0 -5px; }',
@@ -1796,8 +1803,7 @@ const CSS = [
   '.elr-ambient-source .elr-btn { padding: 3px 8px; font-size: 11.5px; flex: 0 0 auto; }',
   '.elr-ambient-search { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 3px 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); }',
   '.elr-ambient-search input { flex: 1 1 auto; min-width: 0; border: 0; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; outline: none; }',
-  '.elr-ambient-cats { flex: 0 0 auto; display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: none; }',
-  '.elr-ambient-cats::-webkit-scrollbar { display: none; }',
+  '.elr-ambient-cats { flex: 0 0 auto; display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px; }',
   '.elr-ambient-cat { flex: 0 0 auto; padding: 3px 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 999px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; cursor: pointer; white-space: nowrap; }',
   '.elr-ambient-cat[aria-pressed="true"] { border-color: var(--dsw-alias-brand-primary); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-brand-primary); font-weight: 600; }',
   '.elr-ambient-grid { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 6px; align-content: start; padding-right: 2px; }',
@@ -2141,7 +2147,7 @@ function appendMarkActionIcon(button, icon) {
 function readerIcon(name, size = 20, flip = false) {
   const Glyph = readerIcons[name];
   if (Glyph) return h(Glyph, { size, trigger: 'none', style: {
-    '--kd-b': 'color-mix(in srgb, currentColor 40%, transparent)',
+    '--kd-b': 'var(--elr-icon-secondary, color-mix(in srgb, currentColor 40%, transparent))',
     transform: (name === 'dockRight' ? !flip : flip) ? 'scaleX(-1)' : undefined,
   } });
   return h('svg', { width: size, height: size, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5,
@@ -2401,6 +2407,10 @@ const RESIZE_EDGES = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
 
 function popupViewport() {
   return floatingViewport();
+}
+
+function cardViewport() {
+  return floatingCardViewport();
 }
 
 function displayCardHeightLimit() {
@@ -4529,7 +4539,7 @@ function Reader(props) {
   // reopening a card keeps its position instead of appending it.
   const [cards] = useShared('cards');
   const [floatingCards, setFloatingCards] = useShared('floatingCards');
-  const [floatingBounds, setFloatingBounds] = React.useState(popupViewport);
+  const [floatingBounds, setFloatingBounds] = React.useState(cardViewport);
   const [frontCard, setFrontCard] = React.useState(null);
   const ownsCardWindows = React.useSyncExternalStore(subscribeCardWindowHost, readCardWindowHost) === floatingHost;
   const focusCardHandleRef = React.useRef(null);
@@ -4614,7 +4624,18 @@ function Reader(props) {
   // whole-document translation asks the Host for a fast model.
   const openModelSettings = props.onModelSettings;
   const activeCatalog = catalog?.revision === props.modelRevision ? catalog : null;
+  const effortsStore = modelEffortsStore(typeof window !== 'undefined' ? window.reader : null);
+  const effortsVersion = React.useSyncExternalStore(effortsStore.subscribe, effortsStore.getVersion);
+  const withEfforts = (provider, entry) => entry && provider === 'workbuddy'
+    ? effectiveEffortEntry(effortsStore.entryOf(provider, entry.id, entry), effortsStore.stateOf(provider, entry.id))
+    : entry;
   const [popupModel, setPopupModel] = React.useState(null);
+  const popupEfforts = React.useRef(new Map());
+  const changePopupModel = (route) => {
+    if (route?.provider !== 'workbuddy') { setPopupModel(route); return; }
+    if (Object.hasOwn(route, 'reasoningEffort')) popupEfforts.current.set(route.model, route.reasoningEffort);
+    setPopupModel({ ...route, reasoningEffort: popupEfforts.current.get(route.model) || '' });
+  };
   const [selectionCopied, setSelectionCopied] = React.useState(false);
   React.useEffect(() => {
     if (!selectionCopied) return;
@@ -4628,19 +4649,15 @@ function Reader(props) {
   const [parallelConfig, setParallelConfig] = React.useState(null);
   const [parallelModelSaving, setParallelModelSaving] = React.useState(false);
   const savingParallelModel = React.useRef(false);
+  const parallelEfforts = React.useRef(new Map());
   const popupModelProviders = [
     ...(installedOffline.length ? [{ id: 'local', name: t('popup.offlineModels'), models: installedOffline }] : []),
     ...(activeCatalog?.providers || []),
   ];
-  const popupModelEntry = popupModelProviders.find((item) => item.id === popupModel?.provider)?.models
-    .find((item) => item.id === popupModel?.model);
-  const selectedEntry = activeCatalog?.providers.find((item) => item.id === selProvider)?.models.find((item) => item.id === selModel);
-  const efforts = React.useMemo(() => {
-    const available = availableEfforts(selProvider, selModel, selectedEntry);
-    return { provider: selProvider, model: selModel, source: available.source,
-      efforts: available.ids.map((id) => ({ id, name: effortLabels[id] })),
-      defaultId: available.defaultId, defaultEffort: effortLabels[available.defaultId] || '' };
-  }, [selProvider, selModel, selectedEntry]);
+  const popupModelEntry = withEfforts(popupModel?.provider, popupModelProviders.find((item) => item.id === popupModel?.provider)?.models
+    .find((item) => item.id === popupModel?.model));
+  const selectedEntry = withEfforts(selProvider, activeCatalog?.providers.find((item) => item.id === selProvider)?.models.find((item) => item.id === selModel));
+  const selectedEffort = resolveEffort(selProvider, selModel, selectedEntry, selEffort);
   const [recent, setRecent] = React.useState(() => {
     const saved = readStore(RECENT_KEY, []);
     const list = Array.isArray(saved) ? saved : [];
@@ -4663,6 +4680,7 @@ function Reader(props) {
   const [recentOpen] = useShared('recentOpen');
   const [marksOpen] = useShared('marksOpen');
   const [glassEnabled] = useShared('glassEnabled');
+  const [bingMarket] = useShared('bingWallpaperMarket');
   const [notesOpen] = useShared('notesOpen');
   const [analysisOpen, setAnalysisOpen] = useShared('analysisOpen');
   // (v27) Whether the card manager popover is showing. Purely local: it is a
@@ -4715,6 +4733,7 @@ function Reader(props) {
   const [pdfError, setPdfError] = React.useState('');
   const [previewMode, setPreviewMode] = React.useState('pdfjs');
   const [nativeUrl, setNativeUrl] = React.useState('');
+  const [loadedNativeUrl, setLoadedNativeUrl] = React.useState('');
   const [popup, setPopup] = React.useState(null);
   const [selectionTools, setSelectionTools] = React.useState(null);
   const selectionToolsElRef = React.useRef(null);
@@ -5453,18 +5472,36 @@ function Reader(props) {
         const savedEffort = p === saved.provider && m === saved.model ? saved.reasoningEffort : undefined;
         const e = String(savedEffort ?? (p === current.provider && m === current.model ? current.reasoningEffort : '') ?? '').trim();
         setSelEffort(e);
-        if (p && m) writeStore(MODEL_KEY, { provider: p, model: m, reasoningEffort: e });
       })
       .catch(() => {});
     return () => { alive = false; };
   }, [props.modelRevision]);
 
+  // Per-model workbuddy capabilities are discovered on demand. Refresh only
+  // providers/capabilities here; selection and saved effort stay untouched.
+  React.useEffect(() => {
+    if (!effortsVersion) return undefined;
+    let alive = true;
+    fetchReader(BASE + '/models', { credentials: 'same-origin' })
+      .then((r) => r.json())
+      .then((data) => {
+        if (!alive || !data || !data.ok) return;
+        setCatalog((previous) => {
+          if (!previous) return previous;
+          if (JSON.stringify(previous.providers) === JSON.stringify(data.providers)) return previous;
+          return { ...data, revision: props.modelRevision };
+        });
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [effortsVersion, props.modelRevision]);
+
   const modelBody = () => {
     const body = { paper: readShared().paperId };
-    if (selectedEntry) {
+    if (selectedEntry || (selProvider === 'workbuddy' && selModel)) {
       body.provider = selProvider;
       body.model = selModel;
-      body.reasoningEffort = selEffort;
+      body.reasoningEffort = selProvider === 'workbuddy' ? selEffort : selectedEffort.send ? selectedEffort.id : '';
     }
     return body;
   };
@@ -5479,31 +5516,66 @@ function Reader(props) {
       selection = { mode: 'configured' };
     }
     if (selection.mode === 'configured' && question?.provider && question.model) {
-      return { provider: question.provider, model: question.model, reasoningEffort: question.reasoningEffort || 'default' };
+      return { provider: question.provider, model: question.model, reasoningEffort: question.reasoningEffort ?? '' };
     }
     const route = selection.mode === 'configured' ? config : selection;
     return route.provider && route.model ? {
-      provider: route.provider, model: route.model, reasoningEffort: route.effort || 'default',
+      provider: route.provider, model: route.model, reasoningEffort: route.effort || '',
     } : null;
   };
   const parallelModel = translationRoute(parallelConfig, parallelConfig?.parallelTranslation);
   const effectiveParallelModel = parallelModel ?? translationRoute(parallelConfig, parallelConfig?.translation, modelBody(), true);
-  const translationModelEntry = (route) => popupModelProviders.find((provider) => provider.id === route?.provider)?.models
-    .find((entry) => entry.id === route?.model);
+  const translationModelEntry = (route) => withEfforts(route?.provider, popupModelProviders.find((provider) => provider.id === route?.provider)?.models
+    .find((entry) => entry.id === route?.model));
+  const translationRequestModel = (route) => {
+    if (!route || ['local', 'workbuddy'].includes(route.provider)) return route;
+    const effort = resolveEffort(route.provider, route.model, translationModelEntry(route), route.reasoningEffort);
+    return { ...route, reasoningEffort: effort.send ? effort.id : '' };
+  };
+  const requestRouteKey = (route) => JSON.stringify([route?.provider, route?.model, route?.reasoningEffort]);
+  const prepareReaderModel = (request, route = request, isCurrent = () => true) =>
+    prepareModelRequest(window.reader, route, translationModelEntry(route), () =>
+      isCurrent() && request.paper === readShared().paperId);
+  const questionIsCurrent = (request) => requestRouteKey(bodyRef.current()) === requestRouteKey(request);
+  const prepareQuestion = (request) => prepareReaderModel(request, request, () => questionIsCurrent(request));
+  const configuredQuestion = (config) => ({
+    provider: config?.provider, model: config?.model, reasoningEffort: config?.effort || '',
+  });
+  const routingKey = (config) => JSON.stringify([config?.translation, config?.parallelTranslation,
+    config?.provider, config?.model, config?.effort]);
+  const latestTranslation = React.useRef(null);
+  latestTranslation.current = { popup: requestRouteKey(popupModel), configured: routingKey(parallelConfig) };
   const parallelModelName = translationModelEntry(effectiveParallelModel)?.name || effectiveParallelModel?.model;
+  React.useEffect(() => {
+    if (!activeCatalog) return;
+    const ensure = (provider, entry) => {
+      if (provider === 'workbuddy' && entry) effortsStore.ensure(provider, entry.id, entry);
+    };
+    ensure(selProvider, selectedEntry);
+    ensure(effectiveParallelModel?.provider, translationModelEntry(effectiveParallelModel));
+    ensure(agentModel?.provider, translationModelEntry(agentModel));
+  }, [activeCatalog, selProvider, selectedEntry, effectiveParallelModel, agentModel, effortsStore, effortsVersion]);
   const getParallelModel = async () => {
     const fallback = bodyRef.current();
+    const key = latestTranslation.current.configured;
     const config = await window.reader.getModel();
-    const route = translationRoute(config, config.parallelTranslation, fallback) ?? translationRoute(config, config.translation, fallback, true);
-    return route ? { ...fallback, full: false, translationModel: route } : fallback;
+    const route = translationRoute(config, config.parallelTranslation, fallback)
+      ?? translationRoute(config, config.translation, fallback, true);
+    const current = () => key === latestTranslation.current.configured && questionIsCurrent(fallback);
+    return route ? { ...fallback, full: false,
+      translationModel: await prepareReaderModel(fallback, route, current) } : await prepareQuestion(fallback);
   };
   const changeParallelModel = async (route) => {
     if (savingParallelModel.current) return;
     savingParallelModel.current = true;
     setParallelModelSaving(true);
     try {
+      if (parallelModel?.provider === 'workbuddy') parallelEfforts.current.set(parallelModel.model, parallelModel.reasoningEffort);
+      if (route?.provider === 'workbuddy' && !Object.hasOwn(route, 'reasoningEffort')) {
+        route = { ...route, reasoningEffort: parallelEfforts.current.get(route.model) || '' };
+      }
       const selection = !route ? null : route.provider === 'local' ? { mode: 'local', model: route.model }
-        : { mode: 'separate', provider: route.provider, model: route.model, effort: route.reasoningEffort };
+        : { mode: 'separate', provider: route.provider, model: route.model, effort: translationRequestModel(route).reasoningEffort };
       const config = await window.reader.saveParallelModel(selection);
       settingsData(window.reader).config.write(config);
       setParallelConfig(config);
@@ -5520,22 +5592,11 @@ function Reader(props) {
     const model = request.model || meta?.model || '';
     const advertised = catalog?.providers?.find((item) => item.id === provider)?.models;
     const modelName = advertised?.find((item) => item.id === model)?.name || model;
-    const matchingEfforts = efforts?.provider === provider && efforts?.model === model ? efforts : null;
     const hostEffort = provider === meta?.provider && model === meta?.model ? meta.reasoningEffort : '';
-    const reasoningEffort = (request.reasoningEffort ?? hostEffort) || matchingEfforts?.defaultId || '';
-    const reasoningEffortName = matchingEfforts?.efforts.find((item) => item.id === reasoningEffort)?.name || reasoningEffort;
+    const reasoningEffort = request.reasoningEffort ?? hostEffort ?? '';
+    const reasoningEffortName = effortLabels[reasoningEffort] || reasoningEffort;
     return { provider, model, modelName, reasoningEffort, reasoningEffortName, followDefault: !request.reasoningEffort };
   };
-
-  const persistModel = (provider, model, effort) => {
-    writeStore(MODEL_KEY, { provider, model, reasoningEffort: effort });
-  };
-
-  React.useEffect(() => {
-    if (!selectedEntry || !selEffort || efforts.efforts.some((item) => item.id === selEffort)) return;
-    setSelEffort('');
-    persistModel(selProvider, selModel, '');
-  }, [efforts, selEffort, selectedEntry]);
 
   // Restore the records for the active paper.
   React.useEffect(() => {
@@ -5781,7 +5842,7 @@ function Reader(props) {
       setPopup({ ...state, ...box });
       setSelectionTools({ ...tools, position });
     } else {
-      const box = fitPopupBox(size, popupViewport());
+      const box = fitPopupBox(size, previous.followsSelection ? popupViewport() : cardViewport());
       if (switching || box.w !== previous.w || box.h !== previous.h) setPopup({ ...state, ...box });
     }
   }, [popupFont, selectionResult, popupHorizontal, popupOriginalVisible]);
@@ -5838,8 +5899,20 @@ function Reader(props) {
       setPopup((previous) => previous || placeTranslationPopup(value));
     }
     try {
+      const request = bodyRef.current();
+      const config = parallelConfig;
+      const keys = latestTranslation.current;
+      const stillCurrent = () => seq === selectionSeq.current && questionIsCurrent(request)
+        && keys.popup === latestTranslation.current.popup && keys.configured === latestTranslation.current.configured;
+      const configured = translationRoute(config, config?.translation, request, true)
+        ?? configuredQuestion(config);
+      const route = translationModel || (configured?.provider === 'workbuddy' ? configured : null);
+      const prepared = route ? await prepareReaderModel(request, route, stillCurrent)
+        : configured?.provider === 'local' || config?.translation?.mode === 'separate' ? request
+          : await prepareReaderModel(request, request, stillCurrent);
+      if (!stillCurrent()) return;
       const data = await post('/translate', {
-        ...bodyRef.current(), text: value, full: false, ...(translationModel ? { translationModel } : {}),
+        ...(route ? request : prepared), text: value, full: false, ...(route ? { translationModel: prepared } : {}),
       });
       if (seq !== selectionSeq.current) return;
       if (data && data.ok && data.text) {
@@ -6141,7 +6214,7 @@ function Reader(props) {
   const runFigure = async (id, job, pageNumber, rotation, crop, asset) => {
     if (job !== pdfTextJobRef.current) return;
     showContentCategory('visual');
-    const request = bodyRef.current();
+    let request = bodyRef.current();
     const selection = describeModelSelection(request);
     const run = { controller: new AbortController(), task: null, id };
     figureRunRef.current = run;
@@ -6151,6 +6224,8 @@ function Reader(props) {
     let category = 'visual';
     setFigureActivity({ paper: job.paper, category, busy: true });
     try {
+      request = await prepareQuestion(request);
+      if (!alive()) return;
       const page = await job.pdf.getPage(pageNumber);
       if (!alive()) return;
       const viewport = page.getViewport(Number.isFinite(rotation) ? { scale: 1, rotation } : { scale: 1 });
@@ -7322,9 +7397,9 @@ function Reader(props) {
 
   React.useEffect(() => {
     const viewport = window.visualViewport;
-    const fitPrevious = (previous) => {
+    const fitPrevious = (previous, viewport) => {
       if (!previous) return previous;
-      const box = fitPopupBox(previous, popupViewport());
+      const box = fitPopupBox(previous, viewport);
       return Object.keys(box).every((key) => box[key] === previous[key]) ? previous : { ...previous, ...box };
     };
     const reflow = () => {
@@ -7332,9 +7407,9 @@ function Reader(props) {
       cardGestureCancelRef.current?.();
       dismissSelectionSurfaces();
       setCardMaxHeight(displayCardHeightLimit());
-      if (Object.keys(readShared().floatingCards).length) setFloatingBounds(popupViewport());
-      setPopup(fitPrevious);
-      setNoteBubble(fitPrevious);
+      if (Object.keys(readShared().floatingCards).length) setFloatingBounds(cardViewport());
+      setPopup((previous) => fitPrevious(previous, previous?.followsSelection ? popupViewport() : cardViewport()));
+      setNoteBubble((previous) => fitPrevious(previous, previous?.anchorRange ? popupViewport() : cardViewport()));
     };
     window.addEventListener('resize', reflow);
     const syncDisplayHeight = () => setCardMaxHeight(displayCardHeightLimit());
@@ -7947,7 +8022,7 @@ function Reader(props) {
     const ticket = { controller: new AbortController() };
     refRunRef.current = ticket;
     const alive = () => refRunRef.current === ticket && readShared().paperId === paper && readShared().text === source;
-    const model = bodyRef.current();
+    let model = bodyRef.current();
     const call = async (path, payload, timeout) => {
       try {
         const result = await post(path, { ...model, ...payload }, timeout, ticket.controller.signal);
@@ -7963,6 +8038,8 @@ function Reader(props) {
     let current = Array.isArray(readShared().references) ? readShared().references : [];
     setReferencesBusy(true);
     try {
+      model = await prepareQuestion(model);
+      if (!alive()) return;
       const planning = await loadPaperPlanning().catch(() => null);
       if (!planning || !alive()) return;
       const plan = planning.planReferenceScan(originalPdf?.referenceText ?? source, originalPdf?.pageLineCounts);
@@ -8115,7 +8192,7 @@ function Reader(props) {
       ? (summaryDesktop?.summaryDraft ? (summaryCheckpoint ? true : undefined) : previous?.draft)
       : undefined;
     if (retry && !summaryDraft) return;
-    const request = bodyRef.current();
+    let request = bodyRef.current();
     const selection = describeModelSelection(request);
     const controller = new AbortController();
     summaryRunRef.current = controller;
@@ -8129,6 +8206,8 @@ function Reader(props) {
     setSummaryBusy(true);
     notify(t(retry ? 'summary.synthesizing' : 'summary.running'));
     try {
+      request = await prepareQuestion(request);
+      if (!alive()) return;
       const pdfSource = pdfReferenceSourceRef.current;
       const pageTextLengths = pdfSource?.paper === paper && pdfSource.text === source ? pdfSource.pageTextLengths : undefined;
       const meta = await fetchReader(BASE + '/meta', {
@@ -8213,11 +8292,13 @@ function Reader(props) {
     const run = { controller: new AbortController(), task: null, id };
     const alive = () => formulaRunRef.current === run && readShared().paperId === paper;
     formulaRunRef.current = run;
-    const request = bodyRef.current();
+    let request = bodyRef.current();
     const pos = rectForPopup(rect) || { x: 40, y: 120 };
     if (paper) showContentCategory('formula');
     setFormulaCards(cards => [...cards, { id, x: pos.x, y: pos.y, formula, body: '', busy: true, paper }]);
     try {
+      request = await prepareQuestion(request);
+      if (!alive()) return;
       let context = String(text || '').slice(0, 40000);
       let rendered;
       let position;
@@ -8346,6 +8427,7 @@ function Reader(props) {
     setSelectedTermId(record.id);
     const job = pdfTextJobRef.current;
     const anchor = anchors?.find((part) => part.rects?.length);
+    const request = bodyRef.current();
     const supplied = String(surrounding || '').trim();
     setPaperTerms(paper, [{ ...record, busy: true }, ...entries.filter((entry) => !sameTerm(entry))]);
     notify(t('term.running'));
@@ -8357,7 +8439,7 @@ function Reader(props) {
         ? await termContextFromPdf(job, anchor, term).catch(() => '') : '';
       record.surrounding = passage || (supplied && supplied !== term ? supplied : termContextFromText(source, term));
       const data = await post('/term', {
-        ...bodyRef.current(),
+        ...await prepareQuestion(request),
         term,
         surrounding: record.surrounding,
       });
@@ -8660,19 +8742,26 @@ function Reader(props) {
       const pageEl = pages[p];
       const spans = pageEl && pageEl.querySelectorAll('.textLayer span:not(.markedContent)');
       let pageText = spans && spans.length ? pageIndexOf(pageEl, spans).pageText : null;
+      let rawText = pageText == null ? '' : Array.from(spans, span => span.textContent).join('');
       if (pageText == null) {
         try {
           const content = await readPdfPageText(job, p + 1);
           if (!alive()) return [];
           pageText = content.searchText;
+          rawText = content.items.map(item => (item.str || '') + (item.hasEOL ? '\n' : '')).join('');
         } catch (_) { continue; }
       }
       if (!pageText) continue;
+      const rawOffsets = [];
+      for (let i = 0; i < rawText.length; i++) {
+        if (!/[ \t\n\r\u00a0]/.test(rawText[i])) rawOffsets.push(i);
+      }
       let from = 0;
       for (;;) {
         const at = pageText.indexOf(needle, from);
         if (at < 0) break;
-        out.push({ page: p + 1, at, len: needle.length });
+        out.push({ page: p + 1, at, len: needle.length, textLength: pageText.length,
+          match: findPreview(rawText, rawOffsets[at], rawOffsets[at + needle.length - 1] + 1) });
         if (out.length >= MAX_FIND_HITS) return out;
         from = at + Math.max(1, needle.length);
       }
@@ -8680,7 +8769,7 @@ function Reader(props) {
     return out;
   };
 
-  const showFindHit = (next, hits) => {
+  const showFindHit = (next, hits, track = false) => {
     pdfReading.showSource();
     setFindAt(next);
     findAtRef.current = next;
@@ -8715,7 +8804,7 @@ function Reader(props) {
         if (to > hit.at) { target = spans[i]; break; }
       }
       paintFindHitsRef.current();
-      if (target) findMotionRef.current = scrollElementIntoView(again, target);
+      if (target) findMotionRef.current = scrollElementIntoView(again, target, null, track);
     };
     const pending = { page: hit.page, scroll };
     findScrollRef.current = pending;
@@ -8726,6 +8815,53 @@ function Reader(props) {
       setTimeout(scroll, 16);
     }
   };
+
+  React.useLayoutEffect(() => {
+    if (!showOriginalPdf) return;
+    const container = containerRef.current;
+    return setScrollMarkers(container, {
+      read(node, box) {
+        const viewer = pdfStateRef.current?.viewer;
+        if (!viewer) return null;
+        const search = Boolean(node.ownerDocument.querySelector('.elr-find.is-open'));
+        const pageBoxes = new Map();
+        function pageBox(number) {
+          if (!pageBoxes.has(number)) {
+            const page = viewer.getPageView(number - 1);
+            const rect = page?.div?.getBoundingClientRect();
+            if (rect?.height) pageBoxes.set(number, { page, top: node.scrollTop + rect.top - box.top, height: rect.height });
+          }
+          return pageBoxes.get(number);
+        }
+        if (search) {
+          const painted = new Map();
+          const entries = findHits.flatMap((hit, index) => {
+            const geometry = pageBox(hit.page);
+            if (!geometry) return [];
+            if (!painted.has(hit.page)) {
+              const cached = paintedFindPages.current.get(hit.page)?.geometry;
+              const origins = new Map(cached?.matches.map(({ index, rects }) => [index, rects[0]?.y]));
+              painted.set(hit.page, origins);
+            }
+            const fraction = painted.get(hit.page).get(index) ?? hit.at / Math.max(1, hit.textLength);
+            const offset = geometry.top + geometry.height * fraction;
+            return [{ offset, match: hit.match, index }];
+          }).sort((a, b) => a.offset - b.offset);
+          return { search, entries, current: entries.findIndex(entry => entry.index === findAt),
+            activate: entry => showFindHit(entry.index, findHits, true) };
+        }
+        const entries = (pdfReading.scrollOutline || []).flatMap(location => {
+          const geometry = pageBox(location.page);
+          if (!geometry) return [];
+          const viewport = geometry.page.viewport;
+          const y = Number.isFinite(location.y) && viewport
+            ? viewport.convertToViewportPoint(location.x ?? viewport.viewBox[0], location.y)[1] : 0;
+          return [{ offset: geometry.top + y, title: location.title, location }];
+        }).sort((a, b) => a.offset - b.offset);
+        return { entries, activate: entry => pdfReading.jump({ ...entry.location, track: true }) };
+      },
+    });
+  }, [showOriginalPdf, mode, paperId, dropSeq, findHits, findAt, pdfReading.scrollOutline]);
 
   const runFind = async (delta) => {
     const query = normText(findQueryRef.current);
@@ -9145,12 +9281,12 @@ function Reader(props) {
   // Order matters: the page must be switched BEFORE scrolling, because
   // pdf.js only lays out the target page once it is current; scrolling first
   // would land on the old page's coordinates.
-  const scrollElementIntoView = (container, element, area) => {
+  const scrollElementIntoView = (container, element, area, track = false) => {
     if (!container || !element) return;
     const box = container.getBoundingClientRect();
     const rect = element.getBoundingClientRect();
     const y = rect.top + (area ? area.y * rect.height : 0);
-    const top = container.scrollTop + y - box.top - Math.max(40, box.height * 0.25);
+    const top = container.scrollTop + y - box.top - (track ? box.height * .35 : Math.max(40, box.height * .25));
     let left = container.scrollLeft;
     if (area) {
       const x = rect.left + area.x * rect.width;
@@ -9158,7 +9294,7 @@ function Reader(props) {
         left += x - box.left - Math.min(48, box.width * .15);
       }
     }
-    return scrollWithMotion(container, { top, left });
+    return scrollWithMotion(container, { top, left, ...(track ? { duration: 420 } : {}) });
   };
 
   const locateMark = (mark, preferVisible = false) => {
@@ -9422,7 +9558,7 @@ function Reader(props) {
     const floating = Boolean(current.floatingCards[anchor]);
     let direction = sideDock === 'left' ? 'right' : 'left';
     if (floating) {
-      const bounds = popupViewport();
+      const bounds = cardViewport();
       const min = floatingCardMinimum(key);
       const saved = current.floatingCards[anchor];
       const otherWindows = [...floatingHost.querySelectorAll('[data-elr-floating-card]')]
@@ -9694,7 +9830,7 @@ function Reader(props) {
       return;
     }
     const rect = handle.closest('.elr-sec').getBoundingClientRect();
-    const bounds = popupViewport();
+    const bounds = cardViewport();
     const size = cardWindowBox(key, rect);
     const box = placeFunctionCard({ ...size, x: (bounds.left + bounds.right - size.w) / 2 }, open && !compactCards[key], bounds);
     floatFunctionCard(key, { ...size, x: box.x, y: box.y }, bounds, open);
@@ -9726,7 +9862,7 @@ function Reader(props) {
     const pointer = event.pointerId;
     const startX = event.clientX;
     const startY = event.clientY;
-    const bounds = popupViewport();
+    const bounds = cardViewport();
     const size = cardWindowBox(key, initial);
     const bottomDock = dockRef.current === 'bottom';
     const bottomOrigin = bottomDock && !isFloating ? head.getBoundingClientRect() : null;
@@ -9858,7 +9994,6 @@ function Reader(props) {
       shrinkShell = null;
       shrinkLabel?.remove();
       shrinkLabel = null;
-      for (const { lens } of capsuleSurfaces) lens?.clear();
       capsuleSurfaces.length = 0;
       capsuleGlass = null;
       floatingLiftLayer?.remove();
@@ -9910,7 +10045,7 @@ function Reader(props) {
       });
       orientLift(vertical, target);
       if (capsuleGlass) {
-        capsuleGlass = capsuleSurfaces[Number(vertical)].shell;
+        capsuleGlass = capsuleSurfaces[Number(vertical)];
         positionCapsuleGlass();
         floatingLiftLayer.toggleAttribute('data-capsule-vertical', vertical);
       }
@@ -9941,15 +10076,18 @@ function Reader(props) {
       shrinkLabel = moveCardPreviewLabel(shrinkShell, dragMaterial.color);
       orientLift(previewVertical, target);
       if (glassEnabled !== false && !matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)').matches) {
-        // Keep the lens outside the transformed motion wrapper so Chromium can sample behind it.
+        // Keep the rounded blur outside the transformed motion wrapper. A
+        // moving capsule needs no SVG backdrop displacement over the dock.
         for (const vertical of bottomDock ? [false, true] : [false]) {
           const box = dragShellBox(capsuleAtPointer(startX, startY, vertical), 1);
           const shell = createCardDragShell(floatingLiftLayer, box, liftRadius, dragMaterial, '');
           shell.classList.toggle('is-vertical', vertical);
           shell.firstElementChild.remove();
-          capsuleSurfaces.push({ shell, lens: attachCapsuleLens(shell) });
+          shell.classList.add('elr-drag-capsule-glass');
+          styleFloatingOutline(shell, true);
+          capsuleSurfaces.push(shell);
         }
-        capsuleGlass = capsuleSurfaces[Number(previewVertical)].shell;
+        capsuleGlass = capsuleSurfaces[Number(previewVertical)];
         floatingLiftLayer.toggleAttribute('data-capsule-vertical', previewVertical);
       }
       const liftedFromHold = () => {
@@ -10068,13 +10206,63 @@ function Reader(props) {
       holdTimer = 0;
       startDrag(lastPointerX, lastPointerY);
     }, CARD_HOLD_DELAY);
+    // A lifted floating capsule hovering at the top or bottom of the side dock
+    // keeps the docked list scrolling. Only the one active floating-card lift
+    // owns this; bottom dock, docked reorders and group splits are untouched.
+    const edgeScroll = createEdgeAutoScroll();
+    let edgeScrollEnabled = true;
+    let autoScrollActive = false;
+    const edgeStrip = () => {
+      if (!edgeScrollEnabled || !floatingLift || !started || !lifted || !liftLayoutReady
+        || bottomDock || workspaceStowed || cardGestureCancelRef.current !== cleanup) return null;
+      const panel = sideTopElRef.current;
+      if (!panel) return null;
+      const strip = panel.querySelector('.elr-side-body.elr-feature-grid');
+      if (!strip || strip.scrollHeight <= strip.clientHeight + 1) return null;
+      const panelRect = panel.getBoundingClientRect();
+      const gridRect = strip.getBoundingClientRect();
+      const head = panel.querySelector('.elr-workspace-head');
+      const top = Math.max(panelRect.top, gridRect.top, head ? head.getBoundingClientRect().bottom : -Infinity);
+      const bottom = Math.min(panelRect.bottom, gridRect.top + strip.clientHeight);
+      const left = Math.max(panelRect.left, gridRect.left);
+      const right = Math.min(panelRect.right, gridRect.left + strip.clientWidth);
+      if (!(bottom > top) || !(right > left)) return null;
+      return { strip, rect: { left, top, right, bottom } };
+    };
     const painter = frameWriter(({ x, y }) => {
+      // The edge test runs first, from the capsule's last valid pointer point.
+      // Keeping the next frame inside this painter avoids a second RAF loop.
+      const edge = edgeStrip();
+      let autoScrolling = false;
+      if (edge) {
+        const delta = edgeScroll.frame({ rect: edge.rect, x, y, scrollTop: edge.strip.scrollTop,
+          maxScroll: edge.strip.scrollHeight - edge.strip.clientHeight, now: performance.now() });
+        if (delta) {
+          merge.update(null);
+          dockPair?.clear();
+          if (pairPreview) { pairPreview = false; setSidePairPreview(false); }
+          const before = edge.strip.scrollTop;
+          edge.strip.scrollTop = before + delta;
+          const applied = edge.strip.scrollTop - before;
+          edgeScroll.settle(delta, applied);
+          if (Math.abs(applied) > 1e-4) {
+            geometry.invalidate();
+            autoScrollActive = true;
+          }
+        }
+        autoScrolling = Boolean(edgeScroll.direction);
+        if (!autoScrolling) autoScrollActive = false;
+      } else {
+        edgeScroll.reset();
+        autoScrollActive = false;
+      }
+      if (autoScrolling) painter.push({ x: lastPointerX, y: lastPointerY });
       if (localLift) moveLocalLift(x, y);
       const location = dragLocation(x, y);
       const { vertical, scale, box } = location;
       const candidate = liftLayoutReady ? dockAt(x, y, location) : null;
-      const next = dockPair ? dockPair.preview(candidate) : candidate;
-      const mergeTarget = !liftLayoutReady || candidate && !bottomDock ? null : mergeTargetAt(x, y, key, detach, location.layout);
+      const next = autoScrolling ? candidate : (dockPair ? dockPair.preview(candidate) : candidate);
+      const mergeTarget = !liftLayoutReady || autoScrolling || candidate && !bottomDock ? null : mergeTargetAt(x, y, key, detach, location.layout);
       const preview = cardGhostRef.current;
       if (localLift) orientLocalLift(vertical);
       else previewVertical = vertical;
@@ -10143,6 +10331,9 @@ function Reader(props) {
       cancelAnimationFrame(liftFrame);
       cancelAnimationFrame(setupFrame);
       clearTimeout(setupTimer);
+      edgeScrollEnabled = false;
+      edgeScroll.reset();
+      autoScrollActive = false;
       painter.cancel();
       let settleSource;
       let settleScale = lastScale;
@@ -10268,6 +10459,14 @@ function Reader(props) {
     };
     const finish = (e) => {
       if (e.pointerId !== pointer) return;
+      edgeScrollEnabled = false;
+      if (autoScrollActive) {
+        merge.update(null);
+        dockPair?.clear();
+        if (pairPreview) { pairPreview = false; setSidePairPreview(false); }
+      }
+      edgeScroll.reset();
+      geometry.invalidate();
       if (e.currentTarget === capture) e.stopPropagation();
       const { clientX: x, clientY: y } = e;
       const inside = x >= 0 && y >= 0 && x <= window.innerWidth && y <= window.innerHeight;
@@ -10716,7 +10915,7 @@ function Reader(props) {
     const startY = event.clientY;
     const menu = cardMenuRef.current;
     const menuRect = menu?.getBoundingClientRect();
-    const viewport = popupViewport();
+    const viewport = cardViewport();
     const geometry = trackDragGeometry(key);
     const detach = stackMembers.has(key) || Boolean(cardGroups[key]);
     const merge = trackCardMerge();
@@ -10869,7 +11068,7 @@ function Reader(props) {
         return;
       }
 
-      const bounds = popupViewport();
+      const bounds = cardViewport();
       const size = cardWindowBox(key, { left: dropX - 150, top: dropY - 24, width: 320, height: 260 });
       const box = floatingCardDropBox(key, size, bounds, dropX, dropY, detach);
 
@@ -11014,7 +11213,7 @@ function Reader(props) {
   }, [hasPaper, floatingHost]);
 
   React.useLayoutEffect(() => {
-    if (ownsCardWindows && Object.keys(readShared().floatingCards).length) setFloatingBounds(popupViewport());
+    if (ownsCardWindows && Object.keys(readShared().floatingCards).length) setFloatingBounds(cardViewport());
   }, [ownsCardWindows]);
 
   React.useLayoutEffect(() => {
@@ -11066,25 +11265,21 @@ function Reader(props) {
     const showScrollbar = (event) => {
       const scroller = event.target;
       clearTimeout(hideTimers.get(scroller));
+      if (scroller.hasAttribute('data-co-scroll')) return;
       scroller.classList.add('elr-scrolling');
       hideTimers.set(scroller, setTimeout(() => {
         scroller.classList.remove('elr-scrolling');
         hideTimers.delete(scroller);
       }, 650));
     };
-    const scrollAcross = (event) => {
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.deltaX || !event.deltaY) return;
-      const target = event.target;
-      if (target.closest?.('input, select, textarea, [contenteditable="true"], .elr-detail-navigation, .elr-detail-content, .elr-notes')) return;
-      const body = target.closest?.('.elr-out, .elr-agent-feed, .elr-agent-compose > .elr-agent-quotes, .elr-sel-text, .elr-selection-content, .elr-recent-list, .elr-recent-empty');
-      if (body && body.scrollHeight > body.clientHeight + 1) return;
-      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1;
-      const before = strip.scrollLeft;
-      strip.scrollLeft += event.deltaY * unit;
-      if (strip.scrollLeft !== before) event.preventDefault();
-    };
+    const scrollAcross = (event) => handleDockWheel(event, {
+      strip,
+      dock: dock === 'bottom' ? 'bottom' : 'side',
+      all: true,
+      selectors: FORMAL_DOCK_SELECTORS,
+    });
     strip.addEventListener('scroll', showScrollbar, { capture: true, passive: true });
-    if (dock === 'bottom') panel.addEventListener('wheel', scrollAcross, { passive: false });
+    panel.addEventListener('wheel', scrollAcross, { passive: false });
     return () => {
       strip.removeEventListener('scroll', showScrollbar, true);
       panel.removeEventListener('wheel', scrollAcross);
@@ -11392,38 +11587,7 @@ function Reader(props) {
     };
   }, [mode, dock, hasPaper]);
 
-  const modelSelection = describeModelSelection(bodyRef.current());
-
-  const providers = activeCatalog?.providers || [];
-  const emptyModelLabel = t(activeCatalog ? 'models.empty' : 'models.loading');
-  const providerRow = providers.find((x) => x.id === selProvider);
-  const modelList = providerRow && Array.isArray(providerRow.models) ? providerRow.models : [];
-  const effortList = efforts && Array.isArray(efforts.efforts) ? efforts.efforts : [];
-  const followLabel = (efforts && efforts.defaultEffort)
-    ? t('effort.followNamed').replace('{effort}', efforts.defaultEffort)
-    : t('effort.follow');
-
-  const onProviderChange = (e) => {
-    const p = e.target.value;
-    const row = providers.find((x) => x.id === p);
-    const models = row && Array.isArray(row.models) ? row.models : [];
-    const m = models.length ? models[0].id : '';
-    setSelProvider(p);
-    setSelModel(m);
-    setSelEffort('');
-    persistModel(p, m, '');
-  };
-  const onModelChange = (e) => {
-    const m = e.target.value;
-    setSelModel(m);
-    setSelEffort('');
-    persistModel(selProvider, m, '');
-  };
-  const onEffortChange = (e) => {
-    const v = e.target.value;
-    setSelEffort(v);
-    persistModel(selProvider, selModel, v);
-  };
+  const modelSelection = describeModelSelection(translationRequestModel(bodyRef.current()));
 
   const modelControl = (label, select) => h('label', { className: 'elr-head-model' },
     h('span', { className: 'elr-select-label' }, t(label)), select
@@ -11491,6 +11655,15 @@ function Reader(props) {
   );
 
   const readPagesRef = React.useRef({ paperId: '', pages: new Set() });
+  const activityFile = lastFileRef.current;
+  const activityReady = mode === 'pdf' && hasPdf && activityFile?.desktopId === paperId && (
+    previewMode === 'native' ? Boolean(nativeUrl && loadedNativeUrl === nativeUrl)
+      : pdfAnalysisReady && positionReady === activityFile
+  );
+  React.useEffect(() => {
+    if (activityReady) return desktop.beginReadingActivity(paperId);
+  }, [activityReady, paperId, activityFile]);
+
   const recordReadPages = (pages) => {
     const id = paperIdRef.current;
     if (!id) return;
@@ -11608,6 +11781,7 @@ function Reader(props) {
   const compareMotion = React.useRef(null);
   const compareIntent = React.useRef(null);
   const cancelCompareMotion = () => {
+    if (!compareMotion.current && !compareIntent.current && !compareLayout.current.duration) return;
     compareMotion.current?.stop();
     compareMotion.current = null;
     compareIntent.current = null;
@@ -11694,10 +11868,17 @@ function Reader(props) {
   React.useLayoutEffect(() => {
     const capsule = readingCapsuleRef.current;
     const space = readingSpaceRef.current;
+    const outline = outlineLayer.current;
     if (!capsule || !space) return;
     const measureCapsule = () => {
-      const height = Math.ceil(capsule.offsetHeight) + 24;
+      const capsuleRect = capsule.getBoundingClientRect();
+      const spaceRect = space.getBoundingClientRect();
+      const measured = capsuleRect.height && spaceRect.height
+        ? Math.ceil(capsulePosition === 'bottom' ? spaceRect.bottom - capsuleRect.top : capsuleRect.bottom - spaceRect.top) + 12
+        : 0;
+      const height = measured > 0 ? measured : Math.ceil(capsule.offsetHeight) + 24;
       space.style.setProperty('--elr-capsule-space', height + 'px');
+      outline?.style.setProperty('--elr-capsule-space', height + 'px');
       if (capsulePosition === 'bottom') document.documentElement.style.setProperty('--elr-bottom-bar-height', height + 'px');
     };
     measureCapsule();
@@ -11706,9 +11887,10 @@ function Reader(props) {
     return () => {
       observer.disconnect();
       space.style.removeProperty('--elr-capsule-space');
+      outline?.style.removeProperty('--elr-capsule-space');
       document.documentElement.style.removeProperty('--elr-bottom-bar-height');
     };
-  }, [hasPdf, capsulePosition]);
+  }, [hasPdf, capsulePosition, dock, workspaceStowed, pdfReading.mode, pdfAnalysisReady]);
   const capsuleGlyph = (kind) => h('span', { className: 'elr-reader-glyph is-' + kind, 'aria-hidden': true });
   const readingCapsule = hasPdf ? h('div', {
     ref: readingCapsuleRef, className: 'elr-reader-capsule', role: 'group', 'aria-label': 'PDF 阅读工具',
@@ -11901,7 +12083,7 @@ function Reader(props) {
       onExplain: explainOriginalMedia,
     }) : null);
     const nativeLayer = previewMode === 'native' && nativeUrl
-      ? h('iframe', { className: 'elr-pdf-iframe', src: nativeUrl, title: pdfName || 'PDF' })
+      ? h('iframe', { className: 'elr-pdf-iframe', src: nativeUrl, title: pdfName || 'PDF', onLoad: () => setLoadedNativeUrl(nativeUrl) })
       : null;
     mainContent = h('div', { className: 'elr-pdf-wrap' + (showPdfStart ? ' is-start' : ''),
       'data-reading-mode': pdfReading.mode,
@@ -11913,7 +12095,7 @@ function Reader(props) {
       pdfAnalysisReady && paperId ? h(PdfTranslations, {
         key: paperId + ':' + dropSeq, paper: paperId, page: pageNum, pageCount, mode: pdfReading.mode,
         autoTranslatePaper,
-        target: pdfReading.target, selectedParagraph: pdfReading.selectedParagraph,
+        target: pdfReading.target, targetSync: pdfReading.targetSync, selectedParagraph: pdfReading.selectedParagraph,
         surfaceRef: compareSurface, ...compareHandlers, hover: pdfReading.hover, onHover: pdfReading.setHover,
         renderModelMenu: renderCompareModelMenu, modelMenuValue: parallelModel,
         modelMenuSaving: parallelModelSaving, modelMenuLabel: parallelModelName, modelMenuCatalog: activeCatalog,
@@ -11927,7 +12109,7 @@ function Reader(props) {
         onNoteSource: openNoteSource,
         onOpenFile: openPdfPicker, onSettings: openModelSettings,
         version: props.version, availableUpdate: props.availableUpdate, updateState: props.updateState, onOpenUpdate: props.onOpenUpdate, readerError: pdfError, tone: toneCls,
-        sunlitAura: uiTone === 'prism-light',
+        sunlitAura: uiTone === 'prism-light', glassEnabled: glassEnabled !== false, bingMarket,
       }) : null,
       hasPdf && pdfError ? h('div', { className: 'elr-retry-bar' },
         h('span', null, t('pdf.failed') + ' ' + pdfError),
@@ -11980,7 +12162,10 @@ function Reader(props) {
       readingCapsule,
       readingTools,
       pdfAnalysisReady ? createPortal(h('div', {
-        ref: outlineLayer, className: 'elr-outline-layer' + toneCls, 'data-tools-side': isLeftSide ? 'right' : 'left',
+        ref: outlineLayer, className: 'elr-outline-layer' + toneCls,
+        'data-reading-mode': pdfReading.mode,
+        'data-capsule-position': hasPdf ? capsulePosition : undefined,
+        'data-tools-side': isLeftSide ? 'right' : 'left',
       }, h(PdfOutline, {
         key: paperId, id: outlineId, open: pdfReading.outlineOpen,
         nodes: pdfReading.outline.nodes, current: pdfReading.current, status: pdfReading.outline.status,
@@ -12250,9 +12435,10 @@ function Reader(props) {
   const summaryErrorText = summaryIssue || (summaryDetail?.error ? t('summary.synthesisError', { error: summaryDetail.error }) : '');
   const canRetrySummary = Boolean(summaryCheckpoint?.notes?.some(Boolean) || summaryDetail?.draft);
   const hasSummaryStatus = Boolean(summaryBusyText || summaryErrorText || canRetrySummary);
+  const cardAnchor = (key) => Object.keys(cardGroups).find((id) => cardGroups[id].members.includes(key)) ?? key;
   const cardBodyVisible = (key, open) => {
     if (!hasPaper || !enabledCards.includes(key)) return false;
-    const anchor = Object.keys(cardGroups).find((id) => cardGroups[id].members.includes(key)) ?? key;
+    const anchor = cardAnchor(key);
     if (suspendedFloatingCard.current === anchor) return false;
     const group = cardGroups[anchor];
     if (floatingCards[anchor]) {
@@ -12261,7 +12447,7 @@ function Reader(props) {
     return group ? group.active === key && (CARD_OPEN_FIELDS[anchor] ? Boolean(readShared()[CARD_OPEN_FIELDS[anchor]]) : analysisOpen[anchor]) : open;
   };
   const summaryText = cardBodyVisible('summary', analysisOpen.summary) ? summary : '';
-  const summaryContent = React.useMemo(() => summaryText ? renderMarkdown(summaryText) : null, [summaryText]);
+  const summaryContent = React.useMemo(() => summaryText ? renderReportMarkdown(summaryText) : null, [summaryText]);
   const partialSummary = summaryCheckpoint?.partial_report;
   const partialText = cardBodyVisible('summary', analysisOpen.summary) && partialSummary?.text;
   const partialContent = React.useMemo(() => partialText ? renderMarkdown(partialText) : null, [partialText]);
@@ -12278,7 +12464,10 @@ function Reader(props) {
       }, t('summary.retrySynthesis')) : null
     ),
     h('div', { className: 'elr-out elr-analysis-output elr-summary-output' + (summary || canRetrySummary ? ' elr-markdown' : ' elr-out-empty') },
-      summaryPreview ? h('div', { className: 'elr-summary-preview' }, summaryPreview) : summaryContent,
+      summaryPreview ? h('div', { className: 'elr-summary-preview' }, summaryPreview)
+        : summaryContent && (!summaryBusy && !hasSummaryStatus && !partialContent && !summaryCheckpoint?.notes?.some(Boolean)
+          ? h(SummaryReport, { key: paperId, report: summaryContent, label: t('summary.sections'), overview: t('summary.overview') })
+          : summaryContent.nodes),
       !summaryBusyText && partialContent ? h('details', { open: !summary },
         h('summary', null, t('summary.partialDraft', { count: partialSummary.failedChunks })),
         partialContent
@@ -12300,13 +12489,7 @@ function Reader(props) {
   );
 
   const currentFigure = figureActivity?.paper === paperId && figureActivity.category === contentCategory ? figureActivity : null;
-  const [wideFigures, setWideFigures] = React.useState(false);
-  const measureFigures = React.useCallback(node => {
-    if (!node) return;
-    const observer = new ResizeObserver(([entry]) => setWideFigures(entry.contentRect.width >= 520));
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
+  const [measureFigures, wideFigures] = useWideReaderCard();
   // A default detail shown by the split view becomes the current record, too.
   const selectedFigure = figureEntries.find(entry => entry.id === expandedFigure);
   const activeFigureId = selectedFigure?.id ?? (wideFigures ? figureEntries[0]?.id : null);
@@ -12802,12 +12985,24 @@ function Reader(props) {
   const agentDefaultModel = React.useMemo(() => hasAgentModel
     ? { paper: paperId, provider: selProvider, model: selModel, reasoningEffort: selEffort }
     : { paper: paperId }, [paperId, hasAgentModel, selProvider, selModel, selEffort]);
+  const changeAgentModel = (route) => {
+    if (!route) { setAgentModel(null); return; }
+    const preferences = readStore(AGENT_EFFORT_KEY, {}) || {};
+    const key = JSON.stringify([route.provider, route.model]);
+    if (Object.hasOwn(route, 'reasoningEffort')) {
+      if (route.reasoningEffort) preferences[key] = route.reasoningEffort;
+      else delete preferences[key];
+      writeStore(AGENT_EFFORT_KEY, preferences);
+    }
+    setAgentModel({ ...route, reasoningEffort: preferences[key] || '' });
+  };
   const agentPanel = mode === 'pdf' && paperId ? h(AgentPanel, {
     key: paperId, active: true, session: agentSession, paper: paperId, page: pageNum, ready: pdfAnalysisReady,
-    splitSideBySide: dock === 'bottom' && !floatingCards.agent,
+    glassEnabled: glassEnabled !== false,
+    splitSideBySide: dock === 'bottom' && !floatingCards[cardAnchor('agent')],
     incoming: agentQuote, readPages: onReadAgentPages, onJump: onJumpAgentSource,
     providers: activeCatalog?.providers, defaultModel: agentDefaultModel, modelPreference: agentModel,
-    onModelChange: setAgentModel, onModelSettings: onOpenModelSettings,
+    onModelChange: changeAgentModel, onModelSettings: onOpenModelSettings,
     visible: cardBodyVisible('agent', analysisOpen.agent), renderAnswer: renderAgentAnswer,
   }) : h('div', { className: 'elr-out elr-out-empty' }, '请先打开 PDF。');
   const saveAlbumConfig = React.useCallback((nextFolder, nextImages) => {
@@ -12983,7 +13178,7 @@ function Reader(props) {
             if (!event.altKey || event.key !== 'Enter') return;
             event.preventDefault();
             const rect = event.currentTarget.getBoundingClientRect();
-            const bounds = popupViewport();
+            const bounds = cardViewport();
             focusCardHandleRef.current = current;
             floatFunctionCard(current, cardWindowBox(current, rect), bounds, true, true, true);
           },
@@ -13044,7 +13239,7 @@ function Reader(props) {
         if (!event.target.matches?.('.elr-card-drag-grip:not(:focus-visible)')) setFrontCard(key);
       },
     }, renderCardContent(key), cardBeam(key), cardMergePrompt(key),
-    open ? resizeHandles(saveSize, minWidth, minHeight, popupViewport, {
+    open ? resizeHandles(saveSize, minWidth, minHeight, cardViewport, {
       edges: RESIZE_EDGES, cancelRef: cardGestureCancelRef, title: t('card.floatResize'),
       maxHeight: floatingCardHeightLimit(floatingBounds, minHeight),
     }) : null), floatingHost, key);
@@ -13208,7 +13403,8 @@ function Reader(props) {
     className: 'elr-side-top elr-feature-workspace' + (dockDragOver || cardDrop || (ghost?.lifted && !floatingCards[ghost.key]) ? ' drag-active' : '')
       + (dockDragOver || cardDrop ? ' elr-card-dock-target' : ''),
   },
-    h('div', { className: 'elr-col-head elr-card-head elr-workspace-head' },
+    h('div', { className: 'elr-col-head elr-card-head elr-workspace-head',
+      'data-elr-light-pattern': UI_TONES.lightPattern.includes(uiTone) ? '' : undefined },
       h('div', { className: 'elr-workspace-frost', 'aria-hidden': true }),
       h('span', null, t('cards.title')),
       h('button', { type: 'button', className: 'elr-card-control', 'data-tour': 'dock', title: switchDockLabel, 'aria-label': switchDockLabel, onClick: () => setDock(otherDock) }, readerIcon(otherDock === 'right' ? 'dockRight' : 'dockBottom', 20, sideDock === 'left')),
@@ -13421,7 +13617,7 @@ function Reader(props) {
     const handle = event.currentTarget;
     const card = handle.parentElement;
     const origin = card.getBoundingClientRect();
-    const bounds = popupViewport();
+    const bounds = cardViewport();
     const startX = event.clientX;
     const startY = event.clientY;
     const pointerId = event.pointerId;
@@ -13940,7 +14136,7 @@ function Reader(props) {
         h(TranslationModelMenu, {
           providers: popupModelProviders, onOpen: offlineModels.refresh,
           model: popupModelEntry ? popupModel : null,
-          entry: popupModelEntry, onChange: setPopupModel, t,
+          entry: popupModelEntry, onChange: changePopupModel, t,
         }),
         h('button', {
           type: 'button', className: 'elr-card-control elr-inline-control elr-popup-original-toggle',
@@ -13954,7 +14150,7 @@ function Reader(props) {
           title: t(selectionBusy ? 'selection.working' : selectionResult ? 'popup.retranslate' : 'popup.translate'),
           'aria-label': t(selectionResult ? 'popup.retranslate' : 'popup.translate'), 'aria-busy': selectionBusy,
           disabled: selectionBusy || !hasSelectionDraft,
-          onClick: () => translateRef.current(popupModelEntry ? popupModel : undefined),
+          onClick: () => translateRef.current(popupModelEntry ? translationRequestModel(popupModel) : undefined),
         }, '译'),
         // (v14 #2) Explicit font-size controls. They must NOT start a drag.
         h('button', {
@@ -14027,7 +14223,7 @@ function Reader(props) {
           // have chosen the other side on initial placement.
           setPopup(next);
         },
-        popupMinimum.w, popupMinimum.h, popupViewport, {
+        popupMinimum.w, popupMinimum.h, cardViewport, {
           edges: !popup.followsSelection ? RESIZE_EDGES
             : popup.y < selectionTools?.position?.y ? ['n', 'e', 'ne'] : ['e', 's', 'se'],
           cancelRef: popupDragCancelRef,
@@ -14252,7 +14448,7 @@ function Reader(props) {
             pending = fitPopupBox({
               x: origin.left + ev.clientX - startX, y: origin.top + ev.clientY - startY,
               w: origin.width, h: origin.height,
-            }, popupViewport());
+            }, cardViewport());
             painter.push(pending);
           };
           const up = (ev) => {
@@ -14301,7 +14497,7 @@ function Reader(props) {
         noteSource ? h('div', { className: 'elr-note-source' }, noteSource.length > 110 ? noteSource.slice(0, 110) + '…' : noteSource) : null
       ),
       resizeHandles((patch) => setNoteBubble((prev) => prev?.id === noteBubble.id ? { ...prev, ...patch, anchorRange: null } : prev),
-        NOTE_POPUP_MIN.w, NOTE_POPUP_MIN.h, popupViewport)
+        NOTE_POPUP_MIN.w, NOTE_POPUP_MIN.h, cardViewport)
     ),
     floatingHost
   ) : null;
@@ -14493,7 +14689,8 @@ const dictionaries = {
     apply: 'Apply', defaultModel: 'Using the current default model', ready: 'Ready', minimized: 'Expand',
     'models.loading': 'Loading…', 'models.empty': 'No available models', 'models.disconnected': 'Not connected', 'model.provider': 'Provider', 'model.model': 'Model',
     'model.manual': 'Manual', 'effort.label': 'Reasoning',
-    'effort.follow': 'Default', 'effort.followNamed': 'Default ({effort})',
+    'summary.sections': 'Report sections', 'summary.overview': 'Overview',
+    'effort.follow': 'Default', 'effort.unspecified': 'Reasoning effort unspecified', 'effort.unrecognized': 'Unrecognized reasoning levels',
     'pan.on': 'Pan: on', 'pan.off': 'Pan: off', 'resize.panes': 'Resize the tools pane by dragging or using the arrow keys',
     'recent.title': 'Recent papers', 'recent.empty': 'No recent papers yet — open a PDF or text file.',
     'recent.remove': 'Remove', 'recent.opened': 'Opened from recent list.',
@@ -14689,7 +14886,8 @@ const dictionaries = {
     apply: '应用', defaultModel: '使用当前默认模型', ready: '就绪', minimized: '展开',
     'models.loading': '加载中…', 'models.empty': '暂无可用模型', 'models.disconnected': '未连接', 'model.provider': '服务商', 'model.model': '模型',
     'model.manual': '手动输入', 'effort.label': '推理强度',
-    'effort.follow': '默认', 'effort.followNamed': '默认（{effort}）',
+    'summary.sections': '论文章节', 'summary.overview': '概述',
+    'effort.follow': '默认', 'effort.unspecified': '未指定推理强度', 'effort.unrecognized': '暂无法识别推理档位',
     'pan.on': '拖动漫游：开', 'pan.off': '拖动漫游：关', 'resize.panes': '拖动或使用方向键调整功能栏大小',
     'recent.title': '近期阅读', 'recent.empty': '暂无记录——打开一个 PDF 或文本文件后会显示在这里。',
     'recent.remove': '移除', 'recent.opened': '已从近期阅读打开。',

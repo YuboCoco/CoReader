@@ -1,9 +1,10 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { uiToneClass } from './ui-themes.mjs';
 import { UiToneSelect } from './ui-tone-select.jsx';
 import { connectionNames } from '../model-capabilities.mjs';
 import { AccountConnections, prepareAccountFaces, preloadAccountIcons } from './account-connections.jsx';
 import { settingsData } from './settings-data.mjs';
+import { modelEffortsStore } from './model-efforts.mjs';
 import { ModelSettings } from './settings.jsx';
 import { glassTintPreference, primeGlassSurface } from './liquid-glass.mjs';
 import {
@@ -62,6 +63,8 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
   const [problem, setProblem] = useState('');
   const [connections, setConnections] = useState(() => knownConnections(data.connections.peek()));
   const [account, setAccount] = useState(data.account.peek);
+  const effortStore = modelEffortsStore(api);
+  const effortVersion = useSyncExternalStore(effortStore.subscribe, effortStore.getVersion);
   const [accountPending, setAccountPending] = useState('');
   const [accountProblem, setAccountProblem] = useState(null);
   const [updating, setUpdating] = useState(0);
@@ -143,6 +146,43 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
     });
   }, [data, modelsMounted]);
 
+  // Per-model effort probes patch the shared connections snapshot. Merge only
+  // those capability fields so pending local connection edits survive.
+  useEffect(() => {
+    if (!effortVersion) return;
+    const entries = data.connections.peek();
+    if (!Array.isArray(entries)) return;
+    const patched = knownConnections(entries).workbuddy;
+    if (!patched) return;
+    setConnections((previous) => {
+      const current = previous.workbuddy;
+      if (!current) return previous;
+      const keys = ['efforts', 'defaultEffort', 'unrecognizedEfforts', 'toggleOnly'];
+      let changed = false;
+      const models = (current.models || []).map((oldModel) => {
+        const nextModel = (patched.models || []).find((item) => item.id === oldModel.id);
+        if (!nextModel) return oldModel;
+        const merged = { ...oldModel };
+        let local = false;
+        for (const key of keys) {
+          const hasNext = Object.hasOwn(nextModel, key);
+          const hasOld = Object.hasOwn(merged, key);
+          if (!hasNext && !hasOld) continue;
+          if ((hasNext && !hasOld) || JSON.stringify(merged[key]) !== JSON.stringify(nextModel[key])) {
+            if (hasNext) merged[key] = nextModel[key];
+            else delete merged[key];
+            local = true;
+          }
+        }
+        if (!local) return oldModel;
+        changed = true;
+        return merged;
+      });
+      if (!changed) return previous;
+      return { ...previous, workbuddy: { ...current, models } };
+    });
+  }, [effortVersion, data]);
+
   useEffect(() => {
     const nextTab = ['models', 'display', 'reading'].includes(initialTab) ? initialTab : 'models';
     setTab(nextTab);
@@ -172,6 +212,7 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
 
   async function refresh(provider, force = true) {
     connectionUpdates.current[provider] = true;
+    const finish = provider === 'workbuddy' && force ? effortStore.beginConnectionChange() : null;
     setUpdating((count) => count + 1);
     try {
       const connection = await api.getModelConnection(provider, force);
@@ -179,17 +220,20 @@ export function ModelCenter({ api = window.reader, version, availableUpdate, ini
       onConnectionsChange();
       return connection;
     } finally {
+      finish?.();
       if (mounted.current) setUpdating((count) => count - 1);
     }
   }
 
   async function update(provider, input) {
     connectionUpdates.current[provider] = true;
+    const finish = provider === 'workbuddy' ? effortStore.beginConnectionChange() : null;
     setUpdating((count) => count + 1);
     try {
       applyConnection(await api.updateModelConnection(provider, input));
       onConnectionsChange();
     } finally {
+      finish?.();
       if (mounted.current) setUpdating((count) => count - 1);
     }
   }

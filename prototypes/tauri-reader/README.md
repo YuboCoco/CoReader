@@ -1,6 +1,6 @@
 # CoReader Rust 阅读预览
 
-Electron 与独立 Tauri 预览共用 `src/renderer/main.jsx` 和正式阅读器界面。Tauri 通过桌面接口调用 Rust 宿主和本机任务服务。PDFium 单 worker 默认绘制页面，PDF.js 提供正文文字层，也可手动切换或在 PDFium 故障时回退。预览从系统文件选择器或原生拖放打开 PDF。
+项目仅维护 Rust/Tauri 客户端，正式阅读器入口为 `prototypes/tauri-reader/index.html`、`app.jsx`，动态挂载 `src/renderer/main.jsx` 与 `src/renderer/reader-view.js`。Tauri 通过桌面接口调用 Rust 宿主和本机任务服务。PDFium 单 worker 默认绘制页面，PDF.js 提供正文文字层，也可手动切换或在 PDFium 故障时回退。预览从系统文件选择器或原生拖放打开 PDF。
 
 ## 构建与启动
 
@@ -80,4 +80,4 @@ Rust 直接读取隔离库原有的 `parallel_translations`、`parallel_hidden` 
 
 `--shell-only` 冒烟测试论文库、模型中心、PDF 和原生全屏。可额外传入 `--headless` 用 Edge 检查界面加载。其余验收需要真实 WebView2。
 
-厂商 OAuth 与订阅接入属于后续批次。当前预览验收平台为 Windows WebView2。日常 Electron 启动命令为 `npm run dev`。
+厂商 OAuth 与订阅接入属于后续批次。当前预览验收平台为 Windows WebView2。日常启动命令为 `npm run dev`（等价于 `npm run dev:tauri-preview`）。

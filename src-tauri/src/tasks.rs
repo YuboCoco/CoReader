@@ -1,7 +1,7 @@
 use crate::http_client::{self, HttpRequest};
 use crate::library::Library;
 use crate::local_inference::LocalInference;
-use crate::models::{local_model_label, normalize_local_model_id, ModelCenter};
+use crate::models::{local_model_label, normalize_local_model_id, AgentModelEvent, ModelCenter};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,6 +33,73 @@ struct ProgressState {
     phase: String,
     text: String,
     preview: Option<String>,
+    activity: Option<Value>,
+}
+
+struct AgentActivity {
+    started: Instant,
+    seq: u64,
+    summary_seq: u64,
+    summary: String,
+    summary_len: usize,
+    truncated: bool,
+    steps: Vec<&'static str>,
+}
+
+impl AgentActivity {
+    fn new() -> Self {
+        Self { started: Instant::now(), seq: 0, summary_seq: 0, summary: String::new(),
+            summary_len: 0, truncated: false, steps: Vec::new() }
+    }
+
+    fn append_summary(&mut self, text: &str) {
+        for character in text.chars() {
+            if self.summary_len == 4096 {
+                self.truncated = true;
+                break;
+            }
+            self.summary.push(character);
+            self.summary_len += 1;
+        }
+    }
+
+    fn summary_event(&mut self, event: AgentModelEvent<'_>) {
+        match event {
+            AgentModelEvent::SummaryDelta { seq, text } if seq > self.summary_seq => {
+                self.summary_seq = seq;
+                self.append_summary(text);
+            }
+            AgentModelEvent::SummarySnapshot(text) => {
+                self.summary.clear();
+                self.summary_len = 0;
+                self.truncated = false;
+                self.append_summary(text);
+            }
+            _ => {}
+        }
+    }
+
+    fn snapshot(&mut self, done: bool) -> Value {
+        self.seq += 1;
+        let steps: Vec<_> = self.steps.iter().enumerate().map(|(index, id)| {
+            json!({ "id": id, "state": if done || index + 1 < self.steps.len() { "done" } else { "active" } })
+        }).collect();
+        json!({ "version": 1, "seq": self.seq, "steps": steps, "summary": self.summary,
+            "truncated": self.truncated, "elapsedMs": self.started.elapsed().as_millis() as u64 })
+    }
+
+    fn publish(&mut self, job: &Arc<Mutex<JobState>>, cancel: &AtomicBool, phase: &'static str, preview: &str) {
+        if matches!(phase, "retrieving" | "waiting" | "answering") && self.steps.last() != Some(&phase) {
+            self.steps.push(phase);
+        }
+        let snapshot = self.snapshot(false);
+        if let Ok(mut job) = job.lock() {
+            if !cancel.load(Ordering::Acquire) {
+                job.progress = Some(ProgressState { phase: phase.into(), text: preview.into(),
+                    preview: None, activity: Some(snapshot) });
+            }
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -178,7 +245,11 @@ impl TaskManager {
                 st.done,
                 st.progress
                     .as_ref()
-                    .map(|p| json!({ "phase": p.phase, "text": p.text, "preview": p.preview })),
+                    .map(|p| {
+                        let mut progress = json!({ "phase": p.phase, "text": p.text, "preview": p.preview });
+                        if let Some(activity) = &p.activity { progress["activity"] = activity.clone(); }
+                        progress
+                    }),
                 st.result.clone(),
                 st.error.clone(),
             )
@@ -214,6 +285,7 @@ impl TaskManager {
                     phase: phase.to_string(),
                     text: text.to_string(),
                     preview: None,
+                    activity: None,
                 });
             }
         }
@@ -393,9 +465,7 @@ impl TaskManager {
         if input_budget < 256 {
             return Err("模型上下文窗口太小，无法分析论文。".into());
         }
-        let report_prompt = format!(
-            "你是学术论文精读助手。只根据给出的材料，以简体中文 Markdown 输出分析。依次写：论文概览与贡献、方法与关键公式、实验设置与结果、局限与复现。优先给出可核实的细节和实验数值，概览先写，材料未提供的内容明确说明。{MATH_FORMAT}"
-        );
+        let report_prompt = summary_report_prompt(None);
         let body_tokens = summary_tokens(&body);
         let can_direct = body_tokens <= input_budget.min(16_000);
         let chunk_budget = if can_direct {
@@ -445,7 +515,7 @@ impl TaskManager {
         if !retry {
             let pending: Vec<_> = (0..total).filter(|&index| draft.notes[index].is_none()).collect();
             let chunk_prompt = format!(
-                "从论文片段中提取精简要点以供后续汇总。保留关键方法、定义、实验指标与数值、局限。只记录片段提供的信息，避免复述。{MATH_FORMAT}"
+                "从论文片段中提取精简要点以供后续汇总。保留关键方法、定义、实验指标与数值、局限，以及片段中已有的可迁移设计、失败案例和作者未来工作。只记笔记，不生成报告章节。只记录片段提供的信息，避免复述。{MATH_FORMAT}"
             );
             let map_deadline = began + Duration::from_secs(300);
             let note_limit = (report_limit / 3).clamp(128, 1200) as u32;
@@ -540,9 +610,7 @@ impl TaskManager {
         let notes = draft.notes.iter().enumerate().filter_map(|(index, note)| {
             note.as_deref().map(|note| format!("### 片段 {}\n{}", index + 1, summary_prefix(note, per_note)))
         }).collect::<Vec<_>>().join("\n\n");
-        let synth_prompt = format!(
-            "{report_prompt}\n将分段笔记综合成一份连贯的正文分析。已提炼 {completed}/{total} 段，若覆盖不完整，请明确说明。"
-        );
+        let synth_prompt = summary_report_prompt(Some((completed, total)));
         let out = self.stream_summary(
             sel, key, &synth_prompt, &notes, report_limit as u32, cancel, job,
             "synthesizing", &format!("正在汇总报告，已提炼 {completed}/{total} 段"),
@@ -581,7 +649,7 @@ impl TaskManager {
                     && !cancel.load(Ordering::Acquire) {
                     if let Ok(mut st) = job.lock() {
                         st.progress = Some(ProgressState {
-                            phase: phase.into(), text: label.into(), preview: Some(preview.into()),
+                            phase: phase.into(), text: label.into(), preview: Some(preview.into()), activity: None,
                         });
                     }
                     last = Some(now);
@@ -1146,7 +1214,8 @@ impl TaskManager {
         if question.is_empty() {
             return Err("请输入要询问的问题。".into());
         }
-        Self::set_progress(job, cancel, "retrieving", "正在检索论文相关段落…");
+        let mut activity = AgentActivity::new();
+        activity.publish(job, cancel, "retrieving", "");
         let pages = input
             .get("pages")
             .and_then(Value::as_array)
@@ -1172,29 +1241,34 @@ impl TaskManager {
             .collect::<Vec<_>>()
             .join("\n\n");
 
-        Self::set_progress(job, cancel, "answering", "正在结合原文生成回答…");
+
         let prompt = format!(
             "历史对话：\n{recent_hist}\n\n检索到的论文原文：\n{snippets}\n\n用户问题：{question}\n\n请基于上述论文原文用简体中文回答，并在引用处标注页码（如 [p.3]）。"
         );
-        let mut last_progress = None;
-        let mut last_preview = String::new();
-        let out = self.models.complete_with_progress(
-            sel,
-            key,
+        let mut last_progress = Instant::now();
+        let mut preview = String::new();
+        let mut phase = "waiting";
+        activity.publish(job, cancel, phase, "");
+        let out = self.models.complete_agent(
+            sel, key,
             &format!(
                 "{AGENT_PROMPT} {MATH_FORMAT}\n回答完成后另起一行，先输出 {AGENT_FOLLOWUP_MARKER}，接着输出 JSON 字符串数组，恰好包含三条简短、互不重复、紧扣本轮回答和论文原文的追问。不要使用 Markdown 代码围栏。"
             ),
-            &json!(prompt),
-            None,
-            Some(cancel),
-            Some(4096),
-            |text| {
-                let now = Instant::now();
-                let preview = split_agent_answer(text, true).0;
-                if preview != last_preview && last_progress.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(100)) {
-                    Self::set_progress(job, cancel, "answering", preview);
-                    preview.clone_into(&mut last_preview);
-                    last_progress = Some(now);
+            &json!(prompt), cancel,
+            |event| {
+                let before = phase;
+                let first_summary = activity.summary.is_empty();
+                match event {
+                    AgentModelEvent::AnswerPreview(answer) => {
+                        split_agent_answer(answer, true).0.clone_into(&mut preview);
+                        if !preview.trim().is_empty() { phase = "answering"; }
+                    }
+                    summary => activity.summary_event(summary),
+                }
+                if phase != before || (first_summary && !activity.summary.is_empty())
+                    || last_progress.elapsed() >= Duration::from_millis(100) {
+                    activity.publish(job, cancel, phase, &preview);
+                    last_progress = Instant::now();
                 }
             },
         )?;
@@ -1215,7 +1289,11 @@ impl TaskManager {
             "quotes": input["quotes"].as_array().map(|items| items.iter().take(6).collect::<Vec<_>>()).unwrap_or_default(),
             "followUps": followups,
             "metadata": make_meta(&out.actual_model),
+            "activity": activity.snapshot(true),
         });
+        // Linearize cancellation against the successful history write.
+        let _state = job.lock().map_err(|_| "任务状态不可用。")?;
+        if cancel.load(Ordering::Acquire) { return Err("任务已取消。".into()); }
         let saved = self.library.append_agent_turn(paper, &turn)?;
         Ok(json!({ "ok": true, "turn": saved }))
     }
@@ -1307,6 +1385,20 @@ fn extract_references_section(text: &str) -> String {
         text
     };
     slice.chars().take(40_000).collect()
+}
+
+fn summary_report_prompt(coverage: Option<(usize, usize)>) -> String {
+    let mut prompt = format!(
+        "你是学术论文精读助手。只根据给出的材料，以简体中文 Markdown 输出分析。按顺序使用五个同级二级标题，标题不加编号：\n\
+         ## 论文概览与贡献\n## 方法与关键公式\n## 实验设置与结果\n## 局限与复现\n## 可借鉴/改进的方向\n\
+         优先写可核实的细节和实验数值。局限与复现写已知边界、必要参数和复现条件。最后一节根据文中的具体方法、实验或局限，写可迁移做法和可验证的改进假设。优先选最有价值的 2–4 条，材料不足时可以少写。每条用短小标题交代依据、适用条件、具体行动与验证方法。区分论文已报告事实、作者明确提出的未来工作和推导建议。不可把建议写成论文结论，不预设读者研究方向，不虚构数据、引文、章节号或提升幅度。证据不足时说明缺口。{MATH_FORMAT}"
+    );
+    if let Some((completed, total)) = coverage {
+        prompt.push_str(&format!(
+            "\n将分段笔记综合成一份连贯的正文分析。已提炼 {completed}/{total} 段，若覆盖不完整，请明确说明。"
+        ));
+    }
+    prompt
 }
 
 fn summary_token_units(ch: char) -> usize {
@@ -1551,6 +1643,25 @@ fn extract_page_citations(answer: &str, max_page: usize) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_activity_accumulates_without_a_poll_and_final_snapshot_wins() {
+        let mut activity = AgentActivity::new();
+        activity.steps.extend(["retrieving", "waiting", "answering"]);
+        activity.summary_event(AgentModelEvent::SummaryDelta { seq: 1, text: "重复" });
+        activity.summary_event(AgentModelEvent::SummaryDelta { seq: 2, text: "重复" });
+        activity.summary_event(AgentModelEvent::SummaryDelta { seq: 2, text: "迟到" });
+        let progress = activity.snapshot(false);
+        assert_eq!(progress["summary"], "重复重复");
+        assert_eq!(progress["steps"][2]["state"], "active");
+        activity.summary_event(AgentModelEvent::SummarySnapshot("完整摘要"));
+        let final_activity = activity.snapshot(true);
+        assert_eq!(final_activity["summary"], "完整摘要");
+        assert!(final_activity["steps"].as_array().unwrap().iter().all(|step| step["state"] == "done"));
+        activity.summary_event(AgentModelEvent::SummarySnapshot(&"🧪".repeat(5000)));
+        assert_eq!(activity.summary.chars().count(), 4096);
+        assert!(activity.truncated);
+    }
 
     #[test]
     fn agent_followups_keep_metadata_out_of_the_answer_and_fill_missing_items() {
@@ -1851,5 +1962,21 @@ mod tests {
         assert_eq!(local_model_label("haidass-translate-143m"), Some("Haidass-Translate-143M"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn final_summary_prompt_has_one_fifth_section_for_direct_synthesis_and_retry() {
+        let heading = "## 可借鉴/改进的方向";
+        for (coverage, expected) in [
+            (None, None),
+            (Some((6, 6)), Some("6/6")),
+            (Some((3, 6)), Some("3/6")),
+        ] {
+            let prompt = summary_report_prompt(coverage);
+            assert_eq!(prompt.matches(heading).count(), 1);
+            assert!(prompt.find("## 局限与复现").unwrap() < prompt.find(heading).unwrap());
+            if let Some(expected) = expected {
+                assert!(prompt.contains(expected));
+            }
+        }
     }
 }

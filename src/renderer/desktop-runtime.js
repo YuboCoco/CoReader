@@ -4,13 +4,19 @@ import 'pdfjs-dist/legacy/web/pdf_viewer.css';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
 import { connectionNames } from '../model-capabilities.mjs';
+import { trackForegroundReading } from './reading-activity.mjs';
 import { settingsData } from './settings-data.mjs';
 import { extractPaperMetadata } from './pdf-metadata.mjs';
-import { electronReaderDesktop, paperId } from './platform/reader-desktop.mjs';
+import { readerDesktopAdapter, paperId } from './platform/reader-desktop.mjs';
 
 export { katex };
 const api = window.reader;
-export const readerDesktop = api && electronReaderDesktop(api, location.href);
+export const readerDesktop = api && readerDesktopAdapter(api, location.href);
+export function beginReadingActivity(id) {
+  if (!paperId.test(id) || typeof api?.readingTick !== 'function') return;
+  return trackForegroundReading(id, input => readerDesktop.readingTick(input));
+}
+
 const prefix = 'elr.';
 const cache = new Map();
 const pendingMarkWrites = new Map();

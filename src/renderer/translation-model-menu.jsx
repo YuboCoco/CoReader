@@ -1,5 +1,7 @@
 import React, { useEffect, useId } from 'react';
-import { availableEfforts, effortLabels } from '../model-capabilities.mjs';
+import { resolveEffort, effortLabels } from '../model-capabilities.mjs';
+import { invalidSavedEffort } from './model-efforts.mjs';
+import { useModelEfforts } from './model-efforts-hook.js';
 import './translation-model-menu.css';
 
 export function TranslationModelMenu({ providers, model, entry, onChange, t, embedded = false, disabled = false,
@@ -7,17 +9,18 @@ export function TranslationModelMenu({ providers, model, entry, onChange, t, emb
   const id = useId();
   useEffect(() => { if (embedded) void onOpen?.(); }, [embedded, onOpen]);
   const selectionLabel = entry?.name || followLabel;
-  const efforts = entry && model.provider !== 'local' ? availableEfforts(model.provider, entry.id, entry) : null;
-  const effort = efforts?.ids.includes(model.reasoningEffort) ? model.reasoningEffort : 'default';
-  const defaultLabel = efforts?.defaultId
-    ? t('effort.followNamed', { effort: effortLabels[efforts.defaultId] })
-    : t('effort.follow');
+  const service = useModelEfforts(typeof window !== 'undefined' ? window.reader : null, model?.provider, entry,
+    { active: Boolean(entry) });
+  const activeEntry = service.entry || entry;
+  const efforts = resolveEffort(model?.provider, activeEntry?.id, activeEntry, model?.reasoningEffort);
+  const showEffort = service.loading || service.failed || service.status === 'none'
+    || efforts.ids.length > 0 || efforts.source === 'unrecognized';
 
   const modelOption = (label, provider, option) => {
     const checked = option ? model?.provider === provider && model?.model === option.id : !model;
     return <label className="elr-translation-model-option" key={option?.id || id}>
       <input type="radio" name={id} checked={checked} disabled={disabled} onChange={() => onChange(option ? {
-        provider, model: option.id, ...(provider === 'local' ? {} : { reasoningEffort: 'default' }),
+        provider, model: option.id,
       } : null)} />
       <span>{label}</span>
       <span className="elr-translation-model-check" aria-hidden="true">✓</span>
@@ -41,13 +44,24 @@ export function TranslationModelMenu({ providers, model, entry, onChange, t, emb
           {models.map((option) => modelOption(option.name || option.id, provider, option))}
         </div>)}
       </div>
-      {efforts?.ids.length > 0 && <label className="elr-translation-model-effort">
+      {showEffort && <label className="elr-translation-model-effort">
         <span>{t('effort.label')}</span>
-        <select value={effort} disabled={disabled} onChange={(event) => onChange({ ...model, reasoningEffort: event.target.value })}>
-          <option value="default">{defaultLabel}</option>
-          {efforts.ids.map((value) => <option value={value} key={value}>{effortLabels[value]}</option>)}
-        </select>
+        {service.loading ? <strong>正在读取推理档位…</strong>
+          : service.failed ? <span className="elr-translation-model-effort-failed">
+            <strong>无法读取推理档位</strong>
+            <button type="button" className="elr-btn" onClick={service.retry}>{t('retry')}</button>
+          </span>
+            : service.status === 'none' ? <strong>{service.toggleOnly ? '仅支持开关' : '无可调档位'}</strong>
+              : efforts.ids.length < 2 ? <strong>{effortLabels[efforts.id] || t('effort.unrecognized')}</strong>
+                : <select value={efforts.id} disabled={disabled} onChange={(event) => onChange({ ...model, reasoningEffort: event.target.value })}>
+                  {!efforts.id && <option value="" disabled>{t('effort.unspecified')}</option>}
+                  {efforts.ids.map((value) => <option value={value} key={value}>{effortLabels[value]}</option>)}
+                </select>}
       </label>}
+      {invalidSavedEffort(model?.provider, model?.reasoningEffort, efforts, service.status) && <div className="elr-translation-model-effort">
+        <span>已保存的推理强度不可用</span>
+        <button type="button" className="elr-btn" disabled={disabled} onClick={() => onChange({ ...model, reasoningEffort: '' })}>清除旧档位</button>
+      </div>}
     </div>
   </>;
 }

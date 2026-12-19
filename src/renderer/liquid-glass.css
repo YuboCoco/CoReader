@@ -94,10 +94,32 @@ html:root :is(.elr-zoom-menu, .elr-reader-options)[data-elr-liquid][data-elr-liq
     backdrop-filter: var(--elr-frosted-filter);
     box-shadow: var(--elr-card-edge-gloss), var(--elr-card-depth);
 
-    /* Keep overlapping floating surfaces on independent compositing layers.
-       Clip the filtered paint only, leaving the outer shadow and grips intact. */
-    &[data-elr-floating-card]:not(.is-compare-hidden) {
-      will-change: transform;
+    /* Floating cards can cross the dock. Keep their backdrop in one rounded
+       box, with the contact shadow and resize handles on the outer card. */
+    &[data-elr-floating-card]:not(.is-collapsed, .over-below, :has(.elr-clock-card.is-chrome-hidden)) {
+      isolation: isolate;
+      background: transparent;
+      backdrop-filter: none;
+      box-shadow: var(--elr-card-depth);
+
+      &[data-elr-liquid-ink="dark"] {
+        --elr-card-edge-gloss:
+          inset 1px 1px 3px -1px rgb(232 246 255 / .54),
+          inset 0 0 0 1px rgb(31 49 65 / .15);
+      }
+
+      &::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: -1;
+        pointer-events: none;
+        border-radius: inherit;
+        clip-path: inset(0 round var(--elr-sec-radius, 15px));
+        background: var(--elr-frosted-background);
+        backdrop-filter: var(--elr-frosted-filter);
+        box-shadow: var(--elr-card-edge-gloss);
+      }
     }
 
     &.is-collapsed:not(.is-merge-target, .over-above, .over-below) {
@@ -122,7 +144,7 @@ html:root :is(.elr-zoom-menu, .elr-reader-options)[data-elr-liquid][data-elr-liq
     }
   }
 
-  html:root :is(.elr-sec, .elr-pdf-outline)[data-elr-card-edge-ready][data-elr-liquid][data-elr-liquid-ink]:not(
+  html:root :is(.elr-sec:where([data-elr-docked-card]), .elr-pdf-outline)[data-elr-card-edge-ready][data-elr-liquid][data-elr-liquid-ink]:not(
     .is-collapsed, .is-held-card, .dragging, .is-merge-target, .is-resizing-edge, [data-elr-folding],
     [data-elr-fold-preview], [data-elr-split-target], :has(.elr-clock-card.is-chrome-hidden)) {
     isolation: isolate;
@@ -201,7 +223,7 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
 
 @media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
   /* Reuse the parent's blur, including controls nested in a font-size group. */
-  html:root :is(.elr-agent-send > .elr-btn, .elr-agent-actions > .elr-agent-summarize,
+  html:root :is(.elr-agent-send > .elr-agent-submit,
     .elr-sec[data-elr-liquid] :is(.elr-sel-actions .elr-btn, .elr-selection-copy, .elr-analysis-actions .elr-analysis-icon,
       .elr-notes-actions > .elr-notes-accent, .elr-notes-top .elr-notes-new),
     .elr-popup[data-elr-liquid] .elr-popup-head .elr-inline-control,
@@ -342,7 +364,7 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
 @media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) and (forced-colors: none) {
   /* The tint and blur share the content box, including for active stack members. */
   html:root .elr-sec:is([data-elr-docked-card], [data-elr-floating-card])[data-elr-liquid][data-elr-liquid-ink] {
-    :is(.elr-out, .elr-agent-feed, .elr-sel-text, .elr-recent-list, .elr-recent-empty,
+    :is(.elr-out, .elr-sel-text, .elr-recent-list, .elr-recent-empty,
       .elr-terms-text, .elr-terms-empty, .elr-album-empty, .elr-ambient-body, .elr-notes-document, .elr-detail-content,
       .elr-marks-list, .elr-marks-empty, .elr-clock-card:not(.is-chrome-hidden) .elr-clock-stage) {
       background: var(--elr-card-glass-content);
@@ -354,7 +376,7 @@ html:root [data-elr-liquid][data-elr-liquid-ink][data-elr-liquid-strong-labels] 
       box-shadow: var(--elr-card-glass-panel-shadow, var(--elr-settings-track-rim));
     }
 
-    :is(.elr-agent-compose textarea, .elr-sel-edit) {
+    .elr-sel-edit {
       background: var(--elr-card-glass-input, var(--elr-card-glass-field));
       border-color: var(--elr-card-glass-input-edge, var(--elr-card-glass-inner-edge));
       backdrop-filter: var(--elr-card-glass-panel-filter, none);

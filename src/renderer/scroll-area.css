@@ -1,0 +1,108 @@
+/* Only mounted, eligible scrollers surrender their native gutter. */
+[data-co-scroll][data-co-scroll] {
+  scrollbar-width: none !important;
+  scrollbar-gutter: auto !important;
+}
+[data-co-scroll]::-webkit-scrollbar { display: none !important; }
+[data-co-scroll="menu"][data-co-scroll] { padding-inline-end: max(10px, var(--co-menu-padding, 0px)); }
+
+/* An isolated, unstyled native measurement. The probe is removed after each read. */
+.co-scroll-probe {
+  all: initial; display: block; position: fixed; inset: -1000px auto auto -1000px;
+  visibility: hidden; pointer-events: none; width: 100px; height: 100px;
+  overflow: scroll; scrollbar-width: auto; scrollbar-gutter: auto; contain: strict;
+}
+.co-scroll-layer {
+  position: fixed; inset: 0 auto auto 0; width: 0; height: 0;
+  z-index: 80; pointer-events: none; overflow: visible;
+}
+body > .co-scroll-layer { z-index: 100; }
+.co-scroll-bar {
+  --co-thickness: 4px; --co-alpha: 30%;
+  position: absolute; opacity: 0; pointer-events: none;
+  transition: opacity 200ms;
+}
+.co-scroll-bar[data-classic="true"] { --co-alpha: 40%; }
+.co-scroll-bar[data-show="true"] { opacity: 1; transition-duration: 0ms; }
+.co-scroll-bar[data-hot="true"] { --co-thickness: 8px; --co-alpha: 50%; }
+.co-scroll-bar[data-drag="true"] { --co-alpha: 60%; }
+.co-scroll-bar[data-axis="y"] { width: 16px; height: calc(var(--co-track) + 6px); }
+.co-scroll-bar[data-axis="x"] { height: 16px; width: calc(var(--co-track) + 6px); }
+.co-scroll-lane, .co-scroll-thumb {
+  position: absolute; border-radius: 100px;
+  transition: width 150ms, height 150ms, background-color 150ms;
+}
+.co-scroll-lane { background-color: transparent; }
+.co-scroll-bar[data-hot="true"] .co-scroll-lane {
+  background-color: color-mix(in srgb, var(--co-ink, CanvasText) 6%, transparent);
+}
+.co-scroll-bar[data-axis="y"] .co-scroll-lane { top: 3px; right: 3px; height: var(--co-track); width: var(--co-thickness); }
+.co-scroll-bar[data-axis="x"] .co-scroll-lane { left: 3px; bottom: 3px; width: var(--co-track); height: var(--co-thickness); }
+.co-scroll-bar[data-menu="true"][data-axis="y"] .co-scroll-lane { right: 4px; }
+.co-scroll-thumb {
+  background-color: color-mix(in srgb, var(--co-ink, CanvasText) var(--co-alpha), transparent);
+  pointer-events: auto; touch-action: none;
+}
+.co-scroll-bar[data-axis="y"] .co-scroll-thumb {
+  top: 0; right: 0; width: 100%; height: var(--co-size); transform: translateY(var(--co-offset));
+}
+.co-scroll-bar[data-axis="x"] .co-scroll-thumb {
+  left: 0; bottom: 0; height: 100%; width: var(--co-size); transform: translateX(var(--co-offset));
+}
+.co-scroll-bar[data-hot="true"] .co-scroll-lane { pointer-events: auto; touch-action: none; }
+.co-scroll-bar[data-stuck="true"][data-hot="false"] .co-scroll-thumb {
+  background: #d6d6d6; box-shadow: 0 0 0 2px var(--co-surface, Canvas);
+}
+.co-scroll-bar[data-stuck="true"][data-dark="true"][data-hot="false"] .co-scroll-thumb { background: #81858a; }
+.co-scroll-ticks { position: absolute; inset: 3px 0; }
+.co-scroll-ticks[data-kind="search"]:has(.co-scroll-tick) { opacity: 1; }
+.co-scroll-bar:has(.co-scroll-ticks[data-kind="search"] > .co-scroll-tick) { opacity: 1; }
+.co-scroll-tick {
+  position: absolute; top: calc(var(--co-tick-y) - 5px);
+  right: 10px; height: 13px; width: calc(var(--co-tick-width) + 6px); pointer-events: auto;
+}
+.co-scroll-tick::after {
+  content: ""; position: absolute; right: 4px; top: 5px; height: 3px;
+  width: var(--co-tick-width); border-radius: 100px;
+  background-color: color-mix(in srgb, var(--co-ink, CanvasText) 22%, transparent);
+  transition: width 180ms, background-color 180ms;
+}
+.co-scroll-tick[data-current="true"]::after {
+  background-color: color-mix(in srgb, var(--co-ink, CanvasText) 55%, transparent);
+}
+.co-scroll-ticks[data-kind="search"] .co-scroll-tick { right: 0; height: 14px; }
+.co-scroll-ticks[data-kind="search"] .co-scroll-tick::after {
+  right: 1px; height: 4px; background: var(--co-accent, Highlight); opacity: .56;
+}
+.co-scroll-ticks[data-kind="search"] .co-scroll-tick[data-current="true"]::after { opacity: 1; }
+.co-scroll-ticks[data-kind="search"] .co-scroll-tick:hover::after { width: 16px; }
+.co-scroll-bar[data-drag="true"] .co-scroll-tick { pointer-events: none; }
+.co-scroll-preview, .co-scroll-group {
+  position: absolute; z-index: 2; pointer-events: none; transform: translateY(-50%);
+}
+.co-scroll-preview {
+  box-sizing: border-box; padding: 16px; border-radius: 18px; overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--co-ink, CanvasText) 15%, transparent);
+  background: var(--co-surface, Canvas); color: var(--dsw-alias-label-primary, CanvasText);
+  box-shadow: 0 6px 18px rgb(0 0 0 / .16);
+  font-size: 13px; line-height: 1.4;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+.co-scroll-preview[hidden], .co-scroll-bar[hidden] { display: none; }
+.co-scroll-preview small { float: right; margin-left: 8px; opacity: .7; }
+.co-scroll-preview strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.co-scroll-preview mark { background: color-mix(in srgb, var(--co-accent, Highlight) 30%, transparent); color: inherit; }
+.co-scroll-group {
+  right: 25px; opacity: 0; white-space: nowrap; padding: 9px 14px; border-radius: 999px;
+  background: #272b31; color: #fff; font-size: 15px; font-weight: 600; transition: opacity 140ms;
+}
+.co-scroll-group[data-show="true"] { opacity: 1; }
+@media (forced-colors: active), (hover: none) and (pointer: coarse) {
+  [data-co-scroll][data-co-scroll] { scrollbar-width: auto !important; }
+  [data-co-scroll]::-webkit-scrollbar { display: revert !important; }
+  .co-scroll-layer { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .co-scroll-layer, .co-scroll-layer * { transition: none !important; }
+}

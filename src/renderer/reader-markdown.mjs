@@ -251,7 +251,7 @@ export function renderFormulaHeader(entry) {
     h('summary', null, '查看文字提取结果'), h('code', null, original)) : null;
 }
 
-export function renderMarkdown(text, inline = renderInline) {
+export function renderMarkdown(text, inline = renderInline, onHeading) {
   const lines = String(text ?? '').split(/\r?\n/);
   const nodes = [];
   let list;
@@ -311,7 +311,9 @@ export function renderMarkdown(text, inline = renderInline) {
     const heading = /^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/.exec(line);
     if (heading) {
       flush();
-      nodes.push(h('h' + Math.max(2, heading[1].length), { key }, inline(heading[2].replace(/[ \t]+#+$/, ''))));
+      const title = heading[2].replace(/[ \t]+#+$/, '');
+      onHeading?.({ index: nodes.length, level: heading[1].length, title });
+      nodes.push(h('h' + Math.max(2, heading[1].length), { key }, inline(title)));
       continue;
     }
     const bullet = /^\s*[-*]\s+([\s\S]*)$/.exec(line);
@@ -330,6 +332,52 @@ export function renderMarkdown(text, inline = renderInline) {
   }
   flush();
   return nodes;
+}
+
+export function renderReportMarkdown(text) {
+  const headings = [];
+  const nodes = renderMarkdown(text, renderInline, (heading) => headings.push(heading));
+  const hasContent = (node) => node.type !== 'div' || node.props.children != null;
+  let candidates = headings;
+  if (headings.length) {
+    let level = Math.min(...headings.map(heading => heading.level));
+    const top = headings.filter(heading => heading.level === level);
+    const lower = headings.filter(heading => heading.level > level);
+    if (top.length === 1 && top[0] === headings[0] && lower.length) {
+      const nextLevel = Math.min(...lower.map(heading => heading.level));
+      if (lower.filter(heading => heading.level === nextLevel).length >= 2) level = nextLevel;
+    }
+    candidates = headings.filter(heading => heading.level === level);
+  }
+  if (candidates.length < 2) {
+    candidates = nodes.flatMap((node, index) => {
+      const strong = node.type === 'p' && Array.isArray(node.props.children) && node.props.children.length === 1
+        ? node.props.children[0] : null;
+      const title = strong?.type === 'strong' && strong.props.children.every(child => typeof child === 'string')
+        ? strong.props.children.join('').trim() : '';
+      return title && title.length <= 80 ? [{ index, title }] : [];
+    });
+  }
+  const sections = [];
+  const duplicates = new Map();
+  let start = 0;
+  for (const [index, heading] of candidates.entries()) {
+    const end = candidates[index + 1]?.index ?? nodes.length;
+    const body = nodes.slice(heading.index + 1, end);
+    if (!body.some(hasContent)) continue;
+    const title = inlineTokens(heading.title).map(token => token.value).join('');
+    const count = duplicates.get(title) ?? 0;
+    duplicates.set(title, count + 1);
+    if (!sections.length && nodes.slice(0, heading.index).some(hasContent)) {
+      sections.push({ id: 'intro', title: '', nodes: nodes.slice(0, heading.index) });
+    } else if (sections.length && start < heading.index) {
+      sections.at(-1).nodes.push(...nodes.slice(start, heading.index));
+    }
+    sections.push({ id: JSON.stringify([title, count]), title, nodes: nodes.slice(heading.index, end) });
+    start = end;
+  }
+  if (sections.length && start < nodes.length) sections.at(-1).nodes.push(...nodes.slice(start));
+  return { nodes, sections: sections.filter(section => section.title).length >= 2 ? sections : [] };
 }
 
 export function renderFigureMarkdown(text) {

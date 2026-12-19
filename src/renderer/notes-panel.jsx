@@ -1,11 +1,11 @@
 import React, { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { flushNote, noteSaveCount, removeNote, subscribeNotes } from './note-drafts.mjs';
-import { electronNotesDesktop } from './platform/reader-desktop.mjs';
+import { notesDesktopAdapter } from './platform/reader-desktop.mjs';
 import './notes-panel.css';
 
 const NoteEditor = lazy(() => import('./note-editor.jsx'));
 const noteViews = new Map();
-const electronNotes = window.reader && electronNotesDesktop(window.reader);
+const electronNotes = window.reader && notesDesktopAdapter(window.reader);
 
 export const NotesPanel = React.memo(function NotesPanel({ notes = electronNotes, paper = null, page, visible = true, globalOnly = false, onSource }) {
   const viewKey = globalOnly ? 'library' : paper || 'reader';

@@ -136,55 +136,61 @@ CoReader 采用可自适应对比度的 **液态玻璃（Liquid Glass）** 视�
 
 - **离线可用**：论文导入与分类、PDF 全文搜索、高亮批注、内置离线翻译，以及查看所有已保存的译文与分析记录均完全本地运行。
 - **联网功能**：仅在调用云端模型、参考文献补链或检查 GitHub 版本更新时发起网络请求。
-- **备份与卸载**：Windows 默认数据目录为 `%APPDATA%\English Lit Reader`（PDF 位于 `papers/`，元数据位于 `library.sqlite`）。备份前先关闭应用再复制整个目录；卸载软件不会删除个人阅读数据。
+- **备份与卸载**：Windows 数据保存在 `%APPDATA%\CoReader Rust Test`（便携版位于程序旁 `data/`，PDF 位于 `papers/`，元数据位于 `library.sqlite`）。旧 Electron 版资料可用 `--migrate-electron <旧数据目录>` 非破坏合并导入。备份前先关闭应用再复制整个目录；卸载软件不会删除个人阅读数据。
 
 ---
 
 ## 从源码构建
 
-需要 **Node.js 24**。从源码启动时可先运行 `npm run dev` 预览界面，再按需下载离线模型资源：
+项目仅维护 **Rust/Tauri** 客户端，需要 **Node.js 24**、Rust 1.94+、C++ Build Tools 与 WebView2（Windows）。默认开发与构建命令进入 Tauri 链路，不再安装或启动 Electron：
 
 ```powershell
 git clone https://github.com/YuboCoco/CoReader.git
 cd CoReader
 npm ci
+npm run build
+cargo build --locked --manifest-path src-tauri/Cargo.toml
 npm run dev
 ```
 
 ### Windows x64
 
 ```powershell
+npm run prepare:pdfium
 npm run prepare:translation:win
 npm run prepare:layout:win
 npm test
-npm run package:win
+npm run build:tauri-preview
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo build --release --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-打包产物写入 `release/`，同时生成 `CoReader-latest/` 供直接运行。安装 **Inno Setup 6.7+** 后运行 `npm run installer:win` 可生成 Windows 安装程序（若 `ISCC.exe` 不在 `PATH` 中，可通过 `COREADER_ISCC` 指定路径）。打包后可运行 `node scripts/smoke-win.mjs` 进行桌面集成测试。
+打包与隔离安装验收由 Rust 工作流和 `scripts/package-rust-test-win.mjs`、`scripts/verify-rust-packages.mjs` 负责；旧数据导入可先按 `docs/CR-CLEAN-01.md` 保留的 `--migrate-electron` 说明在独立目录执行。
 
 ### macOS
-
-在 macOS 上运行以下命令（可向准备资源与打包脚本传入相同的 `arm64` 或 `x64` 指定架构）：
 
 ```sh
 npm run prepare:translation:mac
 npm run prepare:layout:mac
 npm test
-npm run package:mac
+npm run build:tauri-preview
+cargo build --release --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-构建生成 `.app`、便携 ZIP 与 DMG，可通过 `node scripts/smoke-mac.mjs release/CoReader-darwin-$(node -p process.arch)/CoReader.app` 进行验证。
+macOS 打包与包校验使用 `scripts/package-rust-mac.mjs`、`scripts/verify-rust-packages.mjs`。
 
 ### 技术栈与目录结构
 
-CoReader 基于 **Electron、React、Vite、PDF.js、SQLite** 构建，离线翻译采用本地 **llama.cpp** 运行时，PDF 版面识别使用 **ONNX Runtime**。
+CoReader 基于 **Rust/Tauri、React、Vite、PDF.js、SQLite** 构建，离线翻译采用本地 **llama.cpp** 运行时，PDF 版面识别使用 **ONNX Runtime**。
 
 | 目录 | 内容 |
 | --- | --- |
-| `src/renderer/` | 论文库、PDF 阅读、双语对照、功能卡片与设置界面 |
-| `src/` | Electron 主进程、Preload、文献存储、模型接入与分析逻辑 |
-| `scripts/` | 离线模型准备、Windows / macOS 打包与桌面验证脚本 |
-| `test/` | 解析、存储、模型适配与相册等单元测试 |
+| `prototypes/tauri-reader/` | Tauri 预览前端入口、工作区卡片、验证脚本与本地任务桥 |
+| `src/renderer/` | 论文库、PDF 阅读、双语对照、功能卡片、主题设置与界面 |
+| `src/` | 文献存储、模型接入、翻译与论文分析等共享 Node 服务 |
+| `scripts/` | 离线模型与版面资源准备、Rust 打包与验证脚本 |
+| `src-tauri/`、`crates/` | Rust 宿主、PDFium worker 与旧版数据迁移 |
+| `test/` | 解析、存储、模型适配、设置与卡片等单元测试 |
 
 ---
 

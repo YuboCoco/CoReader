@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "coreader-tauri-preview"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "base64 0.23.1",
  "dom_query",

@@ -1,7 +1,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { advertisedEfforts, claudeVersion } from './model-capabilities.mjs';
+import { advertisedEfforts, claudeVersion, documentedEfforts } from './model-capabilities.mjs';
 
 const maxModels = 1000;
 const idPattern = /^[\w][\w./:@+-]{0,199}$/;
@@ -38,7 +38,8 @@ export function normalizeModelDirectory(items, provider) {
       id, label: label || id,
       ...(images ? { images } : {}),
       ...(efforts !== null ? { efforts } : {}),
-      ...(efforts?.includes(defaultEffort) ? { defaultEffort } : {}),
+      ...(Array.isArray(declared) && declared.length && !efforts?.length && item.supportsReasoning !== false ? { unrecognizedEfforts: true } : {}),
+      ...((efforts ?? documentedEfforts(provider, id))?.includes(defaultEffort) ? { defaultEffort } : {}),
       ...(Number.isSafeInteger(contextWindow) && contextWindow >= 4096 && contextWindow <= 4000000 ? { contextWindow } : {}),
       ...(item.isDefault === true ? { isDefault: true } : {}),
     });

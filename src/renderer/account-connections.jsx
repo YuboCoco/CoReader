@@ -4,16 +4,9 @@ import { primeGlassSurface } from './liquid-glass.mjs';
 import { connectionNames } from '../model-capabilities.mjs';
 import { AccountCardRing, prepareAccountRing } from './card-ring.jsx';
 import { preloadRingIcons } from './card-ring-engine.mjs';
-import chatgptIcon from '../../assets/providers/chatgpt.png';
-import deepseekIcon from '../../assets/providers/deepseek.ico';
-import kimiIcon from '../../assets/providers/kimi.png';
-import workbuddyIcon from '../../assets/providers/workbuddy.svg';
-import glmIcon from '../../assets/providers/glm.png';
-import claudeIcon from '../../assets/providers/claude.png';
-import arkIcon from '../../assets/providers/volcengine-ark.svg';
+import { ProviderIcon, providerIcons as icons } from './provider-icon.jsx';
 
 const providers = Object.keys(connectionNames).filter((provider) => provider !== 'kimi-code');
-const icons = { chatgpt: chatgptIcon, deepseek: deepseekIcon, kimi: kimiIcon, glm: glmIcon, claude: claudeIcon, workbuddy: workbuddyIcon, doubao: arkIcon };
 const usageProviders = ['deepseek', 'kimi', 'claude'];
 export const preloadAccountIcons = () => preloadRingIcons(Object.values(icons));
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -353,11 +346,6 @@ function KimiDetails({ connection, codeConnection, usage, onRefresh, onUpdate, a
   </>;
 }
 
-function ConnectionIcon({ provider }) {
-  if (provider === 'compatible') return <span className="connection-icon connection-code-icon" aria-hidden="true">{'</>'}</span>;
-  return <img className="connection-icon" src={icons[provider]} alt="" draggable={false} />;
-}
-
 function AccountDetails({ provider, connection, codeConnection, usage, chatgpt, onRefresh, onUpdate, onClose, origin, api, glassEnabled, tone }) {
   const modal = useRef(null);
   const name = connectionNames[provider];
@@ -398,7 +386,7 @@ function AccountDetails({ provider, connection, codeConnection, usage, chatgpt, 
     data-settings-glass={glassEnabled ? '' : undefined}
     onCancel={(event) => { event.preventDefault(); event.stopPropagation(); close(); }}>
     <header className="connection-detail-header">
-      <ConnectionIcon provider={provider} />
+      <ProviderIcon provider={provider} className="connection-icon" />
       <h3 id="connection-detail-title"><span className="connection-motion-name">{name}</span> 连接设置</h3>
       <button type="button" className="quiet connection-detail-close" aria-label="关闭连接设置" onClick={close}>×</button>
     </header>

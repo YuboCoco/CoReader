@@ -4,9 +4,16 @@ const clients = new WeakMap();
 export function settingsResource(load) {
   let current;
   let pending;
+  const listeners = new Set();
+  function notify() {
+    for (const listener of [...listeners]) {
+      try { listener(); } catch {}
+    }
+  }
   function write(value) {
     pending = undefined;
     current = value;
+    notify();
     return current;
   }
   function read() {
@@ -22,7 +29,11 @@ export function settingsResource(load) {
     pending = request;
     return request;
   }
-  return { peek: () => current, read, write };
+  function subscribe(listener) {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
+  return { peek: () => current, read, write, subscribe };
 }
 
 export function settingsData(api) {

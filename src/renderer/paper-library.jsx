@@ -10,6 +10,8 @@ import History from 'kubai-icons-react/duotone/icons/history';
 import Inbox from 'kubai-icons-react/duotone/icons/inbox';
 import List from 'kubai-icons-react/duotone/icons/list';
 import Search from 'kubai-icons-react/duotone/icons/search';
+import Settings from 'kubai-icons-react/duotone/icons/settings';
+import Sidebar from 'kubai-icons-react/icons/sidebar';
 import Table from 'kubai-icons-react/duotone/icons/table';
 import { animateCoverTransition, fittedImageRect } from './surface-motion.js';
 import { watchFloatingSurface } from './floating-surface.js';
@@ -18,6 +20,8 @@ import wordmark from '../../assets/coreader-wordmark-duo.png';
 import { ensurePdfJs, indexPaper, postReader, readStore, readerDesktop, renderPaperCover, writeStore } from './desktop-runtime.js';
 import { EmptySkeleton, EmptyState } from './empty-state.jsx';
 import { NotesPanel } from './notes-panel.jsx';
+import { LibraryReadingSidebar, ResumeSpotlight } from './library-reading-sidebar.jsx';
+import { continueReading } from './reading-activity.mjs';
 import './paper-library.css';
 
 const defaultApi = window.reader;
@@ -43,10 +47,10 @@ function readingProgress(paper, indexedPages) {
 }
 
 function ReadingProgress({ paper, indexedPages, compact = false }) {
-  const { total, readTo, percent } = readingProgress(paper, indexedPages);
+  const { total, readTo, status, percent } = readingProgress(paper, indexedPages);
   const label = percent == null ? '第 ' + readTo + ' 页' : percent + '%';
   const description = total && readTo > 0 ? '已有效阅读 ' + readTo + ' / ' + total + ' 页' : label;
-  return <div className={'pl-reading-progress' + (compact ? ' is-compact' : '')} role="progressbar" aria-label="阅读进度"
+  return <div className={'pl-reading-progress' + (compact ? ' is-compact' : '')} data-status={status} role="progressbar" aria-label="阅读进度"
     aria-valuenow={percent ?? undefined} aria-valuetext={description === label ? label : label + '，' + description} title={description}>
     {!compact && <span className="pl-progress-track" aria-hidden="true"><span style={{ '--pl-progress': (percent ?? 0) + '%' }} /></span>}
     <span className="pl-progress-value">{label}</span>
@@ -56,7 +60,7 @@ function ReadingProgress({ paper, indexedPages, compact = false }) {
 const libraryIcons = {
   all: Files, recent: History, uncategorized: Inbox, folder: Folder, paper: FileText,
   search: Search, folderPlus: FolderPlus, folderOpen: FolderOpen, tagPlus: TagPlus,
-  list: List, table: Table, gallery: Grid,
+  list: List, table: Table, gallery: Grid, settings: Settings, sidebar: Sidebar,
 };
 
 function Icon({ name }) {
@@ -494,7 +498,7 @@ function LibraryDialog({ title, cancel, submit, busy, issue, children, action = 
 }
 
 export function PaperLibrary({
-  onOpen, onNoteSource, onOpenFile, onSettings, version, availableUpdate, updateState, onOpenUpdate, readerError, tone, sunlitAura,
+  onOpen, onNoteSource, onOpenFile, onSettings, version, availableUpdate, updateState, onOpenUpdate, readerError, tone, sunlitAura, glassEnabled = true, bingMarket = 'zh-CN',
   desktop = readerDesktop, api = defaultApi, notesApi, translateText = defaultTranslateText,
   renderCover = renderPaperCover, indexMetadata = indexPaper,
 }) {
@@ -519,6 +523,27 @@ export function PaperLibrary({
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState(new Set());
   const operationButton = useRef(null);
+  const restoreOperationFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!selecting && restoreOperationFocus.current) {
+      restoreOperationFocus.current = false;
+      operationButton.current?.focus({ preventScroll: true });
+    }
+  }, [selecting]);
+  const resultsNode = useRef(null);
+  const beforeSidebarToggle = useRef(null);
+  const main = useRef(null);
+  const [wide, setWide] = useState(false);
+  const [sidebarPreference, setSidebarPreference] = useState(() => readStore('library-reading-sidebar', {}));
+  useLayoutEffect(() => {
+    if (!main.current) return;
+    const key = main.current;
+    const measure = () => setWide(key.clientWidth >= 900);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(key);
+    return () => observer.disconnect();
+  }, [scope]);
   const [editor, setEditor] = useState(null);
   const [categoryMenu, setCategoryMenu] = useState(null);
   const [notice, setNotice] = useState('');
@@ -528,31 +553,40 @@ export function PaperLibrary({
   const [drop, setDrop] = useState(null);
   const inFlight = useRef(false);
   const alive = useRef(false);
+  const loading = useRef(null);
 
   function loadPaperLibrary() {
+    loading.current?.abort();
+    const controller = new AbortController();
+    loading.current = controller;
+    const { signal } = controller;
     setBusy('loading');
     setLoadFailed(false);
     setError('');
-    desktop.library().then((value) => {
-      if (alive.current) {
+    desktop.library((first) => {
+      if (alive.current && !signal.aborted) setData(first);
+    }, signal).then((value) => {
+      if (alive.current && !signal.aborted) {
         setData(value);
         setLoadFailed(false);
       }
     }).catch(() => {
-      if (alive.current) setLoadFailed(true);
+      if (alive.current && !signal.aborted) setLoadFailed(true);
     }).finally(() => {
-      if (alive.current) setBusy('');
+      if (alive.current && !signal.aborted) setBusy('');
     });
   }
 
   useEffect(() => {
     alive.current = true;
     loadPaperLibrary();
-    return () => { alive.current = false; };
+    return () => { alive.current = false; loading.current?.abort(); };
   }, []);
   useEffect(() => {
-    const pending = data.papers.filter((paper) => (!paper.metadataIndexed || !paper.pageCount) && !indexedPapers.current.has(paper.id));
-    if (!pending.length) return;
+    // Preserve opportunistic metadata extraction without opening an entire large library.
+    const pending = data.papers.slice(0, 12)
+      .filter((paper) => (!paper.metadataIndexed || !paper.pageCount) && !indexedPapers.current.has(paper.id));
+    if (!pending.length || busy === 'loading') return;
     const controller = new AbortController();
     const { signal } = controller;
     const timer = setTimeout(async () => {
@@ -572,9 +606,11 @@ export function PaperLibrary({
       }
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [data.papers]);
+  }, [data.papers, busy]);
   const bindGalleryZoom = useCallback((results) => {
-    if (!gallery || !results) return;
+    resultsNode.current = results;
+    if (!results) return;
+    if (!gallery) return () => { if (resultsNode.current === results) resultsNode.current = null; };
     const zoom = (event) => {
       if ((!event.ctrlKey && !event.metaKey) || !event.deltaY) return;
       event.preventDefault();
@@ -583,7 +619,10 @@ export function PaperLibrary({
       setCoverWidth((width) => Math.max(128, Math.min(340, width - (step || Math.sign(pixels)))));
     };
     results.addEventListener('wheel', zoom, { passive: false });
-    return () => results.removeEventListener('wheel', zoom);
+    return () => {
+      results.removeEventListener('wheel', zoom);
+      if (resultsNode.current === results) resultsNode.current = null;
+    };
   }, [gallery]);
   useEffect(() => { localStorage.setItem('elr.library-cover-width', String(coverWidth)); }, [coverWidth]);
   const categories = useMemo(() => categoryTree(data.categories), [data.categories]);
@@ -711,9 +750,9 @@ export function PaperLibrary({
   }
 
   function finishSelection() {
+    restoreOperationFocus.current = true;
     setSelecting(false);
     setSelected(new Set());
-    operationButton.current?.focus({ preventScroll: true });
   }
 
   const paperSelection = (paper) => ({
@@ -866,10 +905,38 @@ export function PaperLibrary({
     title={paperTitle(paper)}>{paperTitle(paper)}</button>;
   const selectPaper = (paper) => <input type="checkbox" className="pl-paper-check" checked={selected.has(paper.id)}
     aria-label={'选择 ' + paperTitle(paper)} onChange={() => togglePaper(paper.id)} />;
-  const details = (paper) => <button type="button" className="pl-plain" title="论文详情" inert={selecting}
+  const details = (paper) => <button type="button" className="pl-plain pl-quiet" title="论文详情" inert={selecting}
     aria-label={'查看详情 ' + paperTitle(paper)} onClick={(event) => showPaperDetails(paper, event)}>详情</button>;
 
-  return <div className={'pl-home' + (drop === 'all' ? ' is-drop' : '')}
+  const sidebarEligible = current === 'all' && !loadFailed && busy !== 'loading';
+  const widthKey = wide ? 'wide' : 'narrow';
+  const sidebarOpen = sidebarEligible && (sidebarPreference?.[widthKey] ?? wide);
+  const resume = useMemo(() => continueReading(data.papers, paper => readingProgress(paper, indexedPages)), [data.papers, indexedPages]);
+  const quickPicks = useMemo(() => {
+    if (!resume) return [];
+    return data.papers
+      .filter((paper) => paper.id !== resume.paper.id)
+      .sort((a, b) => (Boolean(b.opened) - Boolean(a.opened))
+        || (a.opened ? (b.opened || 0) - (a.opened || 0) : (b.touched || 0) - (a.touched || 0)))
+      .slice(0, 2)
+      .map((paper) => ({ paper, ...readingProgress(paper, indexedPages) }));
+  }, [data.papers, resume, indexedPages]);
+  const showSpotlight = current === 'all' && !loadFailed && busy !== 'loading' && Boolean(resume);
+  useLayoutEffect(() => {
+    const results = resultsNode.current;
+    if (results && beforeSidebarToggle.current != null) {
+      results.scrollTop = beforeSidebarToggle.current;
+      beforeSidebarToggle.current = null;
+    }
+  }, [sidebarOpen]);
+  function toggleSidebar() {
+    beforeSidebarToggle.current = resultsNode.current?.scrollTop;
+    const preference = { ...sidebarPreference, [widthKey]: !sidebarOpen };
+    setSidebarPreference(preference);
+    writeStore('library-reading-sidebar', preference);
+  }
+
+  return <div className={'pl-home' + (drop === 'all' ? ' is-drop' : '')} data-library-glass={glassEnabled ? 'on' : 'off'}
     onKeyDown={(event) => {
       if (event.key !== 'Escape' || event.defaultPrevented || !selecting || editor) return;
       event.preventDefault();
@@ -908,13 +975,13 @@ export function PaperLibrary({
       </nav>
       <footer className="pl-sidebar-footer">
         <div className="pl-sidebar-actions" role="group" aria-label="导入论文">
-          <button type="button" onClick={onOpenFile}>打开 PDF</button>
+          <button type="button" className="pl-sidebar-secondary" onClick={onOpenFile}>打开 PDF</button>
           <button type="button" className="pl-primary" disabled={Boolean(busy)} onClick={() => importFiles(null, active?.id || null)}>
             <Icon name="folderOpen" />{busy === 'import' ? '导入中…' : '从文件夹导入'}
           </button>
         </div>
         <div className="pl-sidebar-utility">
-          <button type="button" onClick={onSettings}>设置</button>
+          <button type="button" className="pl-quiet pl-settings-btn" onClick={onSettings}><Icon name="settings" /><span>设置</span></button>
           {availableUpdate?.version ? (
             <button type="button" className="pl-update-badge"
               title={'发现新版本 v' + availableUpdate.version + '，点击查看更新详情'}
@@ -926,67 +993,105 @@ export function PaperLibrary({
                   : `有新版本 v${availableUpdate.version}`}
             </button>
           ) : (
-            version && <span title="当前版本">v{version}</span>
+            version && <span className="pl-version" title="当前版本">v{version}</span>
           )}
         </div>
       </footer>
     </aside>
+    <div ref={main} className="pl-stage" data-sidebar={current === 'notes' ? 'closed' : (sidebarOpen ? (wide ? 'side' : 'inline') : 'closed')}>
     {current === 'notes' ? <section className="pl-main pl-notes-main" aria-label="全局笔记">
       <header className="pl-masthead"><div className="pl-title"><h1>全局笔记</h1></div></header>
       <NotesPanel notes={notesApi} globalOnly onSource={onNoteSource} />
-    </section> : <section className="pl-main" aria-label={title}>
+    </section> : <>
+      <div className="pl-center-column">
+      {showSpotlight && <ResumeSpotlight
+        continuePaper={resume}
+        cover={<PaperCover key={resume.paper.id} paper={resume.paper} onOpen={onOpen} renderCover={renderCover} />}
+        progress={readingProgress(resume.paper, indexedPages).percent != null
+          ? <ReadingProgress paper={resume.paper} indexedPages={indexedPages} /> : null}
+        quickPicks={quickPicks}
+        titleFor={paperTitle}
+        onOpen={onOpen}
+      />}
+      <section className="pl-main pl-paper-main" aria-label={title}>
       <header className="pl-masthead">
         <div className="pl-title"><h1 title={active?.path}>{title}</h1><span>{active ? categoryCount(active) : rootCount} 篇</span></div>
         <div className="pl-head-actions">
           {active && <button type="button" className="pl-manage-category"
             onClick={() => showEditor({ kind: 'category', category: active })}>管理分类</button>}
-          <button type="button" className="pl-operation" ref={operationButton} aria-pressed={selecting}
-            disabled={!selecting && !visible.length} onClick={() => selecting ? finishSelection() : setSelecting(true)}>
-            {selecting ? '完成' : '操作'}
-          </button>
+          <div className="pl-views" role="group" aria-label="论文显示方式">
+            <button type="button" className="pl-view-button" aria-pressed={!gallery && layout === 'list'}
+              onClick={(event) => selectViewMode('list', !event.detail)}>
+              <Icon name="list" />列表
+            </button>
+            <button type="button" className="pl-view-button" aria-pressed={!gallery && layout === 'table'}
+              onClick={(event) => selectViewMode('table', !event.detail)}>
+              <Icon name="table" />表格
+            </button>
+            <button type="button" className="pl-view-button" aria-pressed={gallery} title="平铺显示论文首页"
+              onClick={(event) => selectViewMode('gallery', !event.detail)}>
+              <Icon name="gallery" />视图
+            </button>
+          </div>
+          {sidebarEligible && <button type="button" className="pl-reading-toggle" aria-controls="pl-reading-sidebar"
+            aria-expanded={sidebarOpen} title={sidebarOpen ? '收起阅读侧栏' : '展开阅读侧栏'} onClick={toggleSidebar}>
+            <Icon name="sidebar" /><span>{sidebarOpen ? '收起侧栏' : '阅读侧栏'}</span>
+          </button>}
         </div>
       </header>
-      <div className="pl-controls">
-        <div className="pl-filters">
-          <label className="pl-search"><Icon name="search" /><input type="search" aria-label="搜索论文" placeholder="搜索标题、作者、标签…"
-            value={query} onChange={(event) => setQuery(event.target.value)} /></label>
-          <select aria-label="标签筛选" value={tag} onChange={(event) => setTag(event.target.value)}>
-            <option value="">全部标签</option>{tags.map((value) => <option key={value}>{value}</option>)}
-          </select>
-          <select aria-label="阅读状态" value={status} onChange={(event) => setStatus(event.target.value)}>
-            <option value="">全部状态</option>{Object.entries(statuses).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-          </select>
-          <select aria-label="论文排序" value={sort} onChange={(event) => setSort(event.target.value)}>
-            <option value="recent">最近打开</option><option value="title">标题顺序</option><option value="year">年份倒序</option>
-          </select>
+      {!selecting ? (
+        <div className="pl-controls">
+          <div className="pl-filters">
+            <label className="pl-search"><Icon name="search" /><input type="search" aria-label="搜索论文" placeholder="搜索标题、作者、标签…"
+              value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+            <div className="pl-filter-group">
+              <div className="pl-filter-select">
+                <select aria-label="标签筛选" value={tag} onChange={(event) => setTag(event.target.value)}>
+                  <option value="">全部标签</option>{tags.map((value) => <option key={value}>{value}</option>)}
+                </select>
+              </div>
+              <div className="pl-filter-select">
+                <select aria-label="阅读状态" value={status} onChange={(event) => setStatus(event.target.value)}>
+                  <option value="">全部状态</option>{Object.entries(statuses).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+                </select>
+              </div>
+              <div className="pl-filter-select">
+                <select aria-label="论文排序" value={sort} onChange={(event) => setSort(event.target.value)}>
+                  <option value="recent">最近打开</option><option value="title">标题顺序</option><option value="year">年份倒序</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <span className="pl-controls-divider" aria-hidden="true" />
+          <button type="button" className="pl-operation" ref={operationButton} aria-pressed={false}
+            disabled={busy === 'loading' || !visible.length} onClick={() => setSelecting(true)}>
+            操作
+          </button>
         </div>
-        <div className="pl-views" role="group" aria-label="论文显示方式">
-          <button type="button" className="pl-view-button" aria-pressed={!gallery && layout === 'list'}
-            onClick={(event) => selectViewMode('list', !event.detail)}>
-            <Icon name="list" />列表
-          </button>
-          <button type="button" className="pl-view-button" aria-pressed={!gallery && layout === 'table'}
-            onClick={(event) => selectViewMode('table', !event.detail)}>
-            <Icon name="table" />表格
-          </button>
-          <button type="button" className="pl-view-button" aria-pressed={gallery} title="平铺显示论文首页"
-            onClick={(event) => selectViewMode('gallery', !event.detail)}>
-            <Icon name="gallery" />视图
-          </button>
+      ) : (
+        <div className="pl-controls is-selecting" role="toolbar" aria-label="批量操作">
+          <div className="pl-selection-bar">
+            <label className="pl-select-all">
+              <input type="checkbox" checked={visible.length > 0 && picked.length === visible.length}
+                ref={(node) => { if (node) node.indeterminate = picked.length > 0 && picked.length !== visible.length; }}
+                onChange={(event) => setSelected(new Set(event.target.checked ? visible.map((paper) => paper.id) : []))} />
+              <span>全选</span>
+            </label>
+            <span className="pl-selection-count" aria-live="polite">已选 {picked.length} 篇</span>
+            <div className="pl-selection-actions">
+              <button type="button" className="pl-selection-action" disabled={Boolean(busy) || !picked.length}
+                onClick={() => showEditor({ kind: 'move', ids: picked })}>分类到…</button>
+              {active && <button type="button" className="pl-selection-action" disabled={Boolean(busy) || !picked.length}
+                onClick={removeFromCategory}>移出分类</button>}
+              <button type="button" className="pl-operation pl-primary" ref={operationButton} aria-pressed={true}
+                onClick={finishSelection}>完成</button>
+            </div>
+          </div>
         </div>
-      </div>
-      <div className="pl-feedback-slot">
+      )}
+      {(notice || (error && !editor) || readerError) && <div className="pl-feedback-slot">
         {notice && <div className="pl-feedback" role="status">{notice}</div>}
         {(error && !editor || readerError) && <div className="pl-error pl-feedback" role="alert">{error && !editor ? error : readerError}</div>}
-      </div>
-      {selecting && visible.length > 0 && <div className="pl-selection">
-        <label><input type="checkbox" checked={picked.length === visible.length}
-          ref={(node) => { if (node) node.indeterminate = picked.length > 0 && picked.length !== visible.length; }}
-          onChange={(event) => setSelected(new Set(event.target.checked ? visible.map((paper) => paper.id) : []))} />全选</label>
-        <span aria-live="polite">已选 {picked.length} 篇</span>
-        {picked.length > 0 && <>
-          <button type="button" disabled={Boolean(busy)} onClick={() => showEditor({ kind: 'move', ids: picked })}>分类到…</button>
-          {active && <button type="button" disabled={Boolean(busy)} onClick={removeFromCategory}>移出分类</button>}</>}
       </div>}
       <div className="pl-results" ref={bindGalleryZoom} tabIndex={-1} data-pl-selecting={selecting ? '' : undefined}>
         {busy === 'loading' && visible.length === 0 ? (
@@ -1043,9 +1148,9 @@ export function PaperLibrary({
               <div className="pl-meta">{[paper.year, paper.venue, categoryById.get(paper.category)?.path]
                 .filter(Boolean).join(' · ') || paper.name}<span className="pl-note-count"> · {paper.noteCount ?? 0} 条笔记</span></div>
               {paper.tags?.length > 0 && <div className="pl-tags">{tagButtons(paper)}</div>}
-              <ReadingProgress paper={paper} indexedPages={indexedPages} />
             </div>
-            <div className="pl-row-actions">
+            <div className="pl-row-aside">
+              <ReadingProgress paper={paper} indexedPages={indexedPages} />
               <span className={'pl-state is-' + paperStatus(paper)}>{statuses[paperStatus(paper)]}</span>
               {details(paper)}
             </div>
@@ -1072,7 +1177,12 @@ export function PaperLibrary({
           </tr>)}</tbody>
         </table>}
       </div>
-    </section>}
+      </section>
+      </div>
+      {sidebarEligible && <LibraryReadingSidebar id="pl-reading-sidebar" active={sidebarOpen}
+        desktop={desktop} papers={data.papers} titleFor={paperTitle} onOpen={onOpen} market={bingMarket} />}
+    </>}
+    </div>
     {categoryMenu && <CategoryMenu entry={categoryMenu}
       dismiss={(entry) => setCategoryMenu((open) => open === entry ? null : open)}
       create={(category) => showEditor({ kind: 'category', parent: category.id })} remove={requestCategoryRemoval} />}

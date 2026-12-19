@@ -1,3 +1,4 @@
+pub mod calendar_memos;
 pub mod crypto;
 pub mod http_client;
 pub mod library;
@@ -11,5 +12,6 @@ mod note_content;
 pub mod notes;
 pub mod parallel;
 pub mod pdfium;
+pub mod reading_activity;
 pub mod tasks;
 pub mod updates;

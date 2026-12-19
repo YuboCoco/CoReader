@@ -15,7 +15,7 @@ export const localTranslationModels = {
 export const claudeVersion = '2026-10-21';
 
 export const effortLabels = {
-  default: '服务商默认', none: '关闭推理', minimal: '极低', low: '低', medium: '中',
+  none: '关闭推理', minimal: '极低', low: '低', medium: '中',
   high: '高', xhigh: '极高', max: '最高', ultra: 'Ultra',
 };
 
@@ -27,8 +27,8 @@ const openaiCore = ['low', 'medium', 'high', 'xhigh'];
 const glm = ['low', 'high', 'max'];
 const claude = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-const providerChoices = { codex: cli, workbuddy: cli, 'kimi-code': Object.keys(effortLabels).slice(1), openai, chatgpt: openai, deepseek, kimi, glm, claude,
-  compatible: Object.keys(effortLabels).slice(1) };
+const providerChoices = { codex: cli, workbuddy: cli, 'kimi-code': Object.keys(effortLabels), openai, chatgpt: openai, deepseek, kimi, glm, claude,
+  compatible: Object.keys(effortLabels) };
 
 export function providerEfforts(provider) {
   return Object.hasOwn(providerChoices, provider) ? providerChoices[provider] : [];
@@ -58,17 +58,31 @@ export function documentedEfforts(provider, model = '') {
 export function advertisedEfforts(value, provider) {
   if (!Array.isArray(value)) return null;
   const allowed = providerEfforts(provider);
-  const names = new Set(value.map((entry) => typeof entry === 'string' ? entry : entry?.reasoningEffort ?? entry?.effort));
-  const choices = allowed.filter((item) => names.has(item));
-  return choices.length || value.length === 0 ? choices : null;
+  const names = new Set(value.filter(entry => !entry?.hidden && !entry?.disabled && entry?.supported !== false)
+    .map(entry => typeof entry === 'string' ? entry : entry?.reasoningEffort ?? entry?.effort ?? entry?.id));
+  return allowed.filter((item) => names.has(item));
 }
 
 export function availableEfforts(provider, model, entry) {
   const fromService = advertisedEfforts(entry?.efforts, provider);
-  if (fromService !== null) return { ids: fromService, source: 'service', defaultId: fromService.includes(entry.defaultEffort) ? entry.defaultEffort : '' };
+  if (fromService !== null) return { ids: fromService, source: 'service',
+    defaultId: fromService.includes(entry.defaultEffort) ? entry.defaultEffort : '',
+    ...(entry.unrecognizedEfforts || entry.efforts.length && !fromService.length ? { unrecognized: true } : {}) };
   const documented = documentedEfforts(provider, model);
-  if (documented !== null) return { ids: documented, source: 'docs', defaultId: '' };
-  return { ids: providerEfforts(provider), source: 'manual', defaultId: '' };
+  if (documented !== null) return { ids: documented, source: 'docs',
+    defaultId: documented.includes(entry?.defaultEffort) ? entry.defaultEffort : '' };
+  return { ids: advertisedEfforts(entry?.manualEfforts, provider) ?? [], source: 'manual', defaultId: '' };
+}
+
+export function resolveEffort(provider, model, entry, saved) {
+  if (!entry || !model || provider === 'local') {
+    return { ids: [], id: '', source: provider === 'local' ? 'unsupported' : 'loading', send: false };
+  }
+  const { ids, defaultId, unrecognized } = availableEfforts(provider, model, entry);
+  if (ids.includes(saved)) return { ids, id: saved, source: 'explicit', send: true };
+  if (defaultId) return { ids, id: defaultId, source: 'model-default', send: false };
+  if (ids.length === 1) return { ids, id: ids[0], source: 'fixed', send: false };
+  return { ids, id: '', source: unrecognized ? 'unrecognized' : ids.length ? 'unspecified' : 'unsupported', send: false };
 }
 
 export function mergeModelOptions(profile, found = []) {

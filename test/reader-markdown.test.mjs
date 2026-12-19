@@ -20,11 +20,11 @@ test('answer renders inline and backtick-wrapped math without treating prices as
 });
 
 test('backtick-wrapped Unicode math renders via KaTeX while regular code stays code', () => {
-  const source = '点积 `QKᵀ`、加性 `vᵀtanh(W₁q+W₂k)`、缩放 `√dₖ`、`dₖ`、`q · k`，代码 `npm run build` 与 `src/main.mjs`。';
+  const source = '点积 `QKᵀ`、加性 `vᵀtanh(W₁q+W₂k)`、缩放 `√dₖ`、`dₖ`、`q · k`，代码 `npm run build` 与 `src-tauri/src/main.rs`。';
   const output = html(renderMarkdown(source));
   assert.equal((output.match(/class="katex"/g) || []).length, 5);
   assert.match(output, /<code>npm run build<\/code>/);
-  assert.match(output, /<code>src\/main\.mjs<\/code>/);
+  assert.match(output, /<code>src-tauri\/src\/main\.rs<\/code>/);
   assert.doesNotMatch(output, /katex-error|elr-math-source/);
 });
 
@@ -82,4 +82,23 @@ test('note attachment cache primes inserted images, deduplicates loads and evict
   assert.equal(loads, 1);
   cache.put('p:big', '1234567');
   assert.equal(cache.get('p:big'), undefined);
+});
+import { renderReportMarkdown } from '../src/renderer/reader-markdown.mjs';
+
+test('report navigation keeps the original rendered content in order', () => {
+  for (const count of [4, 5, 6]) {
+    const titles = ['概要', '方法', '结果', '局限', '可借鉴/改进的方向', '局限'].slice(0, count);
+    const source = ['# 论文报告', '导语', ...titles.flatMap(title => [
+      '## ' + title, '正文及引用 [p.2]', '### 细节', '$$x^2$$',
+      '\x60\x60\x60text', '## 不是章节', '\x60\x60\x60',
+    ])].join('\n');
+    const report = renderReportMarkdown(source);
+    assert.deepEqual(report.sections.map(section => section.title), ['', ...titles]);
+    assert.equal(new Set(report.sections.map(section => section.id)).size, count + 1);
+    assert.deepEqual(report.sections.flatMap(section => section.nodes), report.nodes);
+  }
+  for (const source of ['无标题\n\n正文', '## 单节\n\n正文', '## 空节\n## 正文\n内容']) {
+    assert.deepEqual(renderReportMarkdown(source).sections, []);
+  }
+  assert.deepEqual(renderReportMarkdown('**方法**\n正文\n\n**结果**\n正文').sections.map(section => section.title), ['方法', '结果']);
 });

@@ -1,3 +1,5 @@
+import { mountScrollAreas } from '../../src/renderer/scroll-area.mjs';
+import '../../src/renderer/scroll-area.css';
 import { installTauriReader } from './tauri-window-reader.mjs';
 
 const splash = document.getElementById('startup-screen');
@@ -37,7 +39,12 @@ function showFailure(error) {
 retry?.addEventListener('click', () => location.reload());
 
 installTauriReader()
-  .then(() => import('../../src/renderer/main.jsx'))
+  .then(() => {
+    const scrollAreas = mountScrollAreas(root);
+    startup.signal.addEventListener('abort', () => scrollAreas.destroy(), { once: true });
+    window.addEventListener('pagehide', () => scrollAreas.destroy(), { once: true });
+    return import('../../src/renderer/main.jsx');
+  })
   .then(({ mountApp }) => mountApp({
     root,
     signal: startup.signal,

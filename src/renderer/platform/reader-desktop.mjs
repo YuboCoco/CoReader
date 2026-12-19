@@ -1,6 +1,6 @@
 export const paperId = /^[a-f0-9]{64}$/;
 
-export function electronNotesDesktop(api) {
+export function notesDesktopAdapter(api) {
   return {
     list: (paper) => api.listNotes(paper),
     get: (id) => api.getNote(id),
@@ -14,14 +14,22 @@ export function electronNotesDesktop(api) {
   };
 }
 
-export function electronReaderDesktop(api, origin) {
+export function readerDesktopAdapter(api, origin) {
   return {
-    library: () => api.paperLibrary(),
+    library: (onFirstPage, signal) => api.paperLibrary(onFirstPage, signal),
+    calendarMemos: (first, end) => api.calendarMemos(first, end),
+    createCalendarMemo: (input) => api.createCalendarMemo(input),
+    updateCalendarMemo: (input) => api.updateCalendarMemo(input),
+    deleteCalendarMemo: (input) => api.deleteCalendarMemo(input),
+    bingWallpaperList: (options) => api.bingWallpaperList(options),
+    readingActivity: (first, last) => api.readingActivity?.(first, last),
+    readingActivityDetails: (first, last) => api.readingActivityDetails?.(first, last),
+    readingTick: (input) => api.readingTick?.(input),
     recent: () => api.recent(),
     open: (id) => api.reopen(id),
     savePosition: (id, page, zoom, pageCount) => api.position(id, page, zoom, pageCount),
     pdfUrl: (id) => api.mediaUrl?.('/documents/' + id) || new URL('/documents/' + id, origin).href,
-    notes: electronNotesDesktop(api),
+    notes: notesDesktopAdapter(api),
     pdfium: api.pdfium,
   };
 }
@@ -37,6 +45,7 @@ export function tauriReaderDesktop(invoke) {
     saveParallelModel: (draft) => call('card_service', { input: { action: 'model-save-parallel', data: draft } }),
     testModel: (draft) => call('card_service', { input: { action: 'model-test', data: draft } }),
     modelConnections: () => call('card_service', { input: { action: 'model-connections' } }),
+    modelEfforts: (provider, model) => call('card_service', { input: { action: 'model-efforts', data: { provider, model } } }),
     getModelConnection: (provider, refresh = false) => call('card_service', { input: { action: 'model-connection', data: { provider, refresh } } }),
     updateModelConnection: (provider, input) => call('card_service', { input: { action: 'model-connection-update', data: { provider, input } } }),
     modelUsage: (provider, refresh = false) => call('card_service', { input: { action: 'model-usage', data: { provider, refresh } } }),
@@ -46,7 +55,33 @@ export function tauriReaderDesktop(invoke) {
     chatgptSelect: (account) => call('card_service', { input: { action: 'chatgpt-select', data: { account } } }),
     chatgptCancel: () => call('card_service', { input: { action: 'chatgpt-cancel' } }),
     chatgptLogout: () => call('card_service', { input: { action: 'chatgpt-logout' } }),
-    library: () => call('card_service', { input: { action: 'library-list' } }),
+    async library(onFirstPage, signal) {
+      const decoder = new TextDecoder();
+      const page = async (offset) => {
+        signal?.throwIfAborted();
+        const result = await call('paper_library_page', { offset });
+        signal?.throwIfAborted();
+        return JSON.parse(decoder.decode(result));
+      };
+      const first = await page(0);
+      if (first.next == null) return first;
+      onFirstPage?.(first);
+      const papers = new Map(first.papers.map(paper => [paper.id, paper]));
+      let next = first.next;
+      while (next != null) {
+        const batch = await page(next);
+        for (const paper of batch.papers) papers.set(paper.id, paper);
+        next = batch.next;
+      }
+      return { ...first, papers: [...papers.values()], next: null };
+    },
+    calendarMemos: (first, end) => call('calendar_memos', { first, end }),
+    createCalendarMemo: (input) => call('calendar_memo_create', { input }),
+    updateCalendarMemo: (input) => call('calendar_memo_update', { input }),
+    deleteCalendarMemo: (input) => call('calendar_memo_delete', { input }),
+    readingActivity: (first, last) => call('activity_days', { first, last }),
+    readingActivityDetails: (first, last) => call('activity_details', { first, last }),
+    readingTick: (input) => call('activity_tick', { input }),
     chooseLibraryFolder: async (category) => {
       const folder = await invoke('reader_pick_folder');
       if (!folder) return { count: 0, papers: [], errors: [] };

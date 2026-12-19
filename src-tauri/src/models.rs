@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod codebuddy;
@@ -77,6 +77,47 @@ pub fn is_api_provider(provider: &str) -> bool {
     )
 }
 
+fn effort_ids(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "compatible" | "kimi-code" => &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+        "openai" | "chatgpt" => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        "workbuddy" => &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+        "deepseek" => &["none", "low", "high", "max"],
+        "kimi" | "glm" => &["low", "high", "max"],
+        "claude" => &["low", "medium", "high", "xhigh", "max"],
+        _ => &[],
+    }
+}
+
+fn attach_effort_capabilities(provider: &str, item: &Value, model: &mut Value) {
+    let allowed = effort_ids(provider);
+    let no_reasoning = item["supportsReasoning"] == false || item["supports_reasoning"] == false;
+    let advertised = ["supportedReasoningEfforts", "supported_reasoning_efforts", "reasoning_efforts", "efforts"]
+        .iter().find_map(|key| item[*key].as_array());
+    let claude = (provider == "claude").then(|| item.pointer("/capabilities/effort").and_then(Value::as_object)).flatten();
+    let efforts: Vec<_> = allowed.iter().copied().filter(|level| !no_reasoning && (
+        advertised.is_some_and(|entries| entries.iter().any(|entry| {
+            entry["hidden"] != true && entry["disabled"] != true && entry["supported"] != false
+                && entry.as_str().or_else(|| ["reasoningEffort", "effort", "id"].iter().find_map(|key| entry[*key].as_str())) == Some(*level)
+        })) || claude.is_some_and(|entries| entries.get(*level).is_some_and(|entry| entry["supported"] == true))
+    )).collect();
+    if no_reasoning || advertised.is_some() || claude.is_some() {
+        model["efforts"] = json!(efforts);
+        if !no_reasoning && efforts.is_empty() && advertised.is_some_and(|entries| !entries.is_empty()) {
+            model["unrecognizedEfforts"] = json!(true);
+        }
+    }
+    let default = ["defaultReasoningEffort", "default_reasoning_effort", "defaultEffort"]
+        .iter().find_map(|key| item[*key].as_str());
+    if let Some(default) = default.filter(|level| !no_reasoning && if model["efforts"].is_array() {
+        efforts.contains(level)
+    } else {
+        allowed.contains(level)
+    }) {
+        model["defaultEffort"] = json!(default);
+    }
+}
+
 pub fn check_key(value: &str) -> Result<String, String> {
     let key = value.trim();
     if key.len() > 4096 || key.contains('\r') || key.contains('\n') {
@@ -104,6 +145,7 @@ pub fn normalize_endpoint(provider: &str, endpoint: &str) -> Result<String, Stri
 
 #[derive(Debug, Clone)]
 pub struct ModelSelection {
+    effort_generation: Option<u64>,
     pub provider: String,
     pub endpoint: String,
     pub model: String,
@@ -125,6 +167,57 @@ struct CachedDirectory {
     account_name: Option<String>,
 }
 
+fn directory_expiry(directory: &CachedDirectory) -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (now + DIRECTORY_TTL.saturating_sub(directory.fetched.elapsed())).as_millis() as u64
+}
+
+#[derive(Clone)]
+struct EffortResult {
+    model: String,
+    status: String,
+    efforts: Vec<String>,
+    default_effort: Option<String>,
+    toggle_only: bool,
+    error: String,
+}
+
+impl EffortResult {
+    fn to_json(&self, provider: &str) -> Value {
+        let mut out = json!({
+            "provider": provider,
+            "model": self.model,
+            "status": self.status,
+            "efforts": self.efforts,
+            "defaultEffort": self.default_effort,
+            "toggleOnly": self.toggle_only,
+        });
+        if !self.error.is_empty() { out["error"] = json!(self.error); }
+        out
+    }
+}
+
+struct CachedEffort {
+    fetched: Instant,
+    result: EffortResult,
+}
+
+struct EffortProbeSlot {
+    result: Mutex<Option<Result<EffortResult, String>>>,
+    ready: Condvar,
+}
+
+impl EffortProbeSlot {
+    fn new() -> Self {
+        Self { result: Mutex::new(None), ready: Condvar::new() }
+    }
+}
+
+const STALE_EFFORT: &str = "CodeBuddy 连接已失效，请重新选择模型并重试。";
+const DIRECTORY_TTL: Duration = Duration::from_secs(300);
+
+type EffortProbeFn = dyn Fn(&str) -> Result<codebuddy::EffortProbe, String> + Send + Sync;
+
 #[derive(Default)]
 struct OAuthState {
     pending_cancel: Option<Arc<AtomicBool>>,
@@ -135,16 +228,340 @@ struct OAuthState {
 pub struct ModelCenter {
     library: Library,
     directories: Arc<Mutex<HashMap<String, CachedDirectory>>>,
+    workbuddy_generation: Arc<AtomicU64>,
+    workbuddy_discovery: Arc<Mutex<()>>,
+    effort_cache: Arc<Mutex<HashMap<(u64, String), CachedEffort>>>,
+    effort_probes: Arc<Mutex<HashMap<(u64, String), Arc<EffortProbeSlot>>>>,
     oauth: Arc<Mutex<OAuthState>>,
     legacy_preview_key: Arc<Mutex<String>>,
 }
 
+fn gemini_summary_model(model: &str) -> bool {
+    // The current API documents thinking for these text families. Leave other
+    // routes on GenerateContent because unsupported thinkingConfig is an error.
+    let families = [
+        "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite",
+        "gemini-3-pro", "gemini-3-flash", "gemini-3.1-pro", "gemini-3.1-flash-lite",
+        "gemini-3.5-flash", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon",
+    ];
+    families.contains(&model) || model.strip_suffix("-preview").is_some_and(|name| families.contains(&name))
+}
+
+fn gemini_text_parts(frame: &Value) -> impl Iterator<Item = (bool, &str)> {
+    frame.pointer("/candidates/0/content/parts").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|part| {
+            let summary = match part.get("thought") {
+                None | Some(Value::Bool(false)) => false,
+                Some(Value::Bool(true)) => true,
+                _ => return None,
+            };
+            Some((summary, part.get("text")?.as_str()?))
+        })
+}
+
+pub(crate) enum AgentModelEvent<'a> {
+    AnswerPreview(&'a str),
+    SummaryDelta { seq: u64, text: &'a str },
+    SummarySnapshot(&'a str),
+}
+
 impl ModelCenter {
+    fn model_entry<'a>(cache: &'a HashMap<String, CachedDirectory>, provider: &str, model: &str) -> Option<&'a Value> {
+        cache.get(provider).and_then(|directory| directory.models.iter().find(|entry| {
+            entry["id"] == model || (provider == "workbuddy" && model == "default" && entry["isDefault"] == true)
+        }))
+    }
+
+    fn supported_effort<'a>(&self, provider: &str, model: &str, effort: &'a str) -> &'a str {
+        if provider == "workbuddy" {
+            return effort;
+        }
+        if !effort_ids(provider).contains(&effort) {
+            return "";
+        }
+        if let Ok(cache) = self.directories.lock() {
+            if Self::model_entry(&cache, provider, model)
+                .and_then(|entry| entry["efforts"].as_array())
+                .is_some_and(|levels| !levels.iter().any(|level| level == effort))
+            {
+                return "";
+            }
+        }
+        effort
+    }
+
+    fn validated_effort(&self, provider: &str, model: &str, effort: &str) -> Result<String, String> {
+        if provider == "workbuddy" {
+            return self.validate_workbuddy_with(model, effort, None, |model| self.model_efforts(provider, model))
+                .map(|(_, effort, _)| effort);
+        }
+        Ok(self.supported_effort(provider, model, effort).to_string())
+    }
+
+    fn validate_workbuddy_with(
+        &self, model: &str, effort: &str, expected: Option<u64>,
+        lookup: impl FnOnce(&str) -> Result<Value, String>,
+    ) -> Result<(String, String, Option<u64>), String> {
+        if !self.has_connection("workbuddy") {
+            return Err("请先连接 WorkBuddy / CodeBuddy。".into());
+        }
+        if effort.is_empty() || effort == "default" {
+            return Ok((model.into(), String::new(), None));
+        }
+        if !effort_ids("workbuddy").contains(&effort) {
+            return Err("无效的 CodeBuddy 推理强度，请重新选择或清除已保存档位。".into());
+        }
+        if expected.is_some_and(|generation| generation != self.workbuddy_generation.load(Ordering::SeqCst)) {
+            return Err(STALE_EFFORT.into());
+        }
+        let capabilities = lookup(model)?;
+        let generation = capabilities["generation"].as_u64().ok_or(STALE_EFFORT)?;
+        let cache = self.directories.lock().map_err(|_| STALE_EFFORT)?;
+        self.check_workbuddy_directory(&cache, generation)?;
+        if expected.is_some_and(|expected| expected != generation) {
+            return Err(STALE_EFFORT.into());
+        }
+        if capabilities["status"] == "failed" {
+            return Err(format!("无法确认 CodeBuddy 推理档位，请重试。{}", capabilities["error"].as_str().unwrap_or("")));
+        }
+        let actual = capabilities["model"].as_str().ok_or(STALE_EFFORT)?;
+        if (model != "default" && actual != model)
+            || capabilities["status"] != "ok"
+            || !capabilities["efforts"].as_array().is_some_and(|levels| levels.iter().any(|level| level == effort))
+        {
+            return Err("所选模型不支持该推理强度，请重新选择或清除已保存档位。".into());
+        }
+        Ok((actual.into(), effort.into(), Some(generation)))
+    }
+
+    fn bump_workbuddy_generation(&self) -> u64 {
+        self.workbuddy_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    // Called with the directory lock held, including when a refresh starts.
+    fn clear_effort_cache(&self) {
+        if let Ok(mut efforts) = self.effort_cache.lock() {
+            efforts.clear();
+        }
+        if let Ok(mut probes) = self.effort_probes.lock() {
+            for (_, slot) in probes.drain() {
+                if let Ok(mut state) = slot.result.lock() {
+                    *state = Some(Err(STALE_EFFORT.into()));
+                    slot.ready.notify_all();
+                }
+            }
+        }
+    }
+
+    fn cached_entry_efforts(entry: &Value, model: &str) -> Option<EffortResult> {
+        let levels = entry.get("efforts").and_then(Value::as_array)?;
+        let efforts: Vec<String> = levels.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        let unrecognized = entry.get("unrecognizedEfforts").and_then(Value::as_bool).unwrap_or(false);
+        let status = if unrecognized { "unrecognized" } else if efforts.is_empty() { "none" } else { "ok" };
+        let default_effort = entry.get("defaultEffort").and_then(Value::as_str)
+            .filter(|level| efforts.iter().any(|item| item == level)).map(str::to_string);
+        Some(EffortResult {
+            model: model.to_string(),
+            status: status.to_string(),
+            efforts,
+            default_effort,
+            toggle_only: entry.get("toggleOnly").and_then(Value::as_bool).unwrap_or(false),
+            error: String::new(),
+        })
+    }
+
+    fn patch_directory_entry(directory: &mut CachedDirectory, result: &EffortResult) {
+        let Some(entry) = directory.models.iter_mut().find(|item| item["id"].as_str() == Some(result.model.as_str())) else {
+            return;
+        };
+        let Some(object) = entry.as_object_mut() else { return; };
+        match result.status.as_str() {
+            "ok" => {
+                object.insert("efforts".into(), json!(result.efforts));
+                if let Some(default) = &result.default_effort {
+                    object.insert("defaultEffort".into(), json!(default));
+                } else {
+                    object.remove("defaultEffort");
+                }
+                object.remove("unrecognizedEfforts");
+                if result.toggle_only { object.insert("toggleOnly".into(), json!(true)); } else { object.remove("toggleOnly"); }
+            }
+            "none" => {
+                object.insert("efforts".into(), json!([]));
+                object.remove("defaultEffort");
+                object.remove("unrecognizedEfforts");
+                object.insert("toggleOnly".into(), json!(result.toggle_only));
+            }
+            "unrecognized" => {
+                object.remove("efforts");
+                object.remove("defaultEffort");
+                object.insert("unrecognizedEfforts".into(), json!(true));
+            }
+            _ => {},
+        }
+    }
+
+    pub fn model_efforts(&self, provider: &str, model: &str) -> Result<Value, String> {
+        if provider != "workbuddy" {
+            return Err("仅 WorkBuddy / CodeBuddy 支持按模型查询推理档位。".into());
+        }
+        let work = self.library.root().join("codebuddy-work");
+        let probe: Arc<EffortProbeFn> = Arc::new(move |actual: &str| codebuddy::probe_efforts(&work, actual));
+        self.model_efforts_with(provider, model, probe)
+    }
+
+    fn model_efforts_with(&self, provider: &str, model: &str, probe: Arc<EffortProbeFn>) -> Result<Value, String> {
+        if provider != "workbuddy" {
+            return Err("仅 WorkBuddy / CodeBuddy 支持按模型查询推理档位。".into());
+        }
+        if !self.has_connection("workbuddy") {
+            return Err("请先连接 WorkBuddy / CodeBuddy。".into());
+        }
+        let (_, generation, _) = self.discover_workbuddy_models(false)?;
+        let cache = self.directories.lock().map_err(|_| STALE_EFFORT)?;
+        let directory = cache.get("workbuddy")
+            .filter(|hit| hit.fetched.elapsed() < DIRECTORY_TTL)
+            .filter(|_| self.workbuddy_generation.load(Ordering::SeqCst) == generation)
+            .ok_or(STALE_EFFORT)?;
+        let expires_at = directory_expiry(directory);
+        let response = |result: EffortResult| {
+            let mut value = result.to_json(provider);
+            value["generation"] = json!(generation);
+            value["expiresAt"] = json!(expires_at);
+            value
+        };
+        let requested = model.trim();
+        let actual = if requested.is_empty() || requested == "default" {
+            directory.models.iter().find(|item| item["isDefault"] == true)
+                .and_then(|item| item["id"].as_str()).map(str::to_string)
+                .ok_or("无法确定 CodeBuddy CLI 默认模型。")?
+        } else {
+            requested.to_string()
+        };
+        let Some(entry) = directory.models.iter().find(|item| item["id"].as_str() == Some(actual.as_str())) else {
+            return Err(format!("当前 CodeBuddy 目录中不存在模型 {}。", actual));
+        };
+        // The latest directory is authoritative for the default model and for
+        // entries filled by an earlier confirmed probe; no CLI call is needed.
+        if let Some(result) = Self::cached_entry_efforts(entry, &actual) {
+            return Ok(response(result));
+        }
+        let key = (generation, actual.clone());
+        if let Ok(cache) = self.effort_cache.lock() {
+            if let Some(hit) = cache.get(&key).filter(|hit| hit.fetched.elapsed() < Duration::from_secs(300)) {
+                return Ok(response(hit.result.clone()));
+            }
+        }
+        // Coalesce identical concurrent requests: the first caller runs the
+        // probe without any cache lock held and shares its result with waiters.
+        let (slot, leader) = {
+            let mut probes = self.effort_probes.lock().map_err(|_| "无法读取推理档位状态。")?;
+            if let Some(slot) = probes.get(&key) {
+                (slot.clone(), false)
+            } else {
+                let slot = Arc::new(EffortProbeSlot::new());
+                probes.insert(key.clone(), slot.clone());
+                (slot, true)
+            }
+        };
+        drop(cache);
+        if leader {
+            let center = self.clone();
+            let worker_slot = slot.clone();
+            let worker_key = key.clone();
+            let launched = std::thread::Builder::new().name("codebuddy-efforts".into())
+                .spawn(move || {
+                    let result = probe(&actual);
+                    center.finish_effort_probe(worker_key, worker_slot, result);
+                });
+            if let Err(error) = launched {
+                self.finish_effort_probe(key, slot.clone(), Err(error.to_string()));
+            }
+        }
+        let mut state = slot.result.lock().map_err(|_| STALE_EFFORT)?;
+        while state.is_none() {
+            state = slot.ready.wait(state).map_err(|_| STALE_EFFORT)?;
+        }
+        let result = state.clone().unwrap();
+        drop(state);
+        let cache = self.directories.lock().map_err(|_| STALE_EFFORT)?;
+        self.check_workbuddy_directory(&cache, generation)?;
+        result.map(response)
+    }
+
+    fn finish_effort_probe(&self, key: (u64, String), slot: Arc<EffortProbeSlot>, parsed: Result<codebuddy::EffortProbe, String>) {
+        let (generation, model) = &key;
+        let mut cache = match self.directories.lock() {
+            Ok(cache) => cache,
+            Err(_) => {
+                if let Ok(mut state) = slot.result.lock() {
+                    *state = Some(Err(STALE_EFFORT.into()));
+                    slot.ready.notify_all();
+                }
+                return;
+            }
+        };
+        if self.check_workbuddy_directory(&cache, *generation).is_err() {
+            if let Ok(mut state) = slot.result.lock() {
+                *state = Some(Err(STALE_EFFORT.into()));
+                slot.ready.notify_all();
+            }
+        } else {
+            let result = match parsed {
+                Ok(parsed) => EffortResult {
+                    model: model.clone(),
+                    status: parsed.status.to_string(),
+                    efforts: parsed.efforts,
+                    default_effort: parsed.default_effort,
+                    toggle_only: parsed.toggle_only,
+                    error: String::new(),
+                },
+                Err(error) => EffortResult {
+                    model: model.clone(),
+                    status: "failed".into(),
+                    efforts: Vec::new(),
+                    default_effort: None,
+                    toggle_only: false,
+                    error,
+                },
+            };
+            if let Some(directory) = cache.get_mut("workbuddy") {
+                Self::patch_directory_entry(directory, &result);
+            }
+            if matches!(result.status.as_str(), "ok" | "none") {
+                if let Ok(mut efforts) = self.effort_cache.lock() {
+                    efforts.insert(key.clone(), CachedEffort { fetched: Instant::now(), result: result.clone() });
+                }
+            }
+            if let Ok(mut state) = slot.result.lock() {
+                *state = Some(Ok(result));
+                slot.ready.notify_all();
+            }
+        }
+        if let Ok(mut probes) = self.effort_probes.lock() {
+            probes.remove(&key);
+        }
+    }
+
+    fn check_workbuddy_directory(&self, cache: &HashMap<String, CachedDirectory>, generation: u64) -> Result<(), String> {
+        if self.workbuddy_generation.load(Ordering::SeqCst) == generation
+            && cache.get("workbuddy").is_some_and(|hit| hit.fetched.elapsed() < DIRECTORY_TTL)
+        {
+            Ok(())
+        } else {
+            Err(STALE_EFFORT.into())
+        }
+    }
+
     pub fn new(library: Library) -> Self {
         let env_key = std::env::var("COREADER_TAURI_API_KEY").unwrap_or_default();
         Self {
             library,
             directories: Arc::new(Mutex::new(HashMap::new())),
+            workbuddy_generation: Arc::new(AtomicU64::new(0)),
+            workbuddy_discovery: Arc::new(Mutex::new(())),
+            effort_cache: Arc::new(Mutex::new(HashMap::new())),
+            effort_probes: Arc::new(Mutex::new(HashMap::new())),
             oauth: Arc::new(Mutex::new(OAuthState::default())),
             legacy_preview_key: Arc::new(Mutex::new(env_key)),
         }
@@ -369,10 +786,10 @@ impl ModelCenter {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let effort = q
+            let effort = self.supported_effort(provider, &model, q
                 .get("effort")
                 .and_then(Value::as_str)
-                .unwrap_or("default")
+                .unwrap_or(""))
                 .to_string();
             let label = q
                 .get("label")
@@ -470,16 +887,24 @@ impl ModelCenter {
                     json!({ "provider": "deepseek", "endpoint": "https://api.deepseek.com", "model": "", "effort": "default" }),
                 ));
             }
-            self.library.set_settings(&updates)?;
-            if let Ok(mut dirs) = self.directories.lock() {
-                dirs.remove(provider);
+            let mut dirs = self.directories.lock().map_err(|_| STALE_EFFORT)?;
+            dirs.remove(provider);
+            let mut out = json!({ "provider": provider, "connected": false, "models": [] });
+            if provider == "workbuddy" {
+                out["generation"] = json!(self.bump_workbuddy_generation());
+                self.clear_effort_cache();
             }
-            return Ok(json!({ "provider": provider, "connected": false, "models": [] }));
+            self.library.set_settings(&updates)?;
+            return Ok(out);
         }
 
         if provider == "workbuddy" {
-            self.discover_workbuddy_models(true)?;
-            self.library.set_setting("workbuddy-connected", &json!(true))?;
+            let (_, generation, _) = self.discover_workbuddy_models(true)?;
+            {
+                let cache = self.directories.lock().map_err(|_| STALE_EFFORT)?;
+                self.check_workbuddy_directory(&cache, generation)?;
+                self.library.set_setting("workbuddy-connected", &json!(true))?;
+            }
             return self.model_connection(provider, false);
         }
 
@@ -532,9 +957,11 @@ impl ModelCenter {
         let mut models = Vec::new();
         let mut problem = String::new();
         let mut account_name = None;
+        let mut directory_stamp = None;
         if connected && provider == "workbuddy" {
             match self.discover_workbuddy_models(refresh) {
-                Ok(directory) => {
+                Ok((directory, generation, expires_at)) => {
+                    directory_stamp = Some((generation, expires_at));
                     models = directory.models;
                     account_name = directory.account_name;
                 }
@@ -572,6 +999,10 @@ impl ModelCenter {
         if !verified_model.is_empty() {
             out["verifiedModel"] = json!(verified_model);
         }
+        if let Some((generation, expires_at)) = directory_stamp {
+            out["generation"] = json!(generation);
+            out["expiresAt"] = json!(expires_at);
+        }
         if let Some(name) = account_name { out["accountName"] = json!(name); }
         if !problem.is_empty() {
             out["problem"] = json!(problem);
@@ -588,21 +1019,41 @@ impl ModelCenter {
         Value::Array(items)
     }
 
-    fn discover_workbuddy_models(&self, refresh: bool) -> Result<codebuddy::Directory, String> {
-        if let Ok(mut cache) = self.directories.lock() {
-            if refresh {
+    fn discover_workbuddy_models(&self, refresh: bool) -> Result<(codebuddy::Directory, u64, u64), String> {
+        let start_generation = {
+            let mut cache = self.directories.lock().map_err(|_| STALE_EFFORT)?;
+            if refresh || cache.get("workbuddy").is_some_and(|hit| hit.fetched.elapsed() >= DIRECTORY_TTL) {
                 cache.remove("workbuddy");
-            } else if let Some(hit) = cache.get("workbuddy").filter(|hit| hit.fetched.elapsed() < Duration::from_secs(300)) {
-                return Ok(codebuddy::Directory { models: hit.models.clone(), account_name: hit.account_name.clone() });
+                self.bump_workbuddy_generation();
+                self.clear_effort_cache();
+            }
+            self.workbuddy_generation.load(Ordering::SeqCst)
+        };
+        let _discovery = self.workbuddy_discovery.lock().map_err(|_| STALE_EFFORT)?;
+        {
+            let cache = self.directories.lock().map_err(|_| STALE_EFFORT)?;
+            if self.workbuddy_generation.load(Ordering::SeqCst) != start_generation
+                || (!refresh && !self.has_connection("workbuddy"))
+            {
+                return Err(STALE_EFFORT.into());
+            }
+            if let Some(hit) = cache.get("workbuddy").filter(|hit| hit.fetched.elapsed() < DIRECTORY_TTL) {
+                return Ok((codebuddy::Directory {
+                    models: hit.models.clone(), account_name: hit.account_name.clone(),
+                }, start_generation, directory_expiry(hit)));
             }
         }
         let directory = codebuddy::discover(&self.library.root().join("codebuddy-work"))?;
-        if let Ok(mut cache) = self.directories.lock() {
-            cache.insert("workbuddy".into(), CachedDirectory {
-                fetched: Instant::now(), models: directory.models.clone(), account_name: directory.account_name.clone(),
-            });
+        let mut cache = self.directories.lock().map_err(|_| STALE_EFFORT)?;
+        if self.workbuddy_generation.load(Ordering::SeqCst) != start_generation {
+            return Err(STALE_EFFORT.into());
         }
-        Ok(directory)
+        let hit = CachedDirectory {
+            fetched: Instant::now(), models: directory.models.clone(), account_name: directory.account_name.clone(),
+        };
+        let expires_at = directory_expiry(&hit);
+        cache.insert("workbuddy".into(), hit);
+        Ok((directory, start_generation, expires_at))
     }
 
     fn discover_api_models(
@@ -620,6 +1071,7 @@ impl ModelCenter {
                 }
             }
         }
+        let began = Instant::now();
         let endpoint = profile
             .get("endpoint")
             .and_then(Value::as_str)
@@ -688,13 +1140,22 @@ impl ModelCenter {
                 .and_then(Value::as_str)
                 .unwrap_or(&id)
                 .to_string();
-            models.push(json!({
+            let mut model = json!({
                 "id": id,
                 "label": label,
                 "contextWindow": item.get("context_length").or_else(|| item.get("inputTokenLimit")).and_then(Value::as_u64).unwrap_or(128000),
-            }));
+            });
+            attach_effort_capabilities(provider, &item, &mut model);
+            models.push(model);
         }
         if let Ok(mut cache) = self.directories.lock() {
+            let current = self.provider_config(provider);
+            if current["endpoint"] != profile["endpoint"] || current["secret"] != profile["secret"] {
+                return Err("模型连接已变更，请重新读取目录。".into());
+            }
+            if let Some(newer) = cache.get(provider).filter(|entry| entry.fetched > began) {
+                return Ok(newer.models.clone());
+            }
             cache.insert(
                 provider.to_string(),
                 CachedDirectory {
@@ -769,6 +1230,7 @@ impl ModelCenter {
             _ => self.saved_key(&stored)?,
         };
         let sel = ModelSelection {
+            effort_generation: draft["effortGeneration"].as_u64(),
             provider: provider.to_string(),
             endpoint,
             model: model.clone(),
@@ -838,6 +1300,7 @@ impl ModelCenter {
                             .unwrap_or_default();
                         return Ok((
                             ModelSelection {
+                                effort_generation: None,
                                 provider: "compatible".into(),
                                 endpoint: ep.trim_end_matches('/').to_string(),
                                 model: m.clone(),
@@ -882,9 +1345,8 @@ impl ModelCenter {
             .get("reasoningEffort")
             .or_else(|| req.get("effort"))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                if same_model {
+                if same_model && override_sel.is_none() && !preference.is_some_and(|p| p["mode"] == "separate") {
                     stored
                         .get("effort")
                         .and_then(Value::as_str)
@@ -893,6 +1355,12 @@ impl ModelCenter {
                     "default"
                 }
             });
+        let (chosen_model, effort, effort_generation) = if provider == "workbuddy" {
+            self.validate_workbuddy_with(chosen_model, effort, req["effortGeneration"].as_u64(),
+                |model| self.model_efforts(provider, model))?
+        } else {
+            (chosen_model.to_string(), self.validated_effort(provider, chosen_model, effort)?, None)
+        };
         let endpoint = stored
             .get("endpoint")
             .and_then(Value::as_str)
@@ -918,11 +1386,12 @@ impl ModelCenter {
         };
         Ok((
             ModelSelection {
+                effort_generation,
                 provider: provider.to_string(),
                 endpoint,
                 model: chosen_model.to_string(),
                 label: chosen_model.to_string(),
-                effort: effort.to_string(),
+                effort,
                 context_window,
                 images: stored
                     .get("images")
@@ -959,7 +1428,16 @@ impl ModelCenter {
         progress: impl FnMut(&str),
     ) -> Result<CompletionResult, String> {
         if sel.provider == "workbuddy" {
-            return codebuddy::complete(&self.library.root().join("codebuddy-work"), sel, system, user_content, image_data_url, cancel);
+            let (model, effort, generation) = self.validate_workbuddy_with(&sel.model, &sel.effort, sel.effort_generation,
+                |model| self.model_efforts("workbuddy", model))?;
+            let selected = ModelSelection { model, effort, ..sel.clone() };
+            return codebuddy::complete(&self.library.root().join("codebuddy-work"), &selected, system, user_content, image_data_url, cancel,
+                |cmd| {
+                    let cache = self.directories.lock().map_err(|_| STALE_EFFORT)?;
+                    if !self.has_connection("workbuddy") { return Err(STALE_EFFORT.into()); }
+                    if let Some(generation) = generation { self.check_workbuddy_directory(&cache, generation)?; }
+                    codebuddy::spawn(cmd)
+                });
         }
         if sel.provider == "claude" {
             return self.complete_claude(sel, key, system, user_content, image_data_url, cancel, max_tokens);
@@ -971,6 +1449,92 @@ impl ModelCenter {
             return self.complete_chatgpt(sel, key, system, user_content, image_data_url, cancel);
         }
         self.complete_openai_compatible(sel, key, system, user_content, image_data_url, cancel, max_tokens, progress)
+    }
+
+    pub(crate) fn complete_agent(
+        &self, sel: &ModelSelection, key: &str, system: &str, user: &Value, cancel: &AtomicBool,
+        mut event: impl FnMut(AgentModelEvent<'_>),
+    ) -> Result<CompletionResult, String> {
+        // Only Google's documented GenerateContent summary protocol is enabled here.
+        let official_gemini = sel.provider == "gemini"
+            && sel.endpoint.trim_end_matches('/') == "https://generativelanguage.googleapis.com";
+        if official_gemini && sel.effort != "none" && gemini_summary_model(&sel.model) {
+            return self.complete_gemini_agent(sel, key, system, user, cancel, event);
+        }
+        self.complete_with_progress(sel, key, system, user, None, Some(cancel), Some(4096),
+            |text| event(AgentModelEvent::AnswerPreview(text)))
+    }
+
+    fn complete_gemini_agent(
+        &self, sel: &ModelSelection, key: &str, system: &str, user: &Value, cancel: &AtomicBool,
+        mut event: impl FnMut(AgentModelEvent<'_>),
+    ) -> Result<CompletionResult, String> {
+        let url = format!("{}/v1beta/models/{}:streamGenerateContent?alt=sse",
+            sel.endpoint.trim_end_matches('/'), sel.model);
+        let bytes = serde_json::to_vec(&json!({
+            "system_instruction": { "parts": [{ "text": system }] },
+            "contents": [{ "role": "user", "parts": [{ "text": user }] }],
+            "generationConfig": { "maxOutputTokens": 4096, "thinkingConfig": { "includeThoughts": true } }
+        })).map_err(|_| "无法编码 Gemini 请求。")?;
+        let mut req = HttpRequest::post_json(&url, &bytes);
+        req.headers.push(("x-goog-api-key".into(), key.into()));
+        req.timeout = Duration::from_secs(180);
+        req.cancel = Some(cancel);
+        let mut bytes_pending = Vec::new();
+        let mut answer = String::new();
+        let mut seq = 0;
+        let mut finished = false;
+        let sse = std::cell::Cell::new(false);
+        let successful = std::cell::Cell::new(false);
+        let resp = http_client::send_stream_with_headers(&req, |status, headers| {
+            successful.set((200..300).contains(&status));
+            sse.set(headers.get("content-type").is_some_and(|value| value.contains("text/event-stream")));
+        }, |chunk| {
+            if !successful.get() { return Ok(()); }
+            if bytes_pending.len() + chunk.len() > 8 * 1024 * 1024 {
+                return Err("Gemini 响应体积超出限制。".into());
+            }
+            bytes_pending.extend_from_slice(chunk);
+            if !sse.get() { return Ok(()); }
+            let mut consumed = 0;
+            for line in bytes_pending.split_inclusive(|byte| *byte == b'\n') {
+                if !line.ends_with(b"\n") { break; }
+                consumed += line.len();
+                let Some(data) = line.strip_prefix(b"data:") else { continue; };
+                let Ok(frame) = serde_json::from_slice::<Value>(data) else { continue; };
+                finished |= frame.pointer("/candidates/0/finishReason").and_then(Value::as_str)
+                    .is_some_and(|reason| matches!(reason, "STOP" | "MAX_TOKENS"));
+                for (summary, text) in gemini_text_parts(&frame) {
+                    if summary {
+                        seq += 1;
+                        event(AgentModelEvent::SummaryDelta { seq, text });
+                    } else {
+                        answer.push_str(text);
+                        event(AgentModelEvent::AnswerPreview(&answer));
+                    }
+                }
+            }
+            bytes_pending.drain(..consumed);
+            Ok(())
+        })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("Gemini 接口返回 HTTP {}。", resp.status));
+        }
+        // Some transports return a complete GenerateContent response in one body.
+        if !sse.get() {
+            if let Ok(frame) = serde_json::from_slice::<Value>(&bytes_pending) {
+                let mut summary = String::new();
+                for (is_summary, text) in gemini_text_parts(&frame) {
+                    if is_summary { summary.push_str(text); } else { answer.push_str(text); }
+                }
+                event(AgentModelEvent::SummarySnapshot(&summary));
+                finished = true;
+            }
+        }
+        if !finished || answer.trim().is_empty() {
+            return Err("Gemini 未返回完整有效的回答。".into());
+        }
+        Ok(CompletionResult { text: answer, actual_model: sel.model.clone() })
     }
 
     fn complete_openai_compatible(
@@ -1014,7 +1578,9 @@ impl ModelCenter {
         if let Some(mt) = max_tokens {
             payload["max_tokens"] = json!(mt);
         }
-        if sel.effort != "default" && !sel.effort.is_empty() {
+        if sel.provider == "deepseek" && sel.effort == "none" {
+            payload["thinking"] = json!({ "type": "disabled" });
+        } else if !sel.effort.is_empty() && sel.effort != "default" {
             payload["reasoning_effort"] = json!(sel.effort);
         }
 
@@ -1124,12 +1690,15 @@ impl ModelCenter {
         } else {
             json!(user_content.as_str().unwrap_or(""))
         };
-        let payload = json!({
+        let mut payload = json!({
             "model": sel.model,
             "max_tokens": max_tokens.unwrap_or(8192),
             "system": system,
             "messages": [{ "role": "user", "content": content }]
         });
+        if effort_ids("claude").contains(&sel.effort.as_str()) {
+            payload["output_config"] = json!({ "effort": sel.effort });
+        }
         let bytes = serde_json::to_vec(&payload).map_err(|_| "无法编码 Claude 请求。")?;
         let mut req = HttpRequest::post_json(&url, &bytes);
         req.timeout = Duration::from_secs(180);
@@ -1202,16 +1771,7 @@ impl ModelCenter {
             return Err(format!("Gemini 接口返回 HTTP {}。", resp.status));
         }
         let parsed: Value = serde_json::from_slice(&resp.body).map_err(|_| "Gemini 响应无效。")?;
-        let text: String = parsed
-            .pointer("/candidates/0/content/parts")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("")
-            })
-            .unwrap_or_default();
+        let text: String = gemini_text_parts(&parsed).filter_map(|(summary, text)| (!summary).then_some(text)).collect();
         if text.trim().is_empty() {
             return Err("Gemini 未返回有效文本。".into());
         }
@@ -1235,13 +1795,16 @@ impl ModelCenter {
         if let Some(img) = image_data_url.filter(|s| !s.is_empty()) {
             content.push(json!({ "type": "input_image", "image_url": img }));
         }
-        let payload = json!({
+        let mut payload = json!({
             "model": sel.model,
             "instructions": system,
             "input": [{ "role": "user", "content": content }],
             "store": false,
             "stream": true
         });
+        if effort_ids("chatgpt").contains(&sel.effort.as_str()) {
+            payload["reasoning"] = json!({ "effort": sel.effort });
+        }
         let bytes = serde_json::to_vec(&payload).map_err(|_| "无法编码 ChatGPT 请求。")?;
         let mut req = HttpRequest::post_json(url, &bytes);
         req.timeout = Duration::from_secs(180);
@@ -1459,5 +2022,392 @@ impl ModelCenter {
         }
         let connected = self.has_connection("kimi-code");
         Ok(json!({ "connected": connected }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::random_hex;
+    use crate::library::Library;
+    use std::sync::atomic::AtomicUsize;
+
+    fn test_center() -> (ModelCenter, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("coreader-effort-test-{}", random_hex(8).unwrap()));
+        let library = Library::open_standalone(&root).unwrap();
+        library.set_setting("workbuddy-connected", &json!(true)).unwrap();
+        let center = ModelCenter::new(library);
+        center.directories.lock().unwrap().insert("workbuddy".into(), CachedDirectory {
+            fetched: Instant::now(),
+            models: vec![
+                json!({"id":"deepseek-v4.1-flash","label":"Flash","isDefault":true,"efforts":["low","high","max"],"defaultEffort":"high"}),
+                json!({"id":"glm-5.4","label":"GLM","isDefault":false}),
+                json!({"id":"kimi-k3.1-pro","label":"Kimi","isDefault":false}),
+            ],
+            account_name: Some("fixture".into()),
+        });
+        (center, root)
+    }
+
+    fn probe_ok(levels: &[&str], current: Option<&str>) -> Arc<EffortProbeFn> {
+        let levels: Vec<String> = levels.iter().map(|s| s.to_string()).collect();
+        let current = current.map(str::to_string);
+        Arc::new(move |_model: &str| Ok(codebuddy::EffortProbe {
+            status: if levels.is_empty() { "none" } else { "ok" },
+            efforts: levels.clone(),
+            default_effort: current.clone(),
+            toggle_only: false,
+        }))
+    }
+
+    #[test]
+    fn gemini_agent_adapter_reads_split_sse_and_complete_json_without_exposing_unknown_events() {
+        use std::io::Read;
+        let (center, root) = test_center();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let frame = |parts: Value, finish: Value| json!({
+            "candidates":[{"content":{"parts":parts},"finishReason":finish}]
+        });
+        let summary = frame(json!([{"thought":true,"text":"中文"},{"thought":true,"text":"中文"}]), Value::Null);
+        let last = frame(json!([{"text":"canned answer"}]), json!("STOP"));
+        let final_only = frame(json!([{"thought":true,"text":"全量"},{"text":"canned answer"}]), json!("STOP"));
+        let replies = [
+            ("text/event-stream", format!("data: {{\"type\":\"internal\",\"text\":\"secret\"}}\n\ndata: {summary}\n\ndata: {last}\n\n")),
+            ("application/json", serde_json::to_string_pretty(&final_only).unwrap()),
+        ];
+        let server = std::thread::spawn(move || {
+            for (mime, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 8192];
+                let mut request: Vec<u8> = Vec::new();
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let count = stream.read(&mut buf).unwrap();
+                    assert!(count > 0);
+                    request.extend(&buf[..count]);
+                }
+                let header_end = request.windows(4).position(|part| part == b"\r\n\r\n").unwrap() + 4;
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let length = headers.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                }).unwrap();
+                while request.len() < header_end + length {
+                    let count = stream.read(&mut buf).unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buf[..count]);
+                }
+                assert!(String::from_utf8_lossy(&request[header_end..]).contains("includeThoughts"));
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                for part in body.as_bytes().chunks(7) { stream.write_all(part).unwrap(); }
+            }
+        });
+        let selection = ModelSelection { effort_generation: None, provider: "gemini".into(), endpoint,
+            model: "gemini-2.5-flash".into(), label: String::new(), effort: String::new(),
+            context_window: 4096, images: "auto".into() };
+        for expected in ["中文中文", "全量"] {
+            let mut summary = String::new();
+            let mut received = Vec::new();
+            let result = center.complete_gemini_agent(&selection, "mock", "synthetic", &json!("synthetic"),
+                &AtomicBool::new(false), |event| match event {
+                    AgentModelEvent::SummaryDelta { seq, text } => { received.push(seq); summary.push_str(text); }
+                    AgentModelEvent::SummarySnapshot(text) => summary = text.into(),
+                    AgentModelEvent::AnswerPreview(text) => assert_eq!(text, "canned answer"),
+                }).unwrap();
+            assert_eq!(result.text, "canned answer");
+            assert_eq!(summary, expected);
+            if expected == "中文中文" { assert_eq!(received, [1, 2]); }
+        }
+        server.join().unwrap();
+        drop(center);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn gemini_protocol_only_reads_typed_summary_and_answer_text() {
+        let frame = json!({"candidates":[{"content":{"parts":[
+            {"thought":true,"text":"summary","thoughtSignature":"private signature"},
+            {"thought":false,"text":"answer"},
+            {"thought":"unknown","text":"discard"},
+            {"thoughtSignature":"discard"},
+            {"functionCall":{"args":{"text":"discard"}}}
+        ]}}]});
+        assert_eq!(gemini_text_parts(&frame).collect::<Vec<_>>(), vec![(true, "summary"), (false, "answer")]);
+        assert!(gemini_summary_model("gemini-2.5-flash"));
+        assert!(!gemini_summary_model("gemini-2.5-flash-native-audio"));
+    }
+
+    #[test]
+    fn probes_target_model_only_and_patches_just_that_entry() {
+        let (center, root) = test_center();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let inner = probe_ok(&["low", "high", "max"], Some("high"));
+        let probe: Arc<EffortProbeFn> = Arc::new(move |model: &str| {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(model, "glm-5.4");
+            inner(model)
+        });
+        let result = center.model_efforts_with("workbuddy", "glm-5.4", probe.clone()).unwrap();
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["efforts"], json!(["low", "high", "max"]));
+        assert_eq!(result["defaultEffort"], "high");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let again = center.model_efforts_with("workbuddy", "glm-5.4", probe).unwrap();
+        assert_eq!(again, result);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "second read comes from cache");
+        {
+            let cache = center.directories.lock().unwrap();
+            let directory = cache.get("workbuddy").unwrap();
+            assert_eq!(directory.models[0]["isDefault"], true);
+            assert_eq!(directory.models[0]["efforts"], json!(["low", "high", "max"]));
+            assert_eq!(directory.models[1]["isDefault"], false);
+            assert_eq!(directory.models[1]["efforts"], json!(["low", "high", "max"]));
+            assert_eq!(directory.models[2].get("efforts"), None);
+            assert_eq!(directory.account_name.as_deref(), Some("fixture"));
+        }
+        drop(center);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn default_alias_resolves_to_actual_default_id_without_probe() {
+        let (center, root) = test_center();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let probe: Arc<EffortProbeFn> = Arc::new(move |_model: &str| {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            Ok(codebuddy::EffortProbe { status: "none", efforts: vec![], default_effort: None, toggle_only: false })
+        });
+        let result = center.model_efforts_with("workbuddy", "default", probe).unwrap();
+        assert_eq!(result["model"], "deepseek-v4.1-flash");
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["efforts"], json!(["low", "high", "max"]));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(center);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_probes_for_same_model_coalesce_and_release_lock() {
+        let (center, root) = test_center();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls2 = calls.clone();
+        let started2 = started.clone();
+        let release2 = release.clone();
+        let probe: Arc<EffortProbeFn> = Arc::new(move |_model: &str| {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut state = started2.0.lock().unwrap();
+                *state = true;
+                started2.1.notify_all();
+            }
+            let mut state = release2.0.lock().unwrap();
+            while !*state { state = release2.1.wait(state).unwrap(); }
+            Ok(codebuddy::EffortProbe {
+                status: "ok",
+                efforts: vec!["minimal", "low", "medium", "high", "xhigh", "max"].iter().map(|s| s.to_string()).collect(),
+                default_effort: Some("high".into()),
+                toggle_only: false,
+            })
+        });
+        let leader = {
+            let center = center.clone();
+            let probe = probe.clone();
+            std::thread::spawn(move || center.model_efforts_with("workbuddy", "kimi-k3.1-pro", probe))
+        };
+        {
+            let mut state = started.0.lock().unwrap();
+            while !*state { state = started.1.wait(state).unwrap(); }
+        }
+        assert!(center.directories.try_lock().is_ok(), "directory lock is released while probing");
+        let waiter1 = {
+            let center = center.clone();
+            let probe = probe.clone();
+            std::thread::spawn(move || center.model_efforts_with("workbuddy", "kimi-k3.1-pro", probe))
+        };
+        let waiter2 = {
+            let center = center.clone();
+            let probe = probe.clone();
+            std::thread::spawn(move || center.model_efforts_with("workbuddy", "kimi-k3.1-pro", probe))
+        };
+        for _ in 0..20 {
+            if center.effort_probes.lock().unwrap().is_empty() { std::thread::sleep(Duration::from_millis(5)); }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "identical requests share one probe");
+        {
+            let mut state = release.0.lock().unwrap();
+            *state = true;
+            release.1.notify_all();
+        }
+        let first = leader.join().unwrap().unwrap();
+        let second = waiter1.join().unwrap().unwrap();
+        let third = waiter2.join().unwrap().unwrap();
+        assert_eq!(first["efforts"], json!(["minimal", "low", "medium", "high", "xhigh", "max"]));
+        assert_eq!(first, second);
+        assert_eq!(first, third);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(center);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_or_mismatched_probe_is_not_cached_and_can_retry() {
+        let (center, root) = test_center();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let probe: Arc<EffortProbeFn> = Arc::new(move |_model: &str| {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            Err("CodeBuddy CLI 未选中目标模型。".into())
+        });
+        let first = center.model_efforts_with("workbuddy", "kimi-k3.1-pro", probe.clone()).unwrap();
+        assert_eq!(first["status"], "failed");
+        assert!(first["error"].as_str().unwrap().contains("未选中"));
+        let second = center.model_efforts_with("workbuddy", "kimi-k3.1-pro", probe).unwrap();
+        assert_eq!(second["status"], "failed");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "failure is never cached");
+        assert_eq!(center.directories.lock().unwrap().get("workbuddy").unwrap().models[2].get("efforts"), None);
+        let third = center.model_efforts_with("workbuddy", "kimi-k3.1-pro", probe_ok(&["low", "high", "max"], Some("high"))).unwrap();
+        assert_eq!(third["status"], "ok");
+        assert_eq!(third["efforts"], json!(["low", "high", "max"]));
+        drop(center);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn confirmed_empty_and_unrecognized_entries_do_not_invent_levels() {
+        let (center, root) = test_center();
+        let toggle: Arc<EffortProbeFn> = Arc::new(move |_model: &str| Ok(codebuddy::EffortProbe {
+            status: "none", efforts: vec![], default_effort: None, toggle_only: true,
+        }));
+        let result = center.model_efforts_with("workbuddy", "glm-5.4", toggle).unwrap();
+        assert_eq!(result["status"], "none");
+        assert_eq!(result["efforts"], json!([]));
+        assert_eq!(result["toggleOnly"], true);
+        let entry = center.directories.lock().unwrap().get("workbuddy").unwrap().models[1].clone();
+        assert_eq!(entry["efforts"], json!([]));
+        assert_eq!(entry["toggleOnly"], true);
+        assert_eq!(entry.get("defaultEffort"), None);
+
+        let unknown: Arc<EffortProbeFn> = Arc::new(move |_model: &str| Ok(codebuddy::EffortProbe {
+            status: "unrecognized", efforts: vec![], default_effort: None, toggle_only: false,
+        }));
+        let result = center.model_efforts_with("workbuddy", "kimi-k3.1-pro", unknown).unwrap();
+        assert_eq!(result["status"], "unrecognized");
+        assert_eq!(result["efforts"], json!([]));
+        let entry = center.directories.lock().unwrap().get("workbuddy").unwrap().models[2].clone();
+        assert!(entry.get("efforts").is_none(), "unknown is not confirmed empty");
+        assert_eq!(entry["unrecognizedEfforts"], true);
+        assert_eq!(entry.get("defaultEffort"), None);
+        drop(center);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_probe_after_reconnect_does_not_patch_new_directory() {
+        let (center, root) = test_center();
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let started2 = started.clone();
+        let release2 = release.clone();
+        let probe: Arc<EffortProbeFn> = Arc::new(move |_model: &str| {
+            {
+                let mut state = started2.0.lock().unwrap();
+                *state = true;
+                started2.1.notify_all();
+            }
+            {
+                let mut state = release2.0.lock().unwrap();
+                while !*state { state = release2.1.wait(state).unwrap(); }
+            }
+            Ok(codebuddy::EffortProbe {
+                status: "ok",
+                efforts: vec!["low", "high", "max"].iter().map(|s| s.to_string()).collect(),
+                default_effort: Some("high".into()),
+                toggle_only: false,
+            })
+        });
+        let thread = {
+            let center = center.clone();
+            let probe = probe.clone();
+            std::thread::spawn(move || center.model_efforts_with("workbuddy", "glm-5.4", probe))
+        };
+        {
+            let mut state = started.0.lock().unwrap();
+            while !*state { state = started.1.wait(state).unwrap(); }
+        }
+        {
+            let mut cache = center.directories.lock().unwrap();
+            let before = cache.get("workbuddy").unwrap();
+            let identical = CachedDirectory {
+                fetched: Instant::now(), models: before.models.clone(), account_name: before.account_name.clone(),
+            };
+            cache.insert("workbuddy".into(), identical);
+            center.bump_workbuddy_generation();
+            center.clear_effort_cache();
+        }
+        let old = thread.join().unwrap();
+        assert!(old.unwrap_err().contains("已失效"));
+        {
+            let mut state = release.0.lock().unwrap();
+            *state = true;
+            release.1.notify_all();
+        }
+        {
+            let cache = center.directories.lock().unwrap();
+            let directory = cache.get("workbuddy").unwrap();
+            assert_eq!(directory.account_name.as_deref(), Some("fixture"));
+            assert_eq!(directory.models[0]["isDefault"], true);
+            assert_eq!(directory.models[1].get("efforts"), None, "late result must not patch the new connection");
+            assert_eq!(directory.models[2].get("efforts"), None);
+        }
+        assert!(center.effort_cache.lock().unwrap().is_empty(), "late result must not be cached");
+        // A later probe runs against the new generation and succeeds.
+        let fresh = center.model_efforts_with("workbuddy", "glm-5.4", probe_ok(&["minimal", "low", "high"], Some("low"))).unwrap();
+        assert_eq!(fresh["status"], "ok");
+        assert_eq!(fresh["defaultEffort"], "low");
+        drop(center);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn disconnect_invalidates_generation_and_clears_effort_cache() {
+        let (center, root) = test_center();
+        center.model_efforts_with("workbuddy", "glm-5.4", probe_ok(&["low", "high", "max"], Some("high"))).unwrap();
+        assert!(!center.effort_cache.lock().unwrap().is_empty());
+        let before = center.workbuddy_generation.load(Ordering::SeqCst);
+        center.update_connection("workbuddy", &json!({"disconnect": true})).unwrap();
+        assert!(center.workbuddy_generation.load(Ordering::SeqCst) > before);
+        assert!(center.effort_cache.lock().unwrap().is_empty());
+        assert!(center.directories.lock().unwrap().get("workbuddy").is_none());
+        drop(center);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn explicit_effort_must_belong_to_the_probed_model() {
+        let (center, root) = test_center();
+        center.model_efforts_with("workbuddy", "glm-5.4", probe_ok(&["low", "high", "max"], Some("high"))).unwrap();
+        assert!(center.validated_effort("workbuddy", "glm-5.4", "xhigh").unwrap_err().contains("不支持"));
+        assert_eq!(center.validated_effort("workbuddy", "glm-5.4", "high").unwrap(), "high");
+        assert_eq!(center.validated_effort("workbuddy", "glm-5.4", "default").unwrap(), "");
+        let validate = |probe| center.validate_workbuddy_with("kimi-k3.1-pro", "xhigh", None,
+            |model| center.model_efforts_with("workbuddy", model, probe));
+        assert!(validate(probe_ok(&["low", "high", "max"], Some("high"))).unwrap_err().contains("不支持"));
+        center.directories.lock().unwrap().get_mut("workbuddy").unwrap().models[2]
+            .as_object_mut().unwrap().remove("efforts");
+        center.clear_effort_cache();
+        let selected = validate(probe_ok(&["high", "xhigh"], Some("high"))).unwrap();
+        assert_eq!((selected.0.as_str(), selected.1.as_str()), ("kimi-k3.1-pro", "xhigh"));
+        center.update_connection("workbuddy", &json!({"disconnect": true})).unwrap();
+        assert!(validate(Arc::new(|_| panic!("disconnected selection must not probe"))).is_err());
+        assert!(center.validated_effort("workbuddy", "glm-5.4", "enabled").is_err());
+        assert_eq!(center.validated_effort("deepseek", "deepseek-v4-pro", "low").unwrap(), "low",
+            "other providers keep their existing behaviour");
+        assert!(center.model_efforts("deepseek", "deepseek-v4-pro").is_err());
+        drop(center);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

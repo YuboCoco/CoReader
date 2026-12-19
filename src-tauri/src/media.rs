@@ -581,13 +581,16 @@ fn is_valid_date(date: &str) -> bool {
     date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn local_day_string() -> String {
+fn bing_cache_day() -> i64 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     // Approximate local UTC+8 if TZ unavailable; accurate enough for daily cache key
-    let days = (secs + 8 * 3600) / 86400;
+    (secs + 8 * 3600) / 86400
+}
+
+fn bing_date(days: i64) -> String {
     let (y, m, d) = civil_from_days(days);
     format!("{y:04}{m:02}{d:02}")
 }
@@ -613,7 +616,30 @@ pub struct BingStore {
 
 impl BingStore {
     pub fn new(cache_dir: PathBuf) -> Self {
-        Self { cache_dir }
+        let store = Self { cache_dir };
+        let day = bing_cache_day();
+        let cutoff = bing_date(day - 29);
+        store.prune_images(&cutoff);
+        for market in ["zh-CN", "en-US"] {
+            store.prune_catalog(market, &cutoff);
+        }
+        store
+    }
+
+    fn prune_images(&self, cutoff: &str) {
+        for sub in ["thumbs", "full"] {
+            if let Ok(entries) = fs::read_dir(self.cache_dir.join(sub)) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let date = name.strip_prefix("zh-CN-").or_else(|| name.strip_prefix("en-US-"))
+                        .and_then(|suffix| suffix.strip_suffix(".jpg"));
+                    if date.is_some_and(|date| is_valid_date(date) && date < cutoff) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
     }
 
     fn catalog_path(&self, market: &str) -> PathBuf {
@@ -629,6 +655,16 @@ impl BingStore {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
+    }
+
+    fn prune_catalog(&self, market: &str, cutoff: &str) -> BingCatalog {
+        let mut catalog = self.read_catalog(market);
+        let old_len = catalog.items.len();
+        catalog.items.retain(|item| is_valid_date(&item.date) && item.date.as_str() >= cutoff);
+        if catalog.items.len() != old_len {
+            self.write_catalog(market, &catalog);
+        }
+        catalog
     }
 
     fn write_catalog(&self, market: &str, cat: &BingCatalog) {
@@ -667,8 +703,11 @@ impl BingStore {
         } else {
             "https://cn.bing.com"
         };
-        let today = local_day_string();
-        let cached = self.read_catalog(mkt);
+        let cache_day = bing_cache_day();
+        let today = bing_date(cache_day);
+        let cutoff = bing_date(cache_day - 29);
+        self.prune_images(&cutoff);
+        let cached = self.prune_catalog(mkt, &cutoff);
         let favorites = self.read_favorites();
         if !force && cached.updated_day == today && !cached.items.is_empty() {
             return json!({
@@ -699,7 +738,7 @@ impl BingStore {
                             for img in arr {
                                 let date = img.get("startdate").and_then(Value::as_str).unwrap_or("");
                                 let urlbase = img.get("urlbase").and_then(Value::as_str).unwrap_or("");
-                                if is_valid_date(date) && urlbase.starts_with('/') {
+                                if is_valid_date(date) && date >= cutoff.as_str() && date <= today.as_str() && urlbase.starts_with('/') {
                                     merged.insert(
                                         date.to_string(),
                                         BingItem {
@@ -760,6 +799,13 @@ impl BingStore {
             return Err("无效的壁纸日期。".into());
         }
         let mkt = normalize_market(market);
+        if date < bing_date(bing_cache_day() - 29).as_str() {
+            return self.read_favorites().into_iter()
+                .find(|item| item.date == date && item.market == mkt)
+                .map(|item| PathBuf::from(item.saved_path))
+                .filter(|path| path.is_file())
+                .ok_or_else(|| "该日期的壁纸已超过缓存期限。".into());
+        }
         let is_thumb = kind == "thumb";
         let sub = if is_thumb { "thumbs" } else { "full" };
         let folder = self.cache_dir.join(sub);
@@ -1235,6 +1281,44 @@ fn stream_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bing_cache_keeps_thirty_days_and_preserves_saved_favorites() {
+        let root = std::env::temp_dir().join(format!("bing-retention-{}", uuid::Uuid::new_v4()));
+        let cache = root.join("cache");
+        let expired = bing_date(bing_cache_day() - 30);
+        let oldest = bing_date(bing_cache_day() - 29);
+        let catalog = BingStore { cache_dir: cache.clone() };
+        for kind in ["thumbs", "full"] {
+            let folder = cache.join(kind);
+            fs::create_dir_all(&folder).unwrap();
+            for date in [&expired, &oldest] {
+                fs::write(folder.join(format!("zh-CN-{date}.jpg")), b"fixture").unwrap();
+            }
+        }
+        let favorite = root.join("favorite.jpg");
+        fs::write(&favorite, b"favorite").unwrap();
+        catalog.write_favorites(&[BingFavorite {
+            market: "zh-CN".into(), date: expired.clone(), title: String::new(), copyright: String::new(),
+            urlbase: "/example".into(), saved_path: favorite.to_string_lossy().into_owned(), saved_at: String::new(),
+        }]);
+        catalog.write_catalog("zh-CN", &BingCatalog {
+            updated_day: bing_date(bing_cache_day()),
+            items: [&expired, &oldest].into_iter().map(|date| BingItem {
+                date: date.clone(), title: String::new(), copyright: String::new(), urlbase: "/example".into(),
+            }).collect(),
+        });
+        let store = BingStore::new(cache.clone());
+        let retained = store.read_catalog("zh-CN").items;
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].date, oldest);
+        for kind in ["thumbs", "full"] {
+            assert!(!cache.join(kind).join(format!("zh-CN-{expired}.jpg")).exists());
+            assert!(cache.join(kind).join(format!("zh-CN-{oldest}.jpg")).is_file());
+        }
+        assert_eq!(store.get_image_file(&expired, Some("zh-CN"), "full").unwrap(), favorite);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn validates_media_names_and_paths() {

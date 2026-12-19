@@ -1,37 +1,30 @@
 {
   "name": "english-lit-reader-desktop",
   "productName": "CoReader",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "private": true,
   "type": "module",
-  "main": "src/main.mjs",
   "description": "Standalone English literature reader for Windows",
   "license": "MIT",
   "scripts": {
-    "dev": "vite build && electron .",
-    "dev:pdfium": "electron prototypes/pdfium",
+    "dev": "npm run dev:tauri-preview",
     "prepare:pdfium": "node prototypes/pdfium/prepare.mjs",
     "build:tauri-preview": "vite build --config prototypes/tauri-reader/vite.config.mjs --configLoader runner",
     "dev:tauri-preview": "node prototypes/tauri-reader/launch.mjs",
-    "build": "vite build --configLoader runner",
+    "build": "npm run build:tauri-preview",
     "test": "node --test",
     "prepare:layout:win": "node scripts/prepare-layout.mjs",
     "prepare:translation:mac": "node scripts/prepare-translation-mac.mjs",
     "prepare:layout:mac": "node scripts/prepare-layout.mjs",
-    "package:mac": "npm run build && node scripts/package-mac.mjs",
-    "prepare:translation:win": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-haidass-win.ps1",
-    "package:win": "npm run build && node scripts/package-win.mjs",
-    "installer:win": "npm run package:win && node scripts/package-installer-win.mjs"
+    "prepare:translation:win": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-haidass-win.ps1"
   },
   "devDependencies": {
-    "@electron/packager": "^19.0.0",
     "@tiptap/extension-subscript": "^3.35.1",
     "@tiptap/extension-superscript": "^3.35.1",
     "@tiptap/extension-text-style": "^3.35.1",
     "@tiptap/pm": "^3.35.1",
     "@tiptap/react": "^3.35.1",
     "@tiptap/starter-kit": "^3.35.1",
-    "electron": "45.4.1",
     "katex": "^0.16.47",
     "mdast-util-to-markdown": "^2.2.3",
     "onnxruntime-node": "1.22.0",
@@ -46,6 +39,7 @@
     "vite": "^8.0.0"
   },
   "dependencies": {
-    "kubai-icons-react": "0.15.0"
+    "kubai-icons-react": "0.15.0",
+    "lunar-javascript": "1.7.9"
   }
 }

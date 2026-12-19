@@ -1,8 +1,8 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { watchFloatingSurface } from './floating-surface.js';
 import { postReader, readStore, writeStore } from './desktop-runtime.js';
-import { blockForAnchor, chapterRange, embeddedOutline, flattenOutline, outlineAt, outlineFromHeadings, paragraphBlocks,
-  sourceScrollOffset, translationPageIndex } from './pdf-reading.mjs';
+import { blockForAnchor, chapterRange, embeddedOutline, flattenOutline, invalidateTranslationGeometry, outlineAt, outlineFromHeadings, paragraphBlocks,
+  sourceScrollOffset, translationPageIndex, translationTargetDecision } from './pdf-reading.mjs';
 import { blockAtPoint, bookmarkWithNumber, insertMedia, lineInsideMedia, mediaCrop, pdfGraphics, pdfMedia, protectMath, renderMedia, textInsideClips, translationSource, viewportBounds } from './pdf-media.mjs';
 import { composeMedia, formulaTextInBounds, readLayout, textOutsideMedia } from './pdf-layout.mjs';
 import { EmptySkeleton, EmptyState } from './empty-state.jsx';
@@ -28,6 +28,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   const [mode, setMode] = useState('pdf');
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [outline, setOutline] = useState({ status: 'loading', nodes: [] });
+  const [embeddedLandmarks, setEmbeddedLandmarks] = useState(null);
   const [originalSection, setOriginalSection] = useState(null);
   const [target, setTarget] = useState(null);
   const [selectedParagraph, setSelectedParagraph] = useState(null);
@@ -39,6 +40,9 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   const [translatedRead, setTranslatedRead] = useState(null);
   const outlineRequest = useRef(null);
   const originalSectionRef = useRef(null);
+  const targetSync = useRef(null);
+  const targetRef = useRef(target);
+  targetRef.current = target;
   const anchor = useRef(null);
   const navigation = useRef(0);
   const owner = useRef('pdf');
@@ -62,6 +66,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     setOutline({ status: 'loading', nodes: [] });
     updateOriginalSection(null);
     anchor.current = null;
+    targetRef.current = null;
     restore.current = null;
     originalScale.current = null;
     owner.current = 'pdf';
@@ -172,6 +177,18 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     if (ready && outlineOpen) loadOutline();
   }, [ready, outlineOpen, paper, edition]);
 
+  useEffect(() => {
+    const job = pdfJob.current;
+    if (!ready || !job || job.paper !== paper) return;
+    const abort = new AbortController();
+    embeddedOutline(job.pdf, abort.signal).then(nodes => {
+      if (!abort.signal.aborted && pdfJob.current === job) {
+        setEmbeddedLandmarks({ job, entries: flattenOutline(nodes) });
+      }
+    }).catch(() => {});
+    return () => abort.abort();
+  }, [ready, paper, edition]);
+
   function originalLocation() {
     const viewer = pdfState.current?.viewer;
     const page = viewer?.currentPageNumber;
@@ -188,6 +205,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
 
   function setAnchor(next) {
     anchor.current = next;
+    targetRef.current = next;
     setTarget(next);
     setTranslatedRead(null);
     if (currentMode.current === 'pdf') updateOriginalSection(null);
@@ -300,6 +318,17 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   function goOriginal(location, center = false) {
     const viewer = pdfState.current?.viewer;
     if (!viewer || !location?.page || location.page > viewer.pagesCount) return;
+    if (location.track && viewer.currentPageNumber !== location.page) viewer.currentPageNumber = location.page;
+    if (location.track) {
+      const frame = container.current;
+      const view = viewer.getPageView(location.page - 1);
+      if (frame && view?.div) {
+        const localY = Number.isFinite(location.y)
+          ? view.viewport.convertToViewportPoint(location.x ?? view.viewport.viewBox[0], location.y)[1] : 0;
+        frame.scrollTop += view.div.getBoundingClientRect().top - frame.getBoundingClientRect().top + localY - 24;
+      }
+      return;
+    }
     if (!center) {
       if (Number.isFinite(location.y)) {
         viewer.scrollPageIntoView({
@@ -534,7 +563,19 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
         }
         const prior = anchor.current;
         if (prior?.page === location.page && Math.abs(prior.y - location.y) < 10 && Math.abs(prior.x - location.x) < 12) return;
-        setAnchor(location);
+        anchor.current = location;
+        const currentTarget = targetRef.current;
+        const clearExplicit = Boolean(currentTarget && (currentTarget.centerTranslation || currentTarget.preserveTranslationScroll || currentTarget.navigation));
+        if (!currentTarget || currentTarget.page !== location.page || clearExplicit) {
+          targetRef.current = location;
+          setTarget(location);
+          setTranslatedRead(null);
+        } else if (targetSync.current) {
+          targetSync.current(location);
+        } else {
+          targetRef.current = location;
+          setTarget(location);
+        }
       });
     };
     const inputs = ['wheel', 'pointerdown', 'keydown'];
@@ -689,7 +730,7 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
     anchor.current = location;
     if (location.page !== page) setPage(location.page);
     if (outlineOpen) setTranslatedRead(location);
-    if (currentMode.current === 'compare') keepOriginalInView(location, false, false, location.page !== page);
+    if (currentMode.current === 'compare') keepOriginalInView(location, false, false, false);
   }
 
   async function getChapter() {
@@ -701,8 +742,9 @@ export function usePdfReading({ paper, edition, ready, page, setPage, pdfState, 
   const currentLocation = translatedRead?.page === page ? translatedRead : target?.page === page ? target : { page };
   const current = (mode === 'pdf' && originalSection) ||
     (outline.entries?.length ? outlineAt(outline.entries, currentLocation)?.id : 'page-' + page);
-  return { mode, changeMode, showSource, locateSource, outline, outlineOpen, setOutlineOpen, loadOutline, loadBlocks, getChapter,
-    target, current, ratio, jump, onOriginalPage, followTranslation, selectedParagraph, hover, setHover, getAssets, getRecroppedMedia, loadMedia,
+  const scrollOutline = outline.entries || (embeddedLandmarks?.job === pdfJob.current ? embeddedLandmarks?.entries : null);
+  return { mode, changeMode, showSource, locateSource, outline, scrollOutline, outlineOpen, setOutlineOpen, loadOutline, loadBlocks, getChapter,
+    target, targetSync, current, ratio, jump, onOriginalPage, followTranslation, selectedParagraph, hover, setHover, getAssets, getRecroppedMedia, loadMedia,
     useTranslation: () => {
       const changed = owner.current !== 'translation';
       owner.current = 'translation';
@@ -984,7 +1026,7 @@ function savedTranslation(page, block) {
   return record?.source === source ? record : page.bySource.get(source);
 }
 
-export const PdfTranslations = React.memo(function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePaper = false, target, selectedParagraph, surfaceRef, loadBlocks, getChapter, getModel,
+export const PdfTranslations = React.memo(function PdfTranslations({ paper, page, pageCount, mode, autoTranslatePaper = false, target, targetSync, selectedParagraph, surfaceRef, loadBlocks, getChapter, getModel,
   onRead, onUserInput, onOriginal, onPage, getAssets, hover, onHover, onExplainMedia, onRecaptureMedia, renderModelMenu, services = electronParallel }) {
   const scroll = useRef(null);
   const sheetDrag = useRef(null);
@@ -1001,7 +1043,11 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   const editingParagraphs = useRef(false);
   const mounted = useRef(false);
   const autoStarted = useRef(false);
-  const lastTarget = useRef(null);
+  const pendingTarget = useRef(target);
+  const explicitTarget = useRef(target);
+  const lastAppliedTarget = useRef({ key: '', top: null, navigation: null });
+  const targetBlockCache = useRef({ view: null, block: null, byIndex: null });
+  const applyPendingRef = useRef(null);
   const sheetHeights = useRef(new Map());
   const centeredLayout = useRef(null);
   const [results, setResults] = useState({});
@@ -1044,6 +1090,63 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   const centerTranslation = mode === 'compare' && Boolean(target?.centerTranslation);
   const targetView = results[targetPage]?.data;
   const currentBlock = useMemo(() => targetView && blockForAnchor(targetView.blocks, target), [targetView, target]);
+
+  function targetBlock(view, location) {
+    if (!view) return null;
+    const cache = targetBlockCache.current;
+    if (cache.view === view) {
+      if (Number.isInteger(location?.index) && cache.byIndex?.has(location.index)) return cache.byIndex.get(location.index);
+      if (cache.block && Number.isFinite(location?.y)
+        && location.y <= cache.block.y && location.y >= cache.block.bottom
+        && (!Number.isFinite(location?.x)
+          || (location.x >= (cache.block.x ?? -Infinity) - 4 && location.x <= (cache.block.right ?? Infinity) + 4))) return cache.block;
+    }
+    const byIndex = new Map(view.blocks.map((item) => [item.index, item]));
+    const block = (Number.isInteger(location?.index) ? byIndex.get(location.index) : null) || blockForAnchor(view.blocks, location);
+    targetBlockCache.current = { view, block, byIndex };
+    return block;
+  }
+
+  function applyPendingTarget(force = false) {
+    const node = scroll.current;
+    const location = pendingTarget.current;
+    if (!node || mode === 'pdf' || !location || location.preserveTranslationScroll) return;
+    const pageNumber = location.page || page;
+    const view = results[pageNumber]?.data;
+    const block = targetBlock(view, location);
+    const center = mode === 'compare' && Boolean(location.centerTranslation);
+    const sheet = node.children[pageNumber - 1];
+    if (!sheet) return;
+    const row = block ? sheet.querySelector('[data-pdf-paragraph="' + block.index + '"]') : null;
+    const hasPosition = Number.isFinite(location.y) || Number.isInteger(location.index);
+    const destination = hasPosition ? row || sheet : sheet;
+    let top = null;
+    if (destination === row && !center) {
+      const controls = actions.current?.getBoundingClientRect();
+      const inset = controls ? Math.min(controls.bottom - node.getBoundingClientRect().top + 8, node.clientHeight * .38) : 10;
+      const rowTop = row.offsetTop + (row.offsetParent === sheet ? sheet.offsetTop : 0);
+      top = Math.max(sheet.offsetTop - 4, rowTop - inset);
+    } else if (destination === sheet) {
+      top = sheet.offsetTop - 4;
+    }
+    const key = [pageNumber, block?.index ?? '', location.navigation ?? '', center ? 1 : 0, row ? 1 : 0, view ? 1 : 0].join(':');
+    const decision = translationTargetDecision(lastAppliedTarget.current, { key, top, navigation: location.navigation, force });
+    if (!decision.apply) return;
+    lastAppliedTarget.current = { key: decision.key, top: decision.top, navigation: decision.navigation };
+    if (decision.write) node.scrollTop = top;
+    latest.current = pageNumber + ':' + (block?.index ?? '');
+  }
+  applyPendingRef.current = applyPendingTarget;
+
+  useLayoutEffect(() => {
+    if (!targetSync) return undefined;
+    const handler = (location) => {
+      pendingTarget.current = location;
+      applyPendingRef.current?.(false);
+    };
+    targetSync.current = handler;
+    return () => { if (targetSync.current === handler) targetSync.current = null; };
+  });
 
   function availableSheetWidth() {
     const node = scroll.current;
@@ -1192,7 +1295,7 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
 
   useEffect(() => {
     if (mode === 'pdf') {
-      lastTarget.current = null;
+      pendingTarget.current = null;
       latest.current = null;
       return;
     }
@@ -1224,24 +1327,25 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
   }, [mode === 'pdf', page, pageCount]);
 
   useLayoutEffect(() => {
-    const node = scroll.current;
-    if (!node || !editsReady || (mode === 'compare' && target?.preserveTranslationScroll)) return;
-    const previous = lastTarget.current;
-    const id = [mode, targetPage, target?.navigation, currentBlock?.index].join(':');
-    if (previous?.id === id || (previous?.target === target && previous?.ready && previous?.page !== page)) return;
-    const sheet = node.children[targetPage - 1];
-    const row = currentBlock && sheet?.querySelector('[data-pdf-paragraph="' + currentBlock.index + '"]');
-    lastTarget.current = { id, target, page: targetPage, ready: Boolean(targetView) };
-    latest.current = targetPage + ':' + (currentBlock?.index ?? '');
-    const destination = target && (Number.isFinite(target.y) || Number.isInteger(target.index)) ? row || sheet : sheet;
-    if (destination === sheet && sheet) node.scrollTop = sheet.offsetTop - 4;
-    if (destination === row && row && !centerTranslation) {
-      const controls = actions.current?.getBoundingClientRect();
-      const inset = controls ? Math.min(controls.bottom - node.getBoundingClientRect().top + 8, node.clientHeight * .38) : 10;
-      const rowTop = row.offsetTop + (row.offsetParent === sheet ? sheet.offsetTop : 0);
-      node.scrollTop = Math.max(sheet.offsetTop - 4, rowTop - inset);
+    if (mode === 'pdf') {
+      pendingTarget.current = null;
+      explicitTarget.current = target;
+      lastAppliedTarget.current = { key: '', top: null, navigation: null };
+      targetBlockCache.current = { view: null, block: null, byIndex: null };
+      return;
     }
-  }, [mode, page, target, targetPage, currentBlock, targetView, centerTranslation, editsReady]);
+    if (target !== explicitTarget.current) {
+      explicitTarget.current = target;
+      pendingTarget.current = target;
+      targetBlockCache.current = { view: null, block: null, byIndex: null };
+    }
+    applyPendingTarget(false);
+  }, [mode, target]);
+
+  useLayoutEffect(() => {
+    if (mode === 'pdf' || !pendingTarget.current) return;
+    applyPendingTarget(false);
+  }, [mode, results, edits, editsReady, centerTranslation, sheetWidth, translationFont, showHidden]);
 
   useLayoutEffect(() => {
     const node = scroll.current;
@@ -1270,18 +1374,54 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
 
   useLayoutEffect(() => {
     const node = scroll.current;
-    if (!node) return;
-    const invalidate = () => { scrollGeometry.current = null; };
-    const resize = new ResizeObserver(invalidate);
+    if (!node || mode === 'pdf') return;
+    const resize = new ResizeObserver((entries) => {
+      const geometry = scrollGeometry.current;
+      if (!geometry) return;
+      let full = false;
+      for (const entry of entries) {
+        const target = entry.target;
+        if (target === node) { full = true; break; }
+        const sheet = target.closest?.('.elr-parallel-sheet') || target;
+        const number = Number(sheet.dataset?.pdfSheet);
+        if (!Number.isInteger(number) || number < 1) { full = true; break; }
+        invalidateTranslationGeometry(geometry, number);
+      }
+      if (full) { scrollGeometry.current = null; return; }
+      geometry.height = node.clientHeight;
+      geometry.extent = node.scrollHeight;
+      geometry.extentStale = false;
+    });
     resize.observe(node);
-    // Only populated pages can change heights without a React update.
-    for (const number of Object.keys(results)) {
-      const sheet = node.children[Number(number) - 1];
-      if (sheet) resize.observe(sheet);
+    for (const sheet of node.children) resize.observe(sheet);
+    scrollGeometry.current = null;
+    return () => {
+      resize.disconnect();
+      scrollGeometry.current = null;
+    };
+  }, [mode === 'pdf' ? 'pdf' : 'compare', pageCount]);
+
+  const previousResults = useRef(results);
+  useLayoutEffect(() => {
+    const previous = previousResults.current;
+    previousResults.current = results;
+    if (mode === 'pdf') return;
+    const geometry = scrollGeometry.current;
+    if (!geometry) return;
+    let changed = false;
+    for (const key of Object.keys(results)) {
+      if (results[key] === previous[key]) continue;
+      const number = Number(key);
+      if (!Number.isInteger(number) || number < 1) continue;
+      invalidateTranslationGeometry(geometry, number);
+      changed = true;
     }
-    invalidate();
-    return () => resize.disconnect();
-  }, [mode, results, edits, sheetWidth, translationFont, showHidden, Boolean(task || paragraphTask || paragraphNotice || problem || mergeSource || editsError)]);
+  }, [results]);
+
+  useLayoutEffect(() => {
+    if (mode === 'pdf') return;
+    scrollGeometry.current = invalidateTranslationGeometry(scrollGeometry.current);
+  }, [mode, sheetWidth, translationFont, showHidden, edits]);
 
   function scrollChanged() {
     const currentSheet = page;
@@ -1292,11 +1432,16 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
       if (!node) return;
       if (!scrollGeometry.current) {
         scrollGeometry.current = {
-          height: node.clientHeight, extent: node.scrollHeight, rows: new Map(),
+          height: node.clientHeight, extent: node.scrollHeight, extentStale: false, rows: new Map(),
           pages: new Map(),
         };
       }
       const geometry = scrollGeometry.current;
+      if (geometry.extentStale) {
+        geometry.height = node.clientHeight;
+        geometry.extent = node.scrollHeight;
+        geometry.extentStale = false;
+      }
       const top = node.scrollTop;
       const line = top + Math.min(56, geometry.height * .15);
       const start = (index) => {
@@ -1312,18 +1457,19 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
         rows = { nodes: sheet.querySelectorAll('[data-pdf-paragraph]'), bottoms: [] };
         geometry.rows.set(page, rows);
       }
+      const sheetTop = start(sheetIndex);
       // Paragraphs are in visual order. Measure only the binary search path
-      // on first entry, and reuse viewport-independent offsets until resize.
-      let origin;
+      // on first entry, relative to the sheet so earlier sheet edits remain valid.
+      let sheetViewportTop;
       let low = 0;
       let high = rows.nodes.length - 1;
       while (low < high) {
         const mid = (low + high) >> 1;
         if (rows.bottoms[mid] === undefined) {
-          origin ??= node.getBoundingClientRect().top + node.clientTop - top;
-          rows.bottoms[mid] = rows.nodes[mid].getBoundingClientRect().bottom - origin;
+          sheetViewportTop ??= sheet.getBoundingClientRect().top;
+          rows.bottoms[mid] = rows.nodes[mid].getBoundingClientRect().bottom - sheetViewportTop;
         }
-        if (rows.bottoms[mid] <= line) low = mid + 1;
+        if (sheetTop + rows.bottoms[mid] <= line) low = mid + 1;
         else high = mid;
       }
       const index = rows.nodes.length ? Number(rows.nodes[low].dataset.pdfParagraph) : undefined;
@@ -1337,7 +1483,11 @@ export const PdfTranslations = React.memo(function PdfTranslations({ paper, page
 
   function takeTranslationControl() {
     centeredLayout.current?.disconnect();
-    if (onUserInput()) latest.current = null;
+    if (onUserInput()) {
+      latest.current = null;
+      pendingTarget.current = null;
+      lastAppliedTarget.current = { key: '', top: null, navigation: null };
+    }
   }
 
   function openParagraphMenu(event, paragraph, anchored = false) {

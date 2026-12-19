@@ -164,7 +164,7 @@ button, input, select, textarea { font: inherit; }
 
 /* Evaluate the material on each surface so it follows that surface's theme. */
 :is(.elr-sec[data-elr-docked-card], .elr-sec[data-elr-floating-card],
-  .pl-sidebar, .pl-main, .pl-list li, .pl-dialog,
+  .pl-sidebar, .pl-main, .pl-reading-panel, .pl-list li, .pl-dialog,
   .settings.model-center, .settings.connection-detail, .elr-settings-panel, .elr-card-menu,
   .elr-popup, .elr-note-bubble, .elr-selection-tools, .elr-workspace-tab, .elr-agent-model-menu,
   .elr-reader-capsule, .elr-reading-round, .elr-find, .elr-reader-options, .elr-pdf-outline,
@@ -534,6 +534,8 @@ html:root .settings.model-center .model-center-tabs > button[role="tab"][aria-se
 .model-effort-status {
   display: flex; align-items: center; padding-inline: 8px; color: var(--dsw-alias-label-secondary);
 }
+.model-effort-status { gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.model-effort-retry { flex: none; padding: 1px 7px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); font: inherit; cursor: pointer; }
 .settings .model-settings-form .dialog-actions {
   margin-top: 14px;
   padding-top: 12px;
@@ -1118,6 +1120,56 @@ html:root .elr-visual-workspace > .elr-visual-empty {
   }
 }
 .elr-visual-index .elr-figure-sort .elr-select { flex: 1; width: 0; }
+html:root .elr-analysis-card-body .elr-summary-output:has(> .elr-summary-report) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.elr-summary-report {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.elr-summary-report[data-split] { grid-template-columns: clamp(148px, 30%, 260px) minmax(0, 1fr); }
+.elr-summary-sections, .elr-summary-reading {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.elr-summary-reading { overflow-wrap: anywhere; }
+.elr-summary-report:not([data-split]) .elr-summary-reading > section:last-child {
+  min-height: 100%;
+}
+.elr-summary-report[data-split] .elr-summary-reading { padding-inline: 12px 4px; }
+.elr-summary-sections {
+  border-inline-end: 1px solid var(--dsw-alias-border-l1);
+  padding: 3px 8px 3px 3px;
+}
+.elr-summary-sections button {
+  display: block;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.elr-summary-sections button:is(:hover, :focus-visible, [aria-current=true]) {
+  background: var(--elr-card-glass-field);
+}
+.elr-summary-sections button[aria-current=true] {
+  font-weight: 650;
+  box-shadow: inset 2px 0 var(--dsw-alias-brand-primary);
+}
+
 .elr-visual-panel .elr-visual-heading {
   flex: none;
   min-height: 32px;
@@ -1177,3 +1229,98 @@ html:root :is(.elr-notes-item-meta, .elr-notes-preview, .elr-terms-preview) {
 }
 .elr-visual-queue { display: flex; flex: none; gap: 5px; overflow-x: auto; padding: 3px; position: relative; z-index: 6; }
 .elr-visual-queue button { white-space: nowrap; color: inherit; background: var(--elr-card-glass-field); border: 0; border-radius: 6px; cursor: pointer; }
+
+/* Keep the light-card ink consistent across glass and opaque materials. */
+html:root:not([data-desktop-scheme="dark"]) .elr-sec:is([data-elr-docked-card], [data-elr-floating-card]):not(.is-collapsed):not([data-elr-liquid-ink="light"]) {
+  --elr-ux-ink: color-mix(in srgb, #1d2939 88%, var(--dsw-alias-brand-primary));
+  --elr-ux-muted: color-mix(in srgb, #475569 88%, var(--dsw-alias-brand-primary));
+  --elr-ux-brand: color-mix(in srgb, var(--dsw-alias-brand-primary) 46%, #102a43);
+  --dsw-alias-label-primary: var(--elr-ux-ink);
+  --dsw-alias-label-secondary: var(--elr-ux-muted);
+  color: var(--elr-ux-ink);
+}
+
+html:root:not([data-desktop-scheme="dark"]) .elr-sec:is([data-elr-docked-card], [data-elr-floating-card])[data-elr-liquid][data-elr-liquid-ink="dark"]:not(.is-collapsed) {
+  --elr-reading-fill: color-mix(in srgb, var(--elr-liquid-base) 35%, transparent);
+  --elr-field-fill: color-mix(in srgb, var(--elr-liquid-base) 54%, transparent);
+
+  &[data-elr-liquid-textured] {
+    --elr-reading-fill: color-mix(in srgb, var(--elr-liquid-base) 45%, transparent);
+  }
+
+  &[data-elr-floating-card] {
+    --elr-frosted-filter: blur(13px) saturate(var(--elr-liquid-saturation)) brightness(var(--elr-liquid-brightness));
+  }
+
+  :is(.elr-out:not(:has(.elr-empty)), .elr-sel-text, .elr-terms-text,
+    .elr-notes-document, .elr-detail-content, .elr-marks-list) {
+    background: var(--elr-reading-fill);
+  }
+
+  .elr-sel-edit {
+    background: var(--elr-field-fill);
+    border-color: color-mix(in srgb, var(--elr-ux-muted) 55%, transparent);
+  }
+
+  .elr-marks[data-marks-glass] {
+    --elr-settings-track: var(--elr-liquid-inset-fill);
+  }
+}
+
+html:root:not([data-desktop-scheme="dark"]) .elr-sec:is([data-elr-docked-card], [data-elr-floating-card]):not(.is-collapsed, [data-elr-liquid]) {
+  --elr-frosted-background: var(--dsw-alias-bg-layer-2);
+  --elr-frosted-filter: none;
+  --elr-card-content-bg: var(--dsw-alias-bg-layer-1);
+  --elr-card-glass-content: var(--elr-card-content-bg);
+  --elr-settings-track: var(--elr-card-content-bg);
+}
+html:root:not([data-desktop-scheme="dark"]) .elr-sec:is([data-elr-docked-card], [data-elr-floating-card]):not(.is-collapsed):not([data-elr-liquid-ink="light"])
+  :is(.elr-empty-btn.primary, .elr-empty-ghost, .elr-card-control, .elr-seg[aria-pressed="true"], .elr-mark-select[aria-pressed="true"]) {
+  color: var(--elr-ux-brand);
+}
+html:root:not([data-desktop-scheme="dark"]) .elr-sec:is([data-elr-docked-card], [data-elr-floating-card]):not(.is-collapsed):not([data-elr-liquid-ink="light"])
+  :is(button, [tabindex], .elr-seg):focus-visible {
+  outline-color: var(--elr-ux-brand);
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  html:root:not([data-desktop-scheme="dark"]) .elr-sec:is([data-elr-docked-card], [data-elr-floating-card]):not(.is-collapsed) {
+    --elr-frosted-background: var(--dsw-alias-bg-layer-2);
+    --elr-frosted-filter: none;
+    --elr-card-content-bg: var(--dsw-alias-bg-layer-1);
+    --elr-card-glass-content: var(--elr-card-content-bg);
+    backdrop-filter: none;
+  }
+}
+
+html:root .elr-workspace-head[data-elr-light-pattern] {
+  --elr-workspace-ink: #263549;
+  --elr-workspace-accent: color-mix(in srgb, var(--dsw-alias-brand-primary) 40%, #172d45);
+  color: var(--elr-workspace-ink);
+
+  &::before {
+    background: linear-gradient(to bottom, rgb(255 255 255 / .58), rgb(255 255 255 / .34) 52%, transparent);
+  }
+
+  > button.elr-card-control {
+    --elr-icon-secondary: color-mix(in srgb, currentColor 64%, transparent);
+    color: inherit;
+    background: rgb(255 255 255 / .54);
+    border-color: #3f526a;
+
+    &:not(:disabled):is(:hover, :active, .active, [aria-expanded="true"], :has(+ [popover]:popover-open)) {
+      color: var(--elr-workspace-accent);
+      background: color-mix(in srgb, var(--dsw-alias-brand-primary) 15%, rgb(255 255 255 / .9));
+      border-color: var(--elr-workspace-accent);
+    }
+
+    &:focus-visible {
+      outline-color: var(--elr-workspace-accent);
+    }
+  }
+}
+
+@media (forced-colors: active) {
+  html:root .elr-workspace-head[data-elr-light-pattern] > button.elr-card-control:focus-visible {
+    outline-color: Highlight;
+  }
+}

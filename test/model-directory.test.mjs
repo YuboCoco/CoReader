@@ -1,7 +1,40 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { availableEfforts, mergeModelOptions } from '../src/model-capabilities.mjs';
+import { availableEfforts, mergeModelOptions, resolveEffort } from '../src/model-capabilities.mjs';
 import { fetchApiModelDirectory, normalizeModelDirectory } from '../src/model-directory.mjs';
+
+test('reasoning selection resolves each model without inventing a default or sending display values', () => {
+  const matrices = [
+    [[], '', ''],
+    [['high'], '', 'high'],
+    [['none', 'high'], 'none', 'none'],
+    [['low', 'high'], 'high', 'high'],
+    [['low', 'high', 'max'], 'high', 'high'],
+    [['none', 'low', 'high', 'max'], 'high', 'high'],
+    [['low', 'medium', 'high', 'xhigh'], 'medium', 'medium'],
+    [['low', 'medium', 'high', 'xhigh', 'max'], 'high', 'high'],
+    [['none', 'low', 'medium', 'high', 'xhigh', 'max'], 'medium', 'medium'],
+    [['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'], 'high', 'high'],
+    [['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'], 'high', 'high'],
+  ];
+  for (const [ids, defaultEffort, expected] of matrices) {
+    const entry = { efforts: ids, defaultEffort };
+    const automatic = resolveEffort('compatible', 'mock', entry, 'default');
+    assert.deepEqual(automatic.ids, ids);
+    assert.equal(automatic.id, expected);
+    assert.equal(automatic.send, false);
+    for (const id of ids) assert.deepEqual(resolveEffort('compatible', 'mock', entry, id),
+      { ids, id, source: 'explicit', send: true });
+  }
+  const resolve = (entry, saved) => resolveEffort('compatible', 'mock', entry, saved);
+  assert.equal(resolve(undefined, 'high').source, 'loading');
+  assert.equal(resolve({ efforts: ['low', 'high'], defaultEffort: 'medium' }, 'default').source, 'unspecified');
+  assert.equal(resolve({ efforts: ['low', 'high'] }, 'max').id, '');
+  assert.equal(resolve({ efforts: ['vendor-custom'] }).source, 'unrecognized');
+  assert.deepEqual(resolve({ efforts: [{ id: 'none', disabled: true }, 'high', 'high', '', 'default'] }).ids, ['high']);
+  assert.equal(resolve({ defaultEffort: 'high' }).source, 'unsupported');
+  assert.equal(resolveEffort('openai', 'gpt-5.1', { defaultEffort: 'none' }).id, 'none');
+});
 import { apiModelEndpoints, complete, makeMessages, modelSelection } from '../src/model.mjs';
 
 test('model-specific metadata overrides documented choices and distinguishes unknown from unavailable', () => {

@@ -565,6 +565,42 @@ export function translationPageIndex(count, start, current, top, height, extent)
   return low;
 }
 
+// Decide whether a translation target needs a write. Repeated wheel frames in
+// the same paragraph keep their exact position in a ref and stay quiet, while
+// explicit navigation, page/paragraph changes, lazy data and reflow still apply.
+export function translationTargetDecision(previous, next, tolerance = .5) {
+  if (!next) {
+    return { apply: false, write: false, stale: false, key: '', top: null, navigation: null };
+  }
+  if (Number.isInteger(previous?.navigation) && Number.isInteger(next.navigation)
+    && next.navigation < previous.navigation) {
+    return { apply: false, write: false, stale: true, key: previous.key, top: previous.top, navigation: previous.navigation };
+  }
+  const sameKey = previous?.key === next.key;
+  const sameTop = next.top === null || (Number.isFinite(previous?.top) && Math.abs(previous.top - next.top) <= tolerance);
+  if (!next.force && sameKey && sameTop) {
+    return { apply: false, write: false, stale: false, key: previous?.key ?? next.key, top: previous?.top ?? next.top,
+      navigation: next.navigation ?? previous?.navigation ?? null };
+  }
+  const write = next.top !== null && (Boolean(next.force) || !sameKey || !sameTop);
+  return { apply: true, write, stale: false, key: next.key, top: next.top,
+    navigation: next.navigation ?? previous?.navigation ?? null };
+}
+
+// Height changes on a sheet invalidate that sheet's paragraph offsets and all
+// later page starts while leaving page-relative rows on other sheets reusable.
+// A missing page number clears everything (width, font or hidden paragraph edits).
+export function invalidateTranslationGeometry(geometry, pageNumber = null) {
+  if (!geometry) return null;
+  if (!Number.isInteger(pageNumber) || pageNumber < 1) return null;
+  geometry.rows?.delete(pageNumber);
+  if (geometry.pages) {
+    for (const key of [...geometry.pages.keys()]) if (key > pageNumber - 1) geometry.pages.delete(key);
+  }
+  geometry.extentStale = true;
+  return geometry;
+}
+
 export function sourceScrollOffset(current, pageStart, pageEnd, viewportSize, focusStart, focusEnd, inset = 0) {
   let next = current;
   if (!Number.isFinite(focusStart)) next = pageStart;

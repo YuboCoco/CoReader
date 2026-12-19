@@ -14,6 +14,7 @@ export default defineConfig({
       for (const folder of ['cmaps', 'standard_fonts', 'wasm', 'iccs']) {
         cpSync(resolve(project, 'node_modules/pdfjs-dist', folder), resolve(output, 'pdf-assets', folder), { recursive: true });
       }
+      cpSync(resolve(project, 'third-party/lunar-javascript-LICENSE.txt'), resolve(output, 'third-party/lunar-javascript-LICENSE.txt'));
     },
   }],
 });

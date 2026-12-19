@@ -8,12 +8,39 @@ const stopWords = new Set('the for from with and not what when where how does di
 
 export const readingAgentLimits = { maxPageChars, maxIndexChars, maxQuotes, maxQuoteChars, maxQuestionChars };
 
+export const agentStepLabels = Object.freeze({
+  retrieving: '检索原文',
+  waiting: '等待模型回答',
+  answering: '生成回答',
+});
+
+export function normalizeAgentActivity(value, complete = false) {
+  if (value?.version !== 1 || !Number.isSafeInteger(value.seq) || value.seq < 1
+    || !Number.isSafeInteger(value.elapsedMs) || value.elapsedMs < 0) return undefined;
+  const seen = new Set();
+  const steps = (Array.isArray(value.steps) ? value.steps : []).slice(0, 16).flatMap(step => {
+    if (!Object.hasOwn(agentStepLabels, step?.id) || seen.has(step.id)
+      || (step.state !== 'done' && (complete || step.state !== 'active'))) return [];
+    seen.add(step.id);
+    return [{ id: step.id, state: step.state }];
+  });
+  const raw = typeof value.summary === 'string' ? value.summary : '';
+  let summary = '';
+  let count = 0;
+  for (const character of raw) {
+    if (count++ === 4096) break;
+    summary += character;
+  }
+  return { version: 1, seq: value.seq, elapsedMs: value.elapsedMs, steps, summary,
+    truncated: value.truncated === true || count > 4096 };
+}
+
 export function normalizeReadingTurn(turn) {
   const sources = Array.isArray(turn.sources) ? turn.sources : (Array.isArray(turn.citations) ? turn.citations : [])
     .filter((source) => Number.isInteger(source?.page) && source.page > 0)
     .map(({ page }) => ({ id: 'p.' + page, page, end: page, text: '', cited: true }));
   const previousFollowups = turn.followUps;
-  return { ...turn, sources, text: typeof turn.text === 'string' ? turn.text : (turn.answer || ''),
+  return { ...turn, activity: normalizeAgentActivity(turn.activity, true), sources, text: typeof turn.text === 'string' ? turn.text : (turn.answer || ''),
     scope: turn.scope ?? (turn.mode === 'page' ? 'page' : 'paper'),
     quotes: Array.isArray(turn.quotes) ? turn.quotes : [],
     followups: Array.isArray(turn.followups) ? turn.followups : Array.isArray(previousFollowups) ? previousFollowups : [],
