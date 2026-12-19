@@ -1,0 +1,92 @@
+name: Publish verified CoReader Rust 0.2.10
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-rust-0.2.10.yml]
+  workflow_dispatch:
+
+concurrency: coreader-release-0.2.10
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERIFIED_RUN: '50470875956'
+      RELEASE_TAG: v0.2.10
+    steps:
+      - name: Confirm the tag identifies the tested source
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_sha=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)
+          gh api "repos/$GH_REPO/actions/runs/$VERIFIED_RUN" > "$RUNNER_TEMP/validation.json"
+          jq -e --arg sha "$tag_sha" '
+            .name == "Verify CoReader Rust 0.2.10"
+            and .head_branch == "codex/verify-v0.2.10"
+            and .head_sha == $sha and .conclusion == "success"
+          ' "$RUNNER_TEMP/validation.json"
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.VERIFIED_RUN }}
+          path: packages
+          merge-multiple: true
+      - name: Verify, publish, and verify the public downloads
+        working-directory: packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(
+            CoReader-0.2.10-Setup-win-x64.exe
+            CoReader-0.2.10-win-x64.zip
+            CoReader-0.2.10-mac-arm64.zip
+            CoReader-0.2.10-mac-x64.zip
+          )
+          test "$(wc -l < SHA256SUMS.txt)" -eq "${#files[@]}"
+          diff -u <(printf '%s\n' "${files[@]}" | sort) <(awk '{print $2}' SHA256SUMS.txt | sort)
+          sha256sum --strict -c SHA256SUMS.txt
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            cat > "$RUNNER_TEMP/release-v0.2.10.md" <<'EOF'
+          ## CoReader v0.2.10
+
+          ### 首页与伴读体验重构
+          - 论文库首页升级为三栏独立 Bento 布局，顶部新增独立聚光续读卡（支持最近接续双槽与窄屏自适应），右侧整合为阅读活动热力图与每日 Bing 日历备忘双卡片，并统一磨砂玻璃高光材质与控件层级。
+          - 显示区操作栏重组为双行布局，点击「操作」原地切换为批量选择栏，不再引起整体布局位移。
+          - 新增阅读时长统计、8/16/28 周多尺度热力图（全常见 Windows DPI 缩放整数像素对齐）及每日 Bing 日历与日期备忘功能。
+
+          ### 阅读界面与交互修复
+          - 修复阅读工具栏位于顶部或底部时挤兑角落按钮与目录面板布局的问题，同步避让底部停靠收起标签，并优化缩放百分比输入胶囊的视觉留白。
+          - 解除顶部阅读工具栏对悬浮卡片及手动拖拽浮窗的顶部边界拦截，支持自由拖拽至窗口最上方。
+          - 新增支持章节关键点定位的自定义滚动条，并修复鼠标在关键点纵带与刻度间隙移动时关键点意外消失的问题。
+          - 升级阅读助手交互、模型推理强度调节与 CodeBuddy 接入，并完成旧 Electron 过渡脚本与依赖清理。
+          EOF
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title 'CoReader v0.2.10' --notes-file "$RUNNER_TEMP/release-v0.2.10.md"
+          fi
+          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true ]; then
+            gh release upload "$RELEASE_TAG" "${files[@]}" SHA256SUMS.txt --clobber
+            release_id=$(gh api "repos/$GH_REPO/releases?per_page=50" |
+              jq -er --arg tag "$RELEASE_TAG" '.[] | select(.tag_name == $tag and .draft) | .id')
+            gh api "repos/$GH_REPO/releases/$release_id/assets?per_page=20" > "$RUNNER_TEMP/release-assets.json"
+            test "$(jq length "$RUNNER_TEMP/release-assets.json")" -eq 5
+            for file in "${files[@]}" SHA256SUMS.txt; do
+              expected="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+              jq -e --arg file "$file" --arg digest "$expected" '
+                any(.[]; .name == $file and .state == "uploaded" and .digest == $digest)
+              ' "$RUNNER_TEMP/release-assets.json"
+            done
+            gh release edit "$RELEASE_TAG" --draft=false --latest
+          fi
+          mkdir "$RUNNER_TEMP/downloaded"
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/downloaded"
+          cmp SHA256SUMS.txt "$RUNNER_TEMP/downloaded/SHA256SUMS.txt"
+          cd "$RUNNER_TEMP/downloaded"
+          sha256sum --strict -c SHA256SUMS.txt
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
